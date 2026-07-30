@@ -7,6 +7,8 @@ use tv_domain::hash::ContentHash;
 use tv_domain::raw::RawPayload;
 use tv_domain::{CONTRACT_VERSION, SCHEMA_USER_VERSION};
 
+use crate::security::{decrypt_blob, resolve_key_material};
+
 #[derive(Debug, Serialize)]
 pub struct VerifyReport {
     pub ok: bool,
@@ -329,21 +331,49 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                 }
             }
             match std::fs::read(&file) {
-                Ok(bytes) => {
-                    if compression.as_deref() != Some("aes-gcm")
-                        && compression.as_deref() != Some("zstd")
-                    {
-                        let got = ContentHash::sha256_bytes(&bytes).hex;
-                        if got != hex {
-                            blob_hash_mismatches += 1;
+                Ok(on_disk) => {
+                    // Recover plaintext for hash check when we can.
+                    let plaintext: Result<Vec<u8>, String> = match compression.as_deref() {
+                        Some("aes-gcm") => match resolve_key_material(root) {
+                            Ok(Some(key)) => decrypt_blob(&key, &on_disk).map_err(|e| e.to_string()),
+                            Ok(None) => {
+                                // Encryption used but no key available — fail closed.
+                                notes.push(format!(
+                                    "aes-gcm blob without key (cannot verify) hash={hex}"
+                                ));
+                                Err("no key".into())
+                            }
+                            Err(e) => {
+                                notes.push(format!("key resolve failed hash={hex}: {e}"));
+                                Err(e.to_string())
+                            }
+                        },
+                        Some("zstd") => zstd::decode_all(on_disk.as_slice())
+                            .map_err(|e| format!("zstd decode: {e}")),
+                        _ => Ok(on_disk),
+                    };
+                    match plaintext {
+                        Ok(pt) => {
+                            let got = ContentHash::sha256_bytes(&pt).hex;
+                            if got != hex {
+                                blob_hash_mismatches += 1;
+                                if blob_hash_mismatches <= 5 {
+                                    notes.push(format!("blob hash mismatch hash={hex}"));
+                                }
+                            }
+                            if size > 0 && pt.len() as i64 != size {
+                                notes.push(format!(
+                                    "blob size mismatch hash={hex} meta={size} plain={}",
+                                    pt.len()
+                                ));
+                                blob_hash_mismatches += 1;
+                            }
                         }
-                        if size > 0 && bytes.len() as i64 != size {
-                            // size is plaintext size for blobs table
-                            notes.push(format!(
-                                "blob size mismatch hash={hex} meta={size} file={}",
-                                bytes.len()
-                            ));
+                        Err(e) => {
                             blob_hash_mismatches += 1;
+                            if blob_hash_mismatches <= 5 {
+                                notes.push(format!("blob content verify failed hash={hex}: {e}"));
+                            }
                         }
                     }
                 }

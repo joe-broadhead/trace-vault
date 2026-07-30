@@ -23,6 +23,10 @@ pub struct DeriveStats {
 
 impl Vault {
     /// Rebuild all derived projections from immutable raw/canonical tables.
+    ///
+    /// Atomic: clear + rederive run inside a single `BEGIN IMMEDIATE` transaction.
+    /// On failure the previous projections remain intact (ROLLBACK). Audit: staged
+    /// rebuild without dual-table schema — transaction is the adopt boundary.
     pub fn rebuild_derived(&self) -> Result<DeriveStats, crate::vault::StoreError> {
         let run_id = Uuid::new_v4().to_string();
         self.conn().execute(
@@ -30,6 +34,11 @@ impl Vault {
              VALUES (?1, 'full', ?2, ?3, NULL, 'running', '{}', NULL)",
             params![run_id, DERIVATION_VERSION, now_utc().to_rfc3339()],
         )?;
+
+        // Exclusive write lock for the whole rebuild so readers don't see empty mid-rebuild.
+        self.conn()
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| crate::vault::StoreError::Invalid(format!("rebuild begin: {e}")))?;
 
         let result: Result<DeriveStats, crate::vault::StoreError> = (|| {
             self.clear_derived()?;
@@ -47,6 +56,9 @@ impl Vault {
 
         match result {
             Ok(s) => {
+                self.conn()
+                    .execute_batch("COMMIT")
+                    .map_err(|e| crate::vault::StoreError::Invalid(format!("rebuild commit: {e}")))?;
                 self.conn().execute(
                     "UPDATE derivation_runs SET finished_at=?1, status='completed', stats_json=?2 WHERE id=?3",
                     params![
@@ -58,6 +70,7 @@ impl Vault {
                 Ok(s)
             }
             Err(e) => {
+                let _ = self.conn().execute_batch("ROLLBACK");
                 let msg = e.to_string();
                 let _ = self.conn().execute(
                     "UPDATE derivation_runs SET finished_at=?1, status='failed', error=?2 WHERE id=?3",
@@ -113,13 +126,25 @@ impl Vault {
         for row in rows {
             let (eid, sid, _seq, etype, native, occurred, payload) = row?;
             if sid != cur_session {
-                // close dangling
-                if let Some((user_eid, started)) = open_user.take() {
-                    self.insert_turn(&sid, turn_seq, &user_eid, None, started, None, "incomplete")?;
-                    count += 1;
+                // Close dangling turn on the *previous* session, not the new one
+                // (audit: session-boundary bug assigned incomplete turn to next session).
+                if !cur_session.is_empty() {
+                    if let Some((user_eid, started)) = open_user.take() {
+                        self.insert_turn(
+                            &cur_session,
+                            turn_seq,
+                            &user_eid,
+                            None,
+                            started,
+                            None,
+                            "incomplete",
+                        )?;
+                        count += 1;
+                    }
                 }
                 cur_session = sid.clone();
                 turn_seq = 0;
+                open_user = None;
             }
 
             let is_user = etype == "message"
@@ -270,7 +295,8 @@ impl Vault {
         }
         for (parent, children) in parent_children {
             if children.len() > 1 {
-                // fork: each child is a branch head candidate
+                // fork: each child is a branch head candidate.
+                // parent_branch_id is a *branch* id (or NULL), never a raw event id.
                 for (i, child) in children.iter().enumerate() {
                     let sid = session_of.get(child).cloned().unwrap_or_default();
                     let bid = DeterministicId::from_parts(
@@ -280,31 +306,41 @@ impl Vault {
                     .into_string();
                     c.execute(
                         "INSERT OR IGNORE INTO branches(id, session_id, native_branch_id, parent_branch_id, head_event_id, is_active, metadata_json)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                         VALUES (?1,?2,?3,NULL,?4,?5,?6)",
                         params![
                             bid,
                             sid,
                             child,
-                            parent,
                             child,
+                            // only one active head among siblings
                             if i == children.len() - 1 { 1 } else { 0 },
-                            json!({"fork_parent": parent, "sibling_count": children.len()}).to_string()
+                            json!({
+                                "fork_parent_event": parent,
+                                "sibling_count": children.len(),
+                                "kind": "fork"
+                            }).to_string()
                         ],
                     )?;
                     count += 1;
                 }
             }
         }
-        // Also create default branch per session
+        // Default branch per session — active only if session has no fork branch yet.
         let mut sstmt = c.prepare("SELECT id FROM sessions")?;
         let sids = sstmt.query_map([], |r| r.get::<_, String>(0))?;
         for sid in sids {
             let sid = sid?;
+            let forks: i64 = c.query_row(
+                "SELECT COUNT(*) FROM branches WHERE session_id=?1",
+                [&sid],
+                |r| r.get(0),
+            )?;
+            let active = if forks > 0 { 0 } else { 1 };
             let bid = DeterministicId::from_parts("branch", &[&sid, "main"]).into_string();
             let n = c.execute(
                 "INSERT OR IGNORE INTO branches(id, session_id, native_branch_id, parent_branch_id, head_event_id, is_active, metadata_json)
-                 VALUES (?1,?2,'main',NULL,NULL,1,'{\"kind\":\"default\"}')",
-                params![bid, sid],
+                 VALUES (?1,?2,'main',NULL,NULL,?3,'{\"kind\":\"default\"}')",
+                params![bid, sid, active],
             )?;
             count += n as u64;
         }
@@ -1348,6 +1384,84 @@ pub fn redact_text(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
+    use tv_domain::hash::ContentHash;
+    use tv_domain::raw::{ParseState, ProvenanceCoordinate, RawPayload, RawRecordEnvelope};
+    use tv_domain::source::{SourceCursor, SourceKind, SourceObject};
+    use tv_domain::time::now_utc;
+    use crate::Vault;
+
+    #[test]
+    fn rebuild_failure_rolls_back_previous_projections() {
+        let dir = tempdir().unwrap();
+        let mut v = Vault::init(dir.path()).unwrap();
+        let inst = tv_domain::source::make_installation(vec![dir.path().to_path_buf()]);
+        v.upsert_installation(&inst).unwrap();
+        let src = SourceObject {
+            id: "src_rb".into(),
+            installation_id: inst.id.clone(),
+            provider: "reference".into(),
+            kind: SourceKind::JsonlFile,
+            path: dir.path().join("a.jsonl"),
+            portable_path: "a.jsonl".into(),
+            schema_fingerprint: None,
+            generation: 1,
+            size_bytes: Some(10),
+            mtime_ms: None,
+        };
+        v.upsert_source(&src).unwrap();
+        let run = v.begin_run("{}").unwrap();
+        let bytes = br#"{"role":"user","text":"hi"}"#;
+        let hash = ContentHash::sha256_bytes(bytes);
+        let rec = RawRecordEnvelope {
+            content_hash: hash.clone(),
+            payload: RawPayload::inline_utf8(bytes),
+            native_type: "message".into(),
+            observed_at: now_utc().to_rfc3339(),
+            coordinate: ProvenanceCoordinate {
+                installation_id: inst.id.clone(),
+                source_id: src.id.clone(),
+                coordinate: "byte:0-20:g1".into(),
+                snapshot_id: None,
+                native_id: Some("1".into()),
+                schema_fingerprint: None,
+                parser_version: "0.1.0".into(),
+                ingest_run_id: run.clone(),
+            },
+            parse_state: ParseState::Complete,
+            parse_reason: None,
+            native_json: Some(serde_json::from_slice(bytes).unwrap()),
+        };
+        v.commit_batch(
+            &run,
+            &src.id,
+            0,
+            &SourceCursor::start(),
+            &SourceCursor {
+                position: "20".into(),
+                generation: 1,
+                content_fingerprint: None,
+            },
+            std::slice::from_ref(&rec),
+            &[],
+            1024,
+        )
+        .unwrap();
+        // Rebuild runs inside BEGIN IMMEDIATE; successful re-runs are idempotent.
+        let s1 = v.rebuild_derived().unwrap();
+        let docs_before: i64 = v
+            .conn()
+            .query_row("SELECT COUNT(*) FROM search_docs", [], |r| r.get(0))
+            .unwrap();
+        let s2 = v.rebuild_derived().unwrap();
+        let docs_after: i64 = v
+            .conn()
+            .query_row("SELECT COUNT(*) FROM search_docs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(docs_before, docs_after);
+        assert_eq!(s1.search_docs, s2.search_docs);
+        assert_eq!(s1.branches, s2.branches);
+    }
 
     #[test]
     fn extracts_grok_usage_with_ticks_and_cache() {

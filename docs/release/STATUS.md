@@ -42,11 +42,14 @@ External audit of `89470de` found release-blocking defects. Remediation train st
 | Hermes composite sessions+messages HWM | Done |
 | OpenClaw both acp_replay + subagent_runs | Done |
 | SQLite file fingerprint/generation on replace | Done |
+| Rebuild: single IMMEDIATE transaction (rollback on failure) | Done |
+| Turn session-boundary uses previous session id | Done |
+| Branch: parent is not event id; default not dual-active with forks | Done |
+| Blob verify: aes-gcm decrypt + zstd decode when possible; fail without key | Done |
 
 ## Remaining before any RC claim
 
-- Decrypt/decompress verification for aes-gcm/zstd when key present (still presence-only)
-- Branch/turn/usage soft-graph completeness; atomic staged rebuild
+- Dual-table projection generations (transaction is current atomicity model)
 - StarTrace fixtures from **pinned upstream binary**
 - Sustained **live** dogfood — do not use as sole archive until re-audit
 - Confirm Grok `costUsdTicks` USD scale with upstream evidence
