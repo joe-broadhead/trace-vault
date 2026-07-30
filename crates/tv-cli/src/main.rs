@@ -590,19 +590,46 @@ fn run() -> Result<i32> {
         Command::Usage => {
             let v = Vault::open(&root)?;
             let rows = v.usage_summary()?;
-            print_out(json, ndjson, &rows, || {
+            let totals = v.usage_totals()?;
+            let payload = serde_json::json!({ "totals": totals, "by_session": rows });
+            print_out(json, ndjson, &payload, || {
+                println!(
+                    "totals records={} in={} out={} cache_r={} cache_w={} reasoning={} native_usd={:?} est_usd={:?}",
+                    totals.get("records").and_then(|x| x.as_i64()).unwrap_or(0),
+                    totals.get("input_tokens").and_then(|x| x.as_i64()).unwrap_or(0),
+                    totals.get("output_tokens").and_then(|x| x.as_i64()).unwrap_or(0),
+                    totals
+                        .get("cache_read_tokens")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0),
+                    totals
+                        .get("cache_write_tokens")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0),
+                    totals
+                        .get("reasoning_tokens")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0),
+                    totals.get("native_cost_usd").and_then(|x| x.as_f64()),
+                    totals.get("estimated_cost_usd").and_then(|x| x.as_f64()),
+                );
                 if rows.is_empty() {
-                    println!("(no usage records)");
+                    println!("(no usage records — run rebuild after ingest)");
                 }
                 for u in &rows {
                     println!(
-                        "session={:?} model={:?} in={} out={} native_cost={:?} est={:?}",
+                        "session={:?} provider={:?} model={:?} in={} out={} cache_r={} cache_w={} reason={} native_usd={:?} est_usd={:?} n={}",
                         u.session_id,
+                        u.provider,
                         u.model,
                         u.input_tokens,
                         u.output_tokens,
+                        u.cache_read_tokens,
+                        u.cache_write_tokens,
+                        u.reasoning_tokens,
                         u.native_cost,
-                        u.estimated_cost
+                        u.estimated_cost,
+                        u.records
                     );
                 }
             })?;

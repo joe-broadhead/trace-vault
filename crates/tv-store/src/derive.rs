@@ -8,7 +8,7 @@ use tv_domain::ids::DeterministicId;
 use tv_domain::time::now_utc;
 use uuid::Uuid;
 
-pub const DERIVATION_VERSION: &str = "m3-derive-0.1.0";
+pub const DERIVATION_VERSION: &str = "m3-derive-0.2.0-usage";
 
 #[derive(Debug, serde::Serialize, Default)]
 pub struct DeriveStats {
@@ -380,9 +380,20 @@ impl Vault {
 
     fn derive_usage(&self) -> Result<u64, crate::vault::StoreError> {
         let c = self.conn();
+        seed_pricing_snapshots(c)?;
+
+        // Targeted scan — avoid matching "token" inside source code tool outputs.
         let mut stmt = c.prepare(
-            "SELECT id, session_id, payload_json, raw_record_id FROM events
-             WHERE payload_json LIKE '%token%' OR payload_json LIKE '%usage%' OR native_type LIKE '%Usage%'",
+            "SELECT e.id, e.session_id, e.payload_json, e.raw_record_id, s.provider
+             FROM events e
+             LEFT JOIN sessions s ON s.id = e.session_id
+             WHERE e.payload_json LIKE '%inputTokens%'
+                OR e.payload_json LIKE '%input_tokens%'
+                OR e.payload_json LIKE '%\"tokens\"%'
+                OR e.payload_json LIKE '%\"usage\"%'
+                OR e.payload_json LIKE '%prompt_tokens%'
+                OR e.payload_json LIKE '%costUsdTicks%'
+                OR e.native_type LIKE '%Usage%'",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -390,52 +401,101 @@ impl Vault {
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
             ))
         })?;
         let mut count = 0u64;
         for row in rows {
-            let (eid, sid, payload, raw_id) = row?;
+            let (eid, sid, payload, raw_id, session_provider) = row?;
             let v: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
-            let usage = v
-                .get("usage")
-                .cloned()
-                .or_else(|| v.get("payload").and_then(|p| p.get("usage")).cloned())
-                .unwrap_or(v.clone());
-            let input = num_field(&usage, &["input_tokens", "input", "prompt_tokens"]);
-            let output = num_field(&usage, &["output_tokens", "output", "completion_tokens"]);
-            if input.is_none() && output.is_none() {
-                continue;
+            // Grok turn usage is cumulative (running totals), not per-turn deltas.
+            let cumulative = is_cumulative_usage_payload(&v);
+            let extracts = extract_usage_records(&v);
+            for (idx, mut u) in extracts.into_iter().enumerate() {
+                if u.input.is_none()
+                    && u.output.is_none()
+                    && u.cache_read.is_none()
+                    && u.cache_write.is_none()
+                    && u.reasoning.is_none()
+                {
+                    continue;
+                }
+                if u.provider.is_none() {
+                    u.provider = session_provider.clone();
+                }
+                // Prefer session provider for grok cumulative so pricing matches.
+                if cumulative && u.provider.as_deref() != Some("grok") {
+                    if session_provider.as_deref() == Some("grok") {
+                        u.provider = Some("grok".into());
+                    }
+                }
+                let (est, price_id) = estimate_cost(c, &u)?;
+                // Prefer native cost when positive; still fill estimated for comparison.
+                // Native 0.0 (common in OpenCode) falls through to estimate for usability.
+                let native = u.native_cost.filter(|c| *c > 0.0);
+                let estimated = est.or(u.native_cost.filter(|c| *c == 0.0));
+                let model_key = u.model.clone().unwrap_or_else(|| "_".into());
+                let id = if cumulative {
+                    // One row per session+model: keep the max running total.
+                    DeterministicId::from_parts("usage", &[&sid, &model_key, "cum"]).into_string()
+                } else if idx == 0 {
+                    DeterministicId::from_parts("usage", &[&eid]).into_string()
+                } else {
+                    DeterministicId::from_parts("usage", &[&eid, &idx.to_string()]).into_string()
+                };
+
+                if cumulative {
+                    // Skip if existing row already has equal-or-higher token total.
+                    let existing: Option<(i64, i64)> = c
+                        .query_row(
+                            "SELECT COALESCE(input_tokens,0)+COALESCE(output_tokens,0),
+                                    COALESCE(input_tokens,0)
+                             FROM usage_records WHERE id=?1",
+                            [&id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .ok();
+                    let new_total = u.input.unwrap_or(0) + u.output.unwrap_or(0);
+                    if let Some((old_total, _)) = existing {
+                        if new_total <= old_total {
+                            continue;
+                        }
+                    }
+                }
+
+                let meta = json!({
+                    "source": "derive_usage",
+                    "model_key": u.model,
+                    "had_native_cost": u.native_cost.is_some(),
+                    "cumulative": cumulative,
+                });
+                c.execute(
+                    "INSERT OR REPLACE INTO usage_records(
+                       id, session_id, event_id, provider, model,
+                       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
+                       native_cost, estimated_cost, currency, pricing_snapshot_id, raw_record_id, metadata_json)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'USD',?13,?14,?15)",
+                    params![
+                        id,
+                        sid,
+                        eid,
+                        u.provider,
+                        u.model,
+                        u.input,
+                        u.output,
+                        u.cache_read,
+                        u.cache_write,
+                        u.reasoning,
+                        native.or(u.native_cost),
+                        estimated,
+                        price_id,
+                        raw_id,
+                        meta.to_string()
+                    ],
+                )?;
+                count += 1;
             }
-            let id = DeterministicId::from_parts("usage", &[&eid]).into_string();
-            let model = usage
-                .get("model")
-                .and_then(|x| x.as_str())
-                .or_else(|| v.get("model").and_then(|x| x.as_str()))
-                .map(|s| s.to_string());
-            c.execute(
-                "INSERT OR REPLACE INTO usage_records(id, session_id, event_id, provider, model,
-                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens,
-                 native_cost, estimated_cost, currency, pricing_snapshot_id, raw_record_id, metadata_json)
-                 VALUES (?1,?2,?3,NULL,?4,?5,?6,NULL,NULL,NULL,NULL,NULL,'USD',NULL,?7,?8)",
-                params![
-                    id,
-                    sid,
-                    eid,
-                    model,
-                    input,
-                    output,
-                    raw_id,
-                    usage.to_string()
-                ],
-            )?;
-            count += 1;
         }
-        // Seed a default pricing snapshot
-        c.execute(
-            "INSERT OR IGNORE INTO pricing_snapshots(id, provider, model, effective_from, effective_to, currency, input_per_mtok, output_per_mtok, metadata_json)
-             VALUES ('price_default', 'generic', '*', '2020-01-01T00:00:00Z', NULL, 'USD', 1.0, 3.0, '{\"note\":\"placeholder snapshot for estimates\"}')",
-            [],
-        )?;
         Ok(count)
     }
 
@@ -629,23 +689,549 @@ fn payload_role(payload: &str) -> Option<&str> {
     }
 }
 
+/// Grok reports USD as integer ticks; live samples show 1 tick = 1e-9 USD.
+const GROK_COST_USD_TICKS_PER_DOLLAR: f64 = 1_000_000_000.0;
+
+#[derive(Debug, Clone, Default)]
+struct UsageExtract {
+    provider: Option<String>,
+    model: Option<String>,
+    input: Option<i64>,
+    output: Option<i64>,
+    cache_read: Option<i64>,
+    cache_write: Option<i64>,
+    reasoning: Option<i64>,
+    native_cost: Option<f64>,
+}
+
 fn num_field(v: &Value, keys: &[&str]) -> Option<i64> {
     for k in keys {
         if let Some(x) = v.get(*k) {
-            if let Some(n) = x.as_i64() {
+            if let Some(n) = num_from_value(x) {
                 return Some(n);
-            }
-            if let Some(n) = x.as_f64() {
-                return Some(n as i64);
-            }
-            if let Some(s) = x.as_str() {
-                if let Ok(n) = s.parse() {
-                    return Some(n);
-                }
             }
         }
     }
     None
+}
+
+fn num_from_value(x: &Value) -> Option<i64> {
+    if let Some(n) = x.as_i64() {
+        return Some(n);
+    }
+    if let Some(n) = x.as_u64() {
+        return Some(n as i64);
+    }
+    if let Some(n) = x.as_f64() {
+        return Some(n as i64);
+    }
+    if let Some(s) = x.as_str() {
+        if let Ok(n) = s.parse::<i64>() {
+            return Some(n);
+        }
+        if let Ok(n) = s.parse::<f64>() {
+            return Some(n as i64);
+        }
+    }
+    None
+}
+
+fn f64_field(v: &Value, keys: &[&str]) -> Option<f64> {
+    for k in keys {
+        if let Some(x) = v.get(*k) {
+            if let Some(n) = f64_from_value(x) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn f64_from_value(x: &Value) -> Option<f64> {
+    if let Some(n) = x.as_f64() {
+        return Some(n);
+    }
+    if let Some(n) = x.as_i64() {
+        return Some(n as f64);
+    }
+    if let Some(n) = x.as_u64() {
+        return Some(n as f64);
+    }
+    if let Some(s) = x.as_str() {
+        if let Ok(n) = s.parse::<f64>() {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn str_field(v: &Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Grok (and similar) emit running totals on each turn_completed — not deltas.
+fn is_cumulative_usage_payload(root: &Value) -> bool {
+    if root.pointer("/params/update/usage").is_some() {
+        return true;
+    }
+    if root
+        .pointer("/params/update/sessionUpdate")
+        .and_then(|x| x.as_str())
+        .is_some_and(|s| s.contains("turn") || s.contains("agent"))
+    {
+        return true;
+    }
+    // costUsdTicks is Grok's native cumulative cost unit.
+    root.get("costUsdTicks").is_some()
+        || root.pointer("/usage/costUsdTicks").is_some()
+        || root.pointer("/params/update/usage/costUsdTicks").is_some()
+}
+
+/// Pull token/cost blobs from known provider shapes into one or more records.
+fn extract_usage_records(root: &Value) -> Vec<UsageExtract> {
+    let mut out = Vec::new();
+    let mut seen_blobs: Vec<Value> = Vec::new();
+
+    // Direct / shallow locations (OpenCode message, generic)
+    for blob in [
+        root.get("usage"),
+        root.get("tokens"),
+        root.pointer("/message/usage"),
+        root.pointer("/message/tokens"),
+        root.pointer("/payload/usage"),
+        root.pointer("/params/update/usage"),
+        root.pointer("/params/usage"),
+        root.pointer("/update/usage"),
+        // Claude-style assistant message wrapper already is the event payload sometimes
+        root.get("message").and_then(|m| m.get("usage")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        seen_blobs.push(blob.clone());
+    }
+
+    // OpenCode: tokens live next to cost/modelID on the message payload itself.
+    if root.get("tokens").is_some()
+        || (root.get("input").is_some() && root.get("output").is_some())
+    {
+        seen_blobs.push(root.clone());
+    }
+
+    // Grok per-model breakdown
+    if let Some(model_usage) = root
+        .pointer("/params/update/usage/modelUsage")
+        .or_else(|| root.pointer("/usage/modelUsage"))
+        .and_then(|x| x.as_object())
+    {
+        for (model, blob) in model_usage {
+            let mut u = parse_usage_blob(blob, root);
+            u.model = Some(model.clone());
+            if u.provider.is_none() {
+                u.provider = Some("grok".into());
+            }
+            if has_any_tokens(&u) {
+                out.push(u);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    for blob in seen_blobs {
+        let u = parse_usage_blob(&blob, root);
+        if has_any_tokens(&u) {
+            out.push(u);
+        }
+    }
+
+    // Dedup identical token totals (same event may match multiple paths)
+    let mut deduped = Vec::new();
+    for u in out {
+        if deduped.iter().any(|e: &UsageExtract| {
+            e.input == u.input
+                && e.output == u.output
+                && e.cache_read == u.cache_read
+                && e.model == u.model
+        }) {
+            continue;
+        }
+        deduped.push(u);
+    }
+    deduped
+}
+
+fn has_any_tokens(u: &UsageExtract) -> bool {
+    u.input.is_some()
+        || u.output.is_some()
+        || u.cache_read.is_some()
+        || u.cache_write.is_some()
+        || u.reasoning.is_some()
+}
+
+fn parse_usage_blob(blob: &Value, root: &Value) -> UsageExtract {
+    // Nested tokens object (OpenCode part/message: tokens: {input, output, cache:{read,write}})
+    let tokens = blob.get("tokens").unwrap_or(blob);
+
+    let input = num_field(
+        tokens,
+        &[
+            "input_tokens",
+            "inputTokens",
+            "input",
+            "prompt_tokens",
+            "promptTokens",
+        ],
+    )
+    .or_else(|| num_field(blob, &["input_tokens", "inputTokens", "input", "prompt_tokens"]));
+
+    let output = num_field(
+        tokens,
+        &[
+            "output_tokens",
+            "outputTokens",
+            "output",
+            "completion_tokens",
+            "completionTokens",
+        ],
+    )
+    .or_else(|| num_field(blob, &["output_tokens", "outputTokens", "output", "completion_tokens"]));
+
+    let cache_read = num_field(
+        tokens,
+        &[
+            "cache_read_input_tokens",
+            "cache_read_tokens",
+            "cacheReadTokens",
+            "cachedReadTokens",
+            "cache_read",
+            "cacheRead",
+            "cached_tokens",
+        ],
+    )
+    .or_else(|| {
+        tokens
+            .get("cache")
+            .and_then(|c| num_field(c, &["read", "cache_read", "input"]))
+    })
+    .or_else(|| {
+        // Claude: cache_creation is write-ish; cache_read_input_tokens already covered
+        num_field(
+            blob,
+            &[
+                "cache_read_input_tokens",
+                "cachedReadTokens",
+                "cacheReadTokens",
+                "cacheRead",
+            ],
+        )
+    });
+
+    let cache_write = num_field(
+        tokens,
+        &[
+            "cache_creation_input_tokens",
+            "cache_write_tokens",
+            "cacheWriteTokens",
+            "cache_write",
+            "cacheWrite",
+        ],
+    )
+    .or_else(|| {
+        tokens
+            .get("cache")
+            .and_then(|c| num_field(c, &["write", "cache_write", "creation"]))
+    })
+    .or_else(|| {
+        num_field(
+            blob,
+            &[
+                "cache_creation_input_tokens",
+                "cacheWriteTokens",
+                "cacheWrite",
+            ],
+        )
+    })
+    .or_else(|| {
+        // Claude nested cache_creation totals
+        blob.pointer("/cache_creation")
+            .and_then(|cc| {
+                let a = num_field(cc, &["ephemeral_1h_input_tokens"]).unwrap_or(0);
+                let b = num_field(cc, &["ephemeral_5m_input_tokens"]).unwrap_or(0);
+                if a + b > 0 {
+                    Some(a + b)
+                } else {
+                    None
+                }
+            })
+    });
+
+    let reasoning = num_field(
+        tokens,
+        &[
+            "reasoning_tokens",
+            "reasoningTokens",
+            "reasoning",
+            "thinking_tokens",
+        ],
+    )
+    .or_else(|| num_field(blob, &["reasoning_tokens", "reasoningTokens", "reasoning"]));
+
+    let native_cost = extract_native_cost(blob)
+        .or_else(|| extract_native_cost(tokens))
+        .or_else(|| extract_native_cost(root));
+
+    let model = str_field(
+        blob,
+        &["model", "modelID", "model_id", "modelName", "model_name"],
+    )
+    .or_else(|| {
+        str_field(
+            root,
+            &["model", "modelID", "model_id", "modelName"],
+        )
+    })
+    .or_else(|| {
+        root.pointer("/message/model")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+    })
+    .or_else(|| {
+        // Grok single-key modelUsage already handled; try top-level modelUsage sole key
+        root.pointer("/params/update/usage/modelUsage")
+            .and_then(|m| m.as_object())
+            .and_then(|o| {
+                if o.len() == 1 {
+                    o.keys().next().cloned()
+                } else {
+                    None
+                }
+            })
+    });
+
+    let provider = str_field(blob, &["provider", "providerID", "provider_id"])
+        .or_else(|| str_field(root, &["provider", "providerID", "provider_id"]))
+        .or_else(|| {
+            root.pointer("/message/provider")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+        });
+
+    UsageExtract {
+        provider,
+        model,
+        input,
+        output,
+        cache_read,
+        cache_write,
+        reasoning,
+        native_cost,
+    }
+}
+
+fn extract_native_cost(v: &Value) -> Option<f64> {
+    // Grok ticks → USD
+    if let Some(ticks) = f64_field(v, &["costUsdTicks", "cost_usd_ticks"]) {
+        return Some(ticks / GROK_COST_USD_TICKS_PER_DOLLAR);
+    }
+    // Pi: usage.cost.total
+    if let Some(cost_obj) = v.get("cost") {
+        if let Some(total) = f64_field(cost_obj, &["total", "amount", "usd"]) {
+            return Some(total);
+        }
+        // cost as plain number
+        if let Some(n) = f64_from_value(cost_obj) {
+            return Some(n);
+        }
+    }
+    f64_field(
+        v,
+        &[
+            "native_cost",
+            "cost_usd",
+            "total_cost",
+            "totalCost",
+            "costUsd",
+            "price",
+        ],
+    )
+}
+
+fn seed_pricing_snapshots(c: &rusqlite::Connection) -> Result<(), crate::vault::StoreError> {
+    // USD per million tokens. Snapshot catalog for estimates when native cost missing.
+    // Rates are approximate operator defaults — override via future pricing CLI/import.
+    let rows: &[(&str, &str, &str, f64, f64, f64, f64)] = &[
+        // id, provider, model, in, out, cache_read, cache_write
+        (
+            "price_generic_star",
+            "generic",
+            "*",
+            1.0,
+            3.0,
+            0.1,
+            1.25,
+        ),
+        (
+            "price_claude_sonnet",
+            "anthropic",
+            "claude-sonnet-4",
+            3.0,
+            15.0,
+            0.30,
+            3.75,
+        ),
+        (
+            "price_claude_sonnet5",
+            "anthropic",
+            "claude-sonnet-5",
+            3.0,
+            15.0,
+            0.30,
+            3.75,
+        ),
+        (
+            "price_claude_opus",
+            "anthropic",
+            "claude-opus-4",
+            15.0,
+            75.0,
+            1.50,
+            18.75,
+        ),
+        (
+            "price_claude_haiku",
+            "anthropic",
+            "claude-haiku-4",
+            0.80,
+            4.0,
+            0.08,
+            1.0,
+        ),
+        (
+            "price_grok_45_build",
+            "grok",
+            "grok-4.5-build",
+            3.0,
+            15.0,
+            0.75,
+            3.75,
+        ),
+        ("price_grok_star", "grok", "*", 3.0, 15.0, 0.75, 3.75),
+        (
+            "price_gpt_55",
+            "openai",
+            "gpt-5.5",
+            2.5,
+            10.0,
+            0.625,
+            3.125,
+        ),
+        ("price_gpt_4o", "openai", "gpt-4o", 2.5, 10.0, 1.25, 6.25),
+        ("price_openai_star", "openai", "*", 2.5, 10.0, 0.625, 3.125),
+        (
+            "price_deepseek_v4",
+            "openrouter",
+            "deepseek/deepseek-v4-pro",
+            0.5,
+            2.0,
+            0.05,
+            0.5,
+        ),
+        ("price_openrouter_star", "openrouter", "*", 1.0, 3.0, 0.1, 1.0),
+        // legacy default id kept for older vaults
+        ("price_default", "generic", "*", 1.0, 3.0, 0.1, 1.25),
+    ];
+    for (id, provider, model, inn, out, cr, cw) in rows {
+        c.execute(
+            "INSERT OR IGNORE INTO pricing_snapshots(
+               id, provider, model, effective_from, effective_to, currency,
+               input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, metadata_json)
+             VALUES (?1,?2,?3,'2020-01-01T00:00:00Z',NULL,'USD',?4,?5,?6,?7,?8)",
+            params![
+                id,
+                provider,
+                model,
+                inn,
+                out,
+                cr,
+                cw,
+                r#"{"note":"seed catalog for estimated_cost; override as needed"}"#
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn estimate_cost(
+    c: &rusqlite::Connection,
+    u: &UsageExtract,
+) -> Result<(Option<f64>, Option<String>), crate::vault::StoreError> {
+    let model = u.model.as_deref().unwrap_or("*");
+    let provider = u.provider.as_deref().unwrap_or("generic");
+
+    // Prefer exact model match, then provider+*, then generic+*.
+    let row: Option<(String, f64, f64, Option<f64>, Option<f64>)> = c
+        .query_row(
+            "SELECT id, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok
+             FROM pricing_snapshots
+             WHERE (provider = ?1 AND model = ?2)
+                OR (provider = ?1 AND model = '*')
+                OR (provider = 'generic' AND model = '*')
+             ORDER BY
+               CASE WHEN provider = ?1 AND model = ?2 THEN 0
+                    WHEN provider = ?1 AND model = '*' THEN 1
+                    ELSE 2 END,
+               effective_from DESC
+             LIMIT 1",
+            params![provider, model],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
+            },
+        )
+        .ok();
+
+    let Some((id, in_rate, out_rate, cr_rate, cw_rate)) = row else {
+        return Ok((None, None));
+    };
+
+    let input = u.input.unwrap_or(0) as f64;
+    let output = u.output.unwrap_or(0) as f64;
+    let cache_read = u.cache_read.unwrap_or(0) as f64;
+    let cache_write = u.cache_write.unwrap_or(0) as f64;
+
+    // Cache reads are usually a subset of input; bill non-cached input at full rate.
+    let non_cached = if cache_read > 0.0 && cache_read <= input {
+        input - cache_read
+    } else {
+        input
+    };
+    let cr = cr_rate.unwrap_or(in_rate * 0.1);
+    let cw = cw_rate.unwrap_or(in_rate * 1.25);
+
+    let usd = (non_cached / 1_000_000.0) * in_rate
+        + (cache_read / 1_000_000.0) * cr
+        + (cache_write / 1_000_000.0) * cw
+        + (output / 1_000_000.0) * out_rate;
+
+    if usd > 0.0 || input + output + cache_read + cache_write > 0.0 {
+        Ok((Some(usd), Some(id)))
+    } else {
+        Ok((None, Some(id)))
+    }
 }
 
 fn extract_path(v: &Value) -> Option<String> {
@@ -711,6 +1297,117 @@ pub fn redact_text(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_grok_usage_with_ticks_and_cache() {
+        let v = json!({
+            "params": {
+                "update": {
+                    "sessionUpdate": "turn_completed",
+                    "usage": {
+                        "inputTokens": 1000,
+                        "outputTokens": 50,
+                        "cachedReadTokens": 400,
+                        "reasoningTokens": 10,
+                        "costUsdTicks": 2_500_000_000i64,
+                        "modelUsage": {
+                            "grok-4.5-build": {
+                                "inputTokens": 1000,
+                                "outputTokens": 50,
+                                "cachedReadTokens": 400,
+                                "reasoningTokens": 10,
+                                "costUsdTicks": 2_500_000_000i64
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let rows = extract_usage_records(&v);
+        assert_eq!(rows.len(), 1);
+        let u = &rows[0];
+        assert_eq!(u.model.as_deref(), Some("grok-4.5-build"));
+        assert_eq!(u.input, Some(1000));
+        assert_eq!(u.output, Some(50));
+        assert_eq!(u.cache_read, Some(400));
+        assert_eq!(u.reasoning, Some(10));
+        assert!((u.native_cost.unwrap() - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn extracts_opencode_tokens_and_model() {
+        let v = json!({
+            "role": "assistant",
+            "modelID": "gpt-5.5",
+            "providerID": "openai",
+            "cost": 0,
+            "tokens": {
+                "total": 14752,
+                "input": 11115,
+                "output": 24,
+                "reasoning": 29,
+                "cache": {"write": 0, "read": 3584}
+            }
+        });
+        let rows = extract_usage_records(&v);
+        assert!(!rows.is_empty());
+        let u = &rows[0];
+        assert_eq!(u.model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(u.provider.as_deref(), Some("openai"));
+        assert_eq!(u.input, Some(11115));
+        assert_eq!(u.output, Some(24));
+        assert_eq!(u.cache_read, Some(3584));
+        assert_eq!(u.cache_write, Some(0));
+        assert_eq!(u.reasoning, Some(29));
+    }
+
+    #[test]
+    fn extracts_claude_message_usage() {
+        let v = json!({
+            "message": {
+                "model": "claude-sonnet-5",
+                "usage": {
+                    "input_tokens": 2,
+                    "cache_creation_input_tokens": 100,
+                    "cache_read_input_tokens": 50,
+                    "output_tokens": 9
+                }
+            }
+        });
+        let rows = extract_usage_records(&v);
+        assert!(!rows.is_empty());
+        let u = &rows[0];
+        assert_eq!(u.model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(u.input, Some(2));
+        assert_eq!(u.output, Some(9));
+        assert_eq!(u.cache_read, Some(50));
+        assert_eq!(u.cache_write, Some(100));
+    }
+
+    #[test]
+    fn extracts_pi_usage_with_cost_total() {
+        let v = json!({
+            "message": {
+                "model": "deepseek/deepseek-v4-pro",
+                "provider": "openrouter",
+                "usage": {
+                    "input": 25,
+                    "output": 26,
+                    "cacheRead": 1664,
+                    "cacheWrite": 0,
+                    "reasoning": 20,
+                    "cost": {"total": 0.000039527}
+                }
+            }
+        });
+        let rows = extract_usage_records(&v);
+        assert!(!rows.is_empty());
+        let u = &rows[0];
+        assert_eq!(u.input, Some(25));
+        assert_eq!(u.output, Some(26));
+        assert_eq!(u.cache_read, Some(1664));
+        assert!((u.native_cost.unwrap() - 0.000039527).abs() < 1e-12);
+    }
 
     #[test]
     fn redacts_keys() {

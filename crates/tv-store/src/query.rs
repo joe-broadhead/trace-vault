@@ -51,11 +51,16 @@ pub struct SearchHit {
 #[derive(Debug, Serialize)]
 pub struct UsageSummary {
     pub session_id: Option<String>,
+    pub provider: Option<String>,
     pub model: Option<String>,
     pub input_tokens: i64,
     pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
     pub native_cost: Option<f64>,
     pub estimated_cost: Option<f64>,
+    pub records: i64,
 }
 
 impl Vault {
@@ -296,21 +301,63 @@ impl Vault {
 
     pub fn usage_summary(&self) -> Result<Vec<UsageSummary>, crate::vault::StoreError> {
         let mut stmt = self.conn().prepare(
-            "SELECT session_id, model,
-                    COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-                    SUM(native_cost), SUM(estimated_cost)
-             FROM usage_records GROUP BY session_id, model",
+            "SELECT session_id, provider, model,
+                    COALESCE(SUM(input_tokens),0),
+                    COALESCE(SUM(output_tokens),0),
+                    COALESCE(SUM(cache_read_tokens),0),
+                    COALESCE(SUM(cache_write_tokens),0),
+                    COALESCE(SUM(reasoning_tokens),0),
+                    SUM(native_cost),
+                    SUM(estimated_cost),
+                    COUNT(*)
+             FROM usage_records
+             GROUP BY session_id, provider, model
+             ORDER BY COALESCE(SUM(estimated_cost), SUM(native_cost), 0) DESC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(UsageSummary {
                 session_id: r.get(0)?,
-                model: r.get(1)?,
-                input_tokens: r.get(2)?,
-                output_tokens: r.get(3)?,
-                native_cost: r.get(4)?,
-                estimated_cost: r.get(5)?,
+                provider: r.get(1)?,
+                model: r.get(2)?,
+                input_tokens: r.get(3)?,
+                output_tokens: r.get(4)?,
+                cache_read_tokens: r.get(5)?,
+                cache_write_tokens: r.get(6)?,
+                reasoning_tokens: r.get(7)?,
+                native_cost: r.get(8)?,
+                estimated_cost: r.get(9)?,
+                records: r.get(10)?,
             })
         })?;
         Ok(rows.filter_map(|x| x.ok()).collect())
+    }
+
+    /// Vault-wide usage rollup (all sessions).
+    pub fn usage_totals(&self) -> Result<serde_json::Value, crate::vault::StoreError> {
+        let row = self.conn().query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(input_tokens),0),
+                    COALESCE(SUM(output_tokens),0),
+                    COALESCE(SUM(cache_read_tokens),0),
+                    COALESCE(SUM(cache_write_tokens),0),
+                    COALESCE(SUM(reasoning_tokens),0),
+                    SUM(native_cost),
+                    SUM(estimated_cost)
+             FROM usage_records",
+            [],
+            |r| {
+                Ok(serde_json::json!({
+                    "records": r.get::<_, i64>(0)?,
+                    "input_tokens": r.get::<_, i64>(1)?,
+                    "output_tokens": r.get::<_, i64>(2)?,
+                    "cache_read_tokens": r.get::<_, i64>(3)?,
+                    "cache_write_tokens": r.get::<_, i64>(4)?,
+                    "reasoning_tokens": r.get::<_, i64>(5)?,
+                    "native_cost_usd": r.get::<_, Option<f64>>(6)?,
+                    "estimated_cost_usd": r.get::<_, Option<f64>>(7)?,
+                }))
+            },
+        )?;
+        Ok(row)
     }
 }
