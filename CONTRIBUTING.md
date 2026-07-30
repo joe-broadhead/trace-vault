@@ -12,7 +12,14 @@
 3. `cargo clippy --workspace --all-targets -- -D warnings`
 4. `cargo fmt --all`
 5. Update docs/fixtures when contracts change.
-6. Direct push to `main` is allowed during private RC velocity; protect `main` before public launch.
+6. Direct push to `main` is allowed for the owner during private RC velocity.
+7. Before public launch, enable GitHub branch protection per `docs/release/BRANCH_PROTECTION.md`.
+
+## Evidence gates
+- Claim matrix: `docs/architecture/CLAIM_MATRIX.md`
+- Soak: `./scripts/soak.sh`
+- Dogfood: `./scripts/dogfood-qualify.sh`
+- Sign: `./scripts/sign-release.sh`
 
 ## Adding a provider
 See [`docs/providers/ADAPTER_AUTHORING.md`](docs/providers/ADAPTER_AUTHORING.md).

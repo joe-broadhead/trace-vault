@@ -48,3 +48,12 @@ sbom:
 
 notices:
     ./scripts/generate-third-party-notices.sh
+
+soak:
+    ./scripts/soak.sh
+
+dogfood:
+    ./scripts/dogfood-qualify.sh
+
+sign:
+    ./scripts/sign-release.sh

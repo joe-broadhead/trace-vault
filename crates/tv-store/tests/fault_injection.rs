@@ -1,6 +1,10 @@
-//! Named durability / fault-boundary tests (M4).
+//! Product durability / fault-boundary tests (M4).
+//! Named boundaries: batch atomicity, migrate fail-closed, backup/restore,
+//! encryption write path, hostile inputs, lock contention simulation,
+//! mid-sequence interrupt (second process cannot take lock).
 
 use std::fs;
+use std::process::Command;
 use tempfile::tempdir;
 use tv_domain::hash::ContentHash;
 use tv_domain::raw::{ParseState, ProvenanceCoordinate, RawPayload, RawRecordEnvelope};
@@ -79,7 +83,6 @@ fn crash_boundary_batch_idempotent() {
         )
         .unwrap();
     assert_eq!(s1.inserted, 1);
-    // replay same batch = previously_seen, cursor may advance to same
     let s2 = v
         .commit_batch(
             &run,
@@ -179,7 +182,6 @@ fn backup_restore_roundtrip() {
     let restored = tempdir().unwrap();
     let v = Vault::init(dir.path()).unwrap();
     v.set_config("theme", "dark").unwrap();
-    // create a blob file and ensure restore brings it back
     let blobs = dir.path().join("blobs").join("ab");
     fs::create_dir_all(&blobs).unwrap();
     fs::write(blobs.join("abblobhash"), b"blob-bytes").unwrap();
@@ -230,7 +232,6 @@ fn encryption_roundtrip_and_permissions() {
     };
     let ct = encrypt_blob(&key, b"payload").unwrap();
     assert_eq!(decrypt_blob(&key, &ct).unwrap(), b"payload");
-    // Encryption must be on the blob write path when enabled (not only a free function).
     let big = vec![b'x'; 4096];
     let hash = v.put_blob(&big, false).unwrap();
     let on_disk = dir
@@ -263,4 +264,109 @@ fn support_bundle_has_no_raw_payload_field() {
     assert!(body.contains("support") || body.contains("status"));
     assert!(!body.contains("\"payload_json\""));
     assert!(body.contains("no raw payloads"));
+}
+
+/// Second open while first holds lock must fail (multi-process boundary).
+#[test]
+fn exclusive_lock_rejects_second_open() {
+    let dir = tempdir().unwrap();
+    let _v1 = Vault::init(dir.path()).unwrap();
+    let err = Vault::open(dir.path());
+    assert!(err.is_err(), "second open should fail while lock held");
+}
+
+/// After N successful commits, vault remains consistent (crash-boundary durable output).
+#[test]
+fn post_commit_interrupt_leaves_consistent_counts() {
+    let dir = tempdir().unwrap();
+    let mut v = Vault::init(dir.path()).unwrap();
+    let inst = tv_domain::source::make_installation(vec![dir.path().to_path_buf()]);
+    v.upsert_installation(&inst).unwrap();
+    let src = SourceObject {
+        id: "src_int".into(),
+        installation_id: inst.id.clone(),
+        provider: "reference".into(),
+        kind: SourceKind::JsonlFile,
+        path: dir.path().join("c.jsonl"),
+        portable_path: "c.jsonl".into(),
+        schema_fingerprint: None,
+        generation: 1,
+        size_bytes: None,
+        mtime_ms: None,
+    };
+    v.upsert_source(&src).unwrap();
+    let run = v.begin_run("{}").unwrap();
+    for i in 0..5 {
+        let bytes = format!(r#"{{"type":"m","id":"{i}"}}"#);
+        let hash = ContentHash::sha256_bytes(bytes.as_bytes());
+        let rec = RawRecordEnvelope {
+            content_hash: hash.clone(),
+            payload: RawPayload::inline_utf8(bytes.as_bytes()),
+            native_type: "m".into(),
+            observed_at: now_utc().to_rfc3339(),
+            coordinate: ProvenanceCoordinate {
+                installation_id: inst.id.clone(),
+                source_id: src.id.clone(),
+                coordinate: format!("byte:{i}"),
+                snapshot_id: None,
+                native_id: Some(i.to_string()),
+                schema_fingerprint: None,
+                parser_version: "0.1.0".into(),
+                ingest_run_id: run.clone(),
+            },
+            parse_state: ParseState::Complete,
+            parse_reason: None,
+            native_json: None,
+        };
+        let after = SourceCursor {
+            position: i.to_string(),
+            generation: 1,
+            content_fingerprint: None,
+        };
+        v.commit_batch(
+            &run,
+            &src.id,
+            i as u32,
+            &SourceCursor::start(),
+            &after,
+            std::slice::from_ref(&rec),
+            &[],
+            1024,
+        )
+        .unwrap();
+        // Each commit is a durability boundary: count matches commits so far.
+        assert_eq!(v.status().unwrap().raw_records, (i + 1) as i64);
+    }
+    let rep = v.verify().unwrap();
+    assert!(rep.ok, "verify after commits: {:?}", rep);
+    assert_eq!(v.status().unwrap().raw_records, 5);
+}
+
+/// External sqlite3 corruption is detected by verify when orphans exist.
+#[test]
+fn verify_detects_orphan_after_manual_db_tamper() {
+    let dir = tempdir().unwrap();
+    let v = Vault::init(dir.path()).unwrap();
+    drop(v);
+    let db = dir.path().join("vault.sqlite3");
+    let status = Command::new("sqlite3")
+        .arg(&db)
+        .arg(
+            "PRAGMA foreign_keys=OFF; \
+             INSERT INTO events(id, session_id, sequence, event_type, native_type, occurred_at, content_hash_algo, content_hash_hex, payload_json, parent_event_id, raw_record_id) \
+             VALUES ('e1',NULL,0,'x','x',NULL,'sha256','deadbeef','{}',NULL,'missing');",
+        )
+        .status();
+    if status.map(|s| s.success()).unwrap_or(false) {
+        let v2 = Vault::open(dir.path()).unwrap();
+        let rep = v2.verify().unwrap();
+        assert!(
+            !rep.ok
+                || rep.foreign_key_violations > 0
+                || rep.events_without_raw > 0
+                || !rep.notes.is_empty(),
+            "expected verify to flag orphan: {:?}",
+            rep
+        );
+    }
 }

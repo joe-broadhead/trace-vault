@@ -1,6 +1,9 @@
 //! Shared black-box adapter conformance suite.
 
-use crate::providers::{ClaudeCodeAdapter, PiAdapter, StarTraceAdapter};
+use crate::providers::{
+    ClaudeCodeAdapter, CodexAdapter, GrokAdapter, HermesAdapter, OpenClawAdapter, OpenCodeAdapter,
+    PiAdapter, StarTraceAdapter,
+};
 use crate::reference::ReferenceJsonlAdapter;
 use crate::registry;
 use crate::sdk::{Adapter, AdapterContext, JsonlLine};
@@ -41,7 +44,12 @@ pub fn run_all_suites() -> MultiConformanceReport {
         run_reference_suite(),
         run_jsonl_adapter_suite(&PiAdapter, "pi"),
         run_jsonl_adapter_suite(&ClaudeCodeAdapter, "claude-code"),
+        run_jsonl_adapter_suite(&CodexAdapter, "codex"),
+        run_jsonl_adapter_suite(&GrokAdapter, "grok"),
         run_startrace_suite(),
+        run_sqlite_fixture_suite(&OpenCodeAdapter, "opencode", "opencode/opencode.db"),
+        run_sqlite_fixture_suite(&HermesAdapter, "hermes", "hermes/state.db"),
+        run_sqlite_fixture_suite(&OpenClawAdapter, "openclaw", "openclaw/openclaw.sqlite"),
     ];
     // registry smoke
     let mut cases = vec![];
@@ -108,6 +116,9 @@ fn run_jsonl_adapter_suite(adapter: &dyn Adapter, label: &str) -> ConformanceRep
         }
         "codex" => {
             br#"{"timestamp":"2026-07-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}"#.to_vec()
+        }
+        "grok" => {
+            br#"{"type":"message","id":"g1","session_id":"s1","role":"user","content":"hi","timestamp":"2026-07-01T00:00:00Z"}"#.to_vec()
         }
         _ => {
             br#"{"type":"message","id":"a1","session_id":"s1","sessionId":"s1","uuid":"u1","role":"user","content":"hi"}"#.to_vec()
@@ -239,6 +250,78 @@ fn run_startrace_suite() -> ConformanceReport {
     let passed = cases.iter().all(|c| c.ok);
     ConformanceReport {
         adapter: "startrace".into(),
+        parser_version: adapter.parser_version().into(),
+        passed,
+        cases,
+    }
+}
+
+fn run_sqlite_fixture_suite(
+    adapter: &dyn Adapter,
+    label: &str,
+    fixture_rel: &str,
+) -> ConformanceReport {
+    let mut cases = Vec::new();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/providers")
+        .join(fixture_rel);
+    if !path.exists() {
+        return ConformanceReport {
+            adapter: label.into(),
+            parser_version: adapter.parser_version().into(),
+            passed: false,
+            cases: vec![CaseResult {
+                name: "fixture_present".into(),
+                ok: false,
+                detail: path.display().to_string(),
+            }],
+        };
+    }
+    let ctx = AdapterContext {
+        installation_id: "inst".into(),
+        source: SourceObject {
+            id: format!("src_{label}"),
+            installation_id: "inst".into(),
+            provider: label.into(),
+            kind: SourceKind::SqliteDb,
+            path: path.clone(),
+            portable_path: fixture_rel.into(),
+            schema_fingerprint: None,
+            generation: 1,
+            size_bytes: None,
+            mtime_ms: None,
+        },
+        ingest_run_id: "run".into(),
+        parser_version: adapter.parser_version().into(),
+        read_path: path,
+    };
+    cases.push(CaseResult {
+        name: "schema_fingerprint".into(),
+        ok: adapter.schema_fingerprint(&ctx).ok().is_some(),
+        detail: format!("{:?}", adapter.schema_fingerprint(&ctx)),
+    });
+    match adapter.read_sqlite_batch(&ctx, &SourceCursor::start(), 200) {
+        Ok((raws, _ems, _)) => {
+            cases.push(CaseResult {
+                name: "read_batch".into(),
+                ok: !raws.is_empty(),
+                detail: format!("raw={}", raws.len()),
+            });
+            cases.push(CaseResult {
+                name: "provenance".into(),
+                ok: raws.iter().all(|r| !r.content_hash.hex.is_empty()),
+                detail: "ok".into(),
+            });
+        }
+        Err(e) => cases.push(CaseResult {
+            name: "read_batch".into(),
+            ok: false,
+            detail: e.to_string(),
+        }),
+    }
+    let passed = cases.iter().all(|c| c.ok);
+    ConformanceReport {
+        adapter: label.into(),
         parser_version: adapter.parser_version().into(),
         passed,
         cases,

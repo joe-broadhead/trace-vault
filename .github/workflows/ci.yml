@@ -42,8 +42,13 @@ jobs:
         with:
           command: check licenses bans sources
           arguments: --all-features
+      - name: accelerated soak
+        run: |
+          cargo build --locked --release -p tv-cli
+          SOAK_CYCLES=20 TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/soak.sh
+      - name: dogfood qualify
+        run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/dogfood-qualify.sh /tmp/dogfood-report.json
 
-  # Optional second OS for package matrix
   macos:
     runs-on: macos-latest
     steps:
@@ -56,4 +61,22 @@ jobs:
       - name: test
         run: cargo test --locked --workspace
       - name: build release
+        run: cargo build --locked --release -p tv-cli
+      - name: package smoke
+        run: |
+          ./scripts/release-candidate.sh
+          ./scripts/clean-install-smoke.sh dist/trace-vault-*-*.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: test (experimental)
+        run: cargo test --locked --workspace
+      - name: build release (experimental)
         run: cargo build --locked --release -p tv-cli

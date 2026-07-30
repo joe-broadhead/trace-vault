@@ -100,6 +100,12 @@ encrypt-key support-bundle adapters conformance completions
 
 Exit codes: `0` ok · `1` error · `2` ingest warnings · `3` verify fail · `4` conformance fail · `5` not found.
 
+## Product contract
+
+- Vision: [`docs/VISION.md`](docs/VISION.md)
+- Glossary: [`docs/GLOSSARY.md`](docs/GLOSSARY.md)
+- Claim matrix: [`docs/architecture/CLAIM_MATRIX.md`](docs/architecture/CLAIM_MATRIX.md)
+
 ## Development
 
 ```sh
@@ -107,6 +113,8 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 just ci   # if just is installed
+./scripts/soak.sh
+./scripts/dogfood-qualify.sh
 ```
 
 ## Release candidate
