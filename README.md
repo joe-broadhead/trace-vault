@@ -1,8 +1,8 @@
 # trace-vault
 
-**Pre-release (M3 product surface).** Local-first, lossless master database of agent work traces.
+**Pre-release (M4 hardened).** Local-first, lossless master database of agent work traces.
 
-> Status: **private development**. M1 core + M2 eight providers + M3 identity/lineage/search/CLI. No network listeners, telemetry, or cloud features.
+> Status: **private development**. M1–M4: core, eight providers, product CLI, security/reliability qualification. No network listeners, telemetry, or cloud features.
 
 ## What it is
 
@@ -21,6 +21,7 @@ trace-vault ingests supported agent traces **read-only**, preserves every source
 - Eight provider adapters (JSONL + SQLite) with sanitized fixtures
 - Derived turns, branches, correlations, FTS5 search, export/backup/restore
 - Full operator CLI: search, sessions, lineage, repositories, files, usage, export, rebuild, gc, retention
+- M4: AES-GCM optional encryption, path hostility checks, tombstones, support bundles, fault/scale tests, threat model
 - CLI: `init`, `status`, `discover`, `ingest`, `verify`, `doctor`, `conformance`, `adapters`
 
 ## Quick start

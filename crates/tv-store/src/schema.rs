@@ -330,3 +330,39 @@ CREATE TABLE IF NOT EXISTS search_docs (
     updated_at TEXT NOT NULL
 );
 "#;
+
+/// Schema v3 — security, audit, tombstones, encryption metadata (M4).
+pub const MIGRATION_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS tombstones (
+    id TEXT PRIMARY KEY NOT NULL,
+    entity_kind TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    deleted_at TEXT NOT NULL,
+    provenance_json TEXT NOT NULL DEFAULT '{}',
+    UNIQUE(entity_kind, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    action TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT 'local',
+    details_json TEXT NOT NULL DEFAULT '{}',
+    redacted INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS encryption_meta (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS path_allowlist (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path_prefix TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tombstones_kind ON tombstones(entity_kind);
+CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at);
+"#;

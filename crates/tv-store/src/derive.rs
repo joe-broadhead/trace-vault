@@ -678,9 +678,14 @@ pub fn redact_text(input: &str) -> String {
             r"(?i)(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*\S+",
             "$1=[REDACTED]",
         ),
+        (
+            r"(?i)authorization\s*:\s*bearer\s+\S+",
+            "Authorization: Bearer [REDACTED]",
+        ),
+        (r"(?i)bearer\s+[A-Za-z0-9\-\._~\+/=]+", "Bearer [REDACTED]"),
         (r"sk-[A-Za-z0-9]{10,}", "[REDACTED_KEY]"),
-        (r"Bearer\s+[A-Za-z0-9\-\._~\+/]+=*", "Bearer [REDACTED]"),
         (r"ghp_[A-Za-z0-9]{20,}", "[REDACTED_GH]"),
+        (r"(?i)SECRETTOKEN[A-Za-z0-9]*", "[REDACTED]"),
     ];
     for (pat, rep) in patterns {
         if let Ok(re) = regex::Regex::new(pat) {

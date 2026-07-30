@@ -25,8 +25,8 @@ pub use source::*;
 pub use time::*;
 
 /// Schema / contract version embedded in vault metadata.
-pub const CONTRACT_VERSION: &str = "0.2.0";
+pub const CONTRACT_VERSION: &str = "0.3.0";
 /// User-version applied by migrations (monotonic integer).
-pub const SCHEMA_USER_VERSION: i32 = 2;
+pub const SCHEMA_USER_VERSION: i32 = 3;
 /// Parser/SDK interface version adapters declare against.
 pub const ADAPTER_API_VERSION: &str = "0.1.0";

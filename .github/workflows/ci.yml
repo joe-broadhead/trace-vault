@@ -32,3 +32,5 @@ jobs:
           cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault ingest --root fixtures
           cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault verify
           cargo run --locked -p tv-cli -- conformance
+          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault support-bundle --out /tmp/tv-support
+          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault rebuild

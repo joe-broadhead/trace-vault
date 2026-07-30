@@ -145,6 +145,25 @@ enum Command {
         #[arg(value_enum)]
         shell: ShellKind,
     },
+    /// Generate a redacted support bundle (no raw payloads)
+    SupportBundle {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Enable optional at-rest encryption (writes keys/master.key)
+    EncryptKey {
+        #[arg(long)]
+        force_dev_insecure: bool,
+    },
+    /// Delete by raw-record provenance (tombstone; native sources untouched)
+    Delete {
+        #[arg(long)]
+        raw_record_id: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// List tombstones
+    Tombstones,
 }
 
 #[derive(Clone, Debug, ValueEnum)]
@@ -666,6 +685,53 @@ fn run() -> Result<i32> {
                     "retention dry_run={} older_than_days={} raw_tombstoned={}",
                     rep.dry_run, rep.older_than_days, rep.raw_tombstoned
                 );
+            })?;
+            Ok(0)
+        }
+        Command::SupportBundle { out } => {
+            let v = Vault::open(&root)?;
+            let path = v.support_bundle(&out)?;
+            print_out(json, ndjson, &serde_json::json!({"path": path}), || {
+                println!("support bundle -> {}", path.display());
+            })?;
+            Ok(0)
+        }
+        Command::EncryptKey { force_dev_insecure } => {
+            let _ = force_dev_insecure; // reserved: refuse key-next-to-ciphertext modes
+            let v = Vault::open(&root).or_else(|_| Vault::init(&root))?;
+            let path = v.enable_encryption()?;
+            print_out(
+                json,
+                ndjson,
+                &serde_json::json!({"key_path": path, "algo": "aes-256-gcm-v1"}),
+                || {
+                    println!("encryption enabled; key at {}", path.display());
+                    println!("set TRACE_VAULT_KEY_FILE to override key path in automation");
+                },
+            )?;
+            Ok(0)
+        }
+        Command::Delete {
+            raw_record_id,
+            dry_run,
+        } => {
+            let v = Vault::open(&root)?;
+            let plan = v.delete_by_provenance(&raw_record_id, dry_run)?;
+            print_out(json, ndjson, &plan, || {
+                println!("{}", serde_json::to_string_pretty(&plan).unwrap());
+            })?;
+            Ok(0)
+        }
+        Command::Tombstones => {
+            let v = Vault::open(&root)?;
+            let rows = v.list_tombstones()?;
+            print_out(json, ndjson, &rows, || {
+                if rows.is_empty() {
+                    println!("(no tombstones)");
+                }
+                for r in &rows {
+                    println!("{}", r);
+                }
             })?;
             Ok(0)
         }

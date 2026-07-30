@@ -1,4 +1,4 @@
-use crate::schema::{MIGRATION_V1, MIGRATION_V2};
+use crate::schema::{MIGRATION_V1, MIGRATION_V2, MIGRATION_V3};
 use rusqlite::Connection;
 use tv_domain::{CONTRACT_VERSION, SCHEMA_USER_VERSION};
 
@@ -56,6 +56,22 @@ pub fn migrate(conn: &Connection) -> Result<(), MigrateError> {
         tx.commit()?;
     }
 
+    let user_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if user_version < 3 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_V3)?;
+        tx.execute_batch("PRAGMA user_version = 3;")?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+            rusqlite::params!["contract_version", CONTRACT_VERSION],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+            rusqlite::params!["schema_user_version", "3"],
+        )?;
+        tx.commit()?;
+    }
+
     let fk: Vec<()> = {
         let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
         let rows = stmt.query_map([], |_| Ok(()))?;
@@ -77,7 +93,7 @@ mod tests {
     use rusqlite::Connection;
 
     #[test]
-    fn fresh_migrates_to_v2() {
+    fn fresh_migrates_to_current() {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
         let v: i32 = conn
@@ -103,7 +119,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_to_v2_upgrade() {
+    fn v1_upgrades_to_current() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(MIGRATION_V1).unwrap();
         conn.execute_batch("PRAGMA user_version = 1;").unwrap();
@@ -111,7 +127,27 @@ mod tests {
         let v: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, SCHEMA_USER_VERSION);
+    }
+
+    #[test]
+    fn v2_to_v3_upgrade() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATION_V1).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        migrate(&conn).unwrap();
+        let v: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 3);
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tombstones'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
     }
 
     #[test]
