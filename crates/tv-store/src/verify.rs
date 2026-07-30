@@ -83,9 +83,13 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
            AND NOT EXISTS (SELECT 1 FROM sessions x WHERE x.id=e.to_id)
          )",
     )?;
+    // Open tool calls (call without result, or result without call) are common on
+    // live agent traces — in-flight / abandoned tool_use. Count as incompleteness,
+    // not structural corruption. Empty string is treated like NULL.
     let tool_half_orphans = count(
         "SELECT COUNT(*) FROM tool_executions
-         WHERE call_event_id IS NULL OR result_event_id IS NULL",
+         WHERE call_event_id IS NULL OR TRIM(call_event_id) = ''
+            OR result_event_id IS NULL OR TRIM(result_event_id) = ''",
     )?;
 
     // Tombstoned content must not appear in search.
@@ -232,12 +236,18 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         notes.push(format!("blob_hash_mismatches={blob_hash_mismatches}"));
     }
     if tool_half_orphans > 0 {
-        notes.push(format!("tool_half_orphans={tool_half_orphans}"));
+        // Soft incompleteness: does not flip `ok`. Operators still see the note;
+        // restore may adopt vaults with open tools; CLI returns exit 2 (warnings).
+        notes.push(format!(
+            "incompleteness: tool_half_orphans={tool_half_orphans} (open tool call/result pair — not structural corruption)"
+        ));
     }
     if edge_endpoint_orphans > 0 {
         notes.push(format!("edge_endpoint_orphans={edge_endpoint_orphans}"));
     }
 
+    // Hard integrity only. tool_half_orphans is incompleteness (live unfinished
+    // tools) and must not fail verify or block restore of an otherwise healthy vault.
     let ok = integrity_check_ok
         && fk_count == 0
         && raw_without_source == 0
@@ -248,7 +258,6 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         && blob_missing == 0
         && blob_hash_mismatches == 0
         && tombstone_leaks_in_search == 0
-        && tool_half_orphans == 0
         && edge_endpoint_orphans == 0;
 
     Ok(VerifyReport {

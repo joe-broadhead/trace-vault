@@ -5,7 +5,9 @@
 trace-vault --vault ~/.trace-vault ingest --root ~/.claude --root ~/.codex --root ~/.pi
 trace-vault --vault ~/.trace-vault verify
 ```
-Exit 0 = clean; 2 = warnings; 3 = integrity failure.
+Exit 0 = clean; 2 = incompleteness warnings (e.g. open tool call without result on live traces); 3 = integrity failure.
+
+Open tool pairs (`tool_half_orphans`) are expected incompleteness for in-flight/abandoned agent tools. They are reported as notes but do **not** fail structural verify and do **not** block restore.
 
 ## Support bundle (no raw payloads)
 ```sh

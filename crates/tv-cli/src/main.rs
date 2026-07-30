@@ -390,7 +390,19 @@ fn run() -> Result<i32> {
                     println!("note: {n}");
                 }
             })?;
-            Ok(if report.ok { 0 } else { 3 })
+            // 0 clean · 2 incompleteness warnings (e.g. open tool pairs) · 3 hard integrity fail
+            let incompleteness = report.tool_half_orphans > 0
+                || report
+                    .notes
+                    .iter()
+                    .any(|n| n.starts_with("incompleteness:"));
+            Ok(if !report.ok {
+                3
+            } else if incompleteness {
+                2
+            } else {
+                0
+            })
         }
         Command::Doctor => {
             let mut notes = vec![];
