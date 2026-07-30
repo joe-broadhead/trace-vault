@@ -1,8 +1,8 @@
 # trace-vault
 
-**Pre-release (M2 adapters).** Local-first, lossless master database of agent work traces.
+**Pre-release (M3 product surface).** Local-first, lossless master database of agent work traces.
 
-> Status: **private development**. M1 core + M2 provider adapters for Pi, Claude Code, Codex, Grok, OpenCode, Hermes, OpenClaw, and StarTrace. No network listeners, telemetry, or cloud features.
+> Status: **private development**. M1 core + M2 eight providers + M3 identity/lineage/search/CLI. No network listeners, telemetry, or cloud features.
 
 ## What it is
 
@@ -19,6 +19,8 @@ trace-vault ingests supported agent traces **read-only**, preserves every source
 - Adapter SDK + capability manifests + reference adapters
 - Conformance suite for reference + key providers
 - Eight provider adapters (JSONL + SQLite) with sanitized fixtures
+- Derived turns, branches, correlations, FTS5 search, export/backup/restore
+- Full operator CLI: search, sessions, lineage, repositories, files, usage, export, rebuild, gc, retention
 - CLI: `init`, `status`, `discover`, `ingest`, `verify`, `doctor`, `conformance`, `adapters`
 
 ## Quick start

@@ -185,3 +185,148 @@ CREATE TABLE IF NOT EXISTS process_locks (
     acquired_at TEXT NOT NULL
 );
 "#;
+
+/// Schema v2 — identity, lineage, derived semantics, search (M3).
+pub const MIGRATION_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS branches (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    native_branch_id TEXT,
+    parent_branch_id TEXT,
+    head_event_id TEXT,
+    is_active INTEGER NOT NULL DEFAULT 0,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    raw_record_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_branches_session ON branches(session_id);
+
+CREATE TABLE IF NOT EXISTS correlations (
+    id TEXT PRIMARY KEY NOT NULL,
+    from_id TEXT NOT NULL,
+    to_id TEXT NOT NULL,
+    correlation_type TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    evidence_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(from_id, to_id, correlation_type)
+);
+
+CREATE TABLE IF NOT EXISTS turns (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    sequence INTEGER,
+    started_at TEXT,
+    ended_at TEXT,
+    duration_ms INTEGER,
+    user_event_id TEXT,
+    assistant_event_id TEXT,
+    status TEXT NOT NULL DEFAULT 'unknown',
+    confidence REAL NOT NULL DEFAULT 1.0,
+    summary TEXT,
+    derivation_version TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id);
+
+CREATE TABLE IF NOT EXISTS usage_records (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT,
+    event_id TEXT,
+    provider TEXT,
+    model TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    native_cost REAL,
+    estimated_cost REAL,
+    currency TEXT,
+    pricing_snapshot_id TEXT,
+    raw_record_id TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS pricing_snapshots (
+    id TEXT PRIMARY KEY NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    effective_from TEXT NOT NULL,
+    effective_to TEXT,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    input_per_mtok REAL,
+    output_per_mtok REAL,
+    cache_read_per_mtok REAL,
+    cache_write_per_mtok REAL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    UNIQUE(provider, model, effective_from)
+);
+
+CREATE TABLE IF NOT EXISTS repositories (
+    id TEXT PRIMARY KEY NOT NULL,
+    canonical_remote TEXT,
+    name TEXT,
+    root_fingerprint TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS repository_locations (
+    id TEXT PRIMARY KEY NOT NULL,
+    repository_id TEXT NOT NULL REFERENCES repositories(id),
+    installation_id TEXT,
+    local_path TEXT,
+    portable_path TEXT,
+    branch TEXT,
+    commit_hash TEXT,
+    first_seen TEXT,
+    last_seen TEXT
+);
+
+CREATE TABLE IF NOT EXISTS file_effects (
+    id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT,
+    event_id TEXT,
+    repository_id TEXT,
+    path TEXT NOT NULL,
+    portable_path TEXT,
+    effect_type TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    raw_record_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS derivation_runs (
+    id TEXT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL,
+    version TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL,
+    stats_json TEXT NOT NULL DEFAULT '{}',
+    error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS vault_config (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+    doc_id UNINDEXED,
+    session_id UNINDEXED,
+    event_id UNINDEXED,
+    kind UNINDEXED,
+    title,
+    body,
+    tokenize = 'porter'
+);
+
+CREATE TABLE IF NOT EXISTS search_docs (
+    doc_id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT,
+    event_id TEXT,
+    kind TEXT NOT NULL,
+    title TEXT,
+    body_redacted TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+"#;

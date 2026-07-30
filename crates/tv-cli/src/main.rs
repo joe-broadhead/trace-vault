@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use tv_adapters::conformance;
 use tv_adapters::registry;
@@ -10,7 +10,7 @@ use tv_store::Vault;
 #[command(
     name = "trace-vault",
     version,
-    about = "Local-first lossless agent trace warehouse (pre-release M1 core)"
+    about = "Local-first lossless agent trace warehouse (M3 product surface)"
 )]
 struct Cli {
     /// Vault directory (default: ~/.trace-vault)
@@ -21,6 +21,10 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// Emit NDJSON (where supported)
+    #[arg(long, global = true)]
+    ndjson: bool,
+
     #[command(subcommand)]
     cmd: Command,
 }
@@ -29,11 +33,19 @@ struct Cli {
 enum Command {
     /// Create an empty vault
     Init,
+    /// Show or set vault configuration
+    Config {
+        #[arg(long)]
+        set: Option<String>,
+        #[arg(long)]
+        value: Option<String>,
+        #[arg(long)]
+        get: Option<String>,
+    },
     /// Show vault status
     Status,
     /// Discover trace sources under roots
     Discover {
-        /// Roots to scan (repeatable)
         #[arg(long = "root", required = true)]
         roots: Vec<PathBuf>,
         #[arg(long)]
@@ -51,15 +63,95 @@ enum Command {
         fail_fast: bool,
         #[arg(long)]
         force_rescan: bool,
+        /// Rebuild derived projections after ingest
+        #[arg(long, default_value_t = true)]
+        rebuild: bool,
     },
     /// Verify raw/canonical integrity
     Verify,
-    /// Doctor: basic health + adapter matrix
+    /// Doctor: health + adapter matrix
     Doctor,
-    /// Run adapter conformance suite (reference)
+    /// Run adapter conformance suite
     Conformance,
     /// List adapter capability manifests
     Adapters,
+    /// Rebuild derived projections (turns, FTS, lineage helpers)
+    Rebuild {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Full-text search over redacted documents
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// List sessions
+    Sessions {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Show one session
+    Session { id: String },
+    /// Show lineage graph for a session
+    Lineage { session_id: String },
+    /// List repositories
+    Repositories {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// List file effects
+    Files {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Usage / cost summary
+    Usage,
+    /// Export evidence bundle
+    Export {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        include_raw: bool,
+        #[arg(long)]
+        ndjson_events: bool,
+    },
+    /// Backup vault database
+    Backup {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Restore backup into a new vault directory
+    Restore {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// Garbage-collect unreferenced blobs
+    Gc {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Retention policy for old quarantine rows
+    Retention {
+        #[arg(long, default_value_t = 90)]
+        older_than_days: u64,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Print shell completions
+    Completions {
+        #[arg(value_enum)]
+        shell: ShellKind,
+    },
+}
+
+#[derive(Clone, Debug, ValueEnum)]
+enum ShellKind {
+    Bash,
+    Zsh,
+    Fish,
 }
 
 fn default_vault() -> PathBuf {
@@ -71,6 +163,22 @@ fn default_vault() -> PathBuf {
 
 fn vault_path(cli: &Cli) -> PathBuf {
     cli.vault.clone().unwrap_or_else(default_vault)
+}
+
+fn print_out(
+    json: bool,
+    ndjson: bool,
+    value: &impl serde::Serialize,
+    human: impl FnOnce(),
+) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(value)?);
+    } else if ndjson {
+        println!("{}", serde_json::to_string(value)?);
+    } else {
+        human();
+    }
+    Ok(())
 }
 
 fn main() {
@@ -87,28 +195,65 @@ fn main() {
 fn run() -> Result<i32> {
     let cli = Cli::parse();
     let root = vault_path(&cli);
+    let json = cli.json;
+    let ndjson = cli.ndjson;
 
     match cli.cmd {
         Command::Init => {
             let v = Vault::init(&root).context("init vault")?;
             let status = v.status()?;
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&status)?);
-            } else {
+            print_out(json, ndjson, &status, || {
                 println!("initialized vault at {}", status.root.display());
                 println!(
                     "contract={} schema_user_version={}",
                     status.contract_version, status.schema_user_version
                 );
+            })?;
+            Ok(0)
+        }
+        Command::Config { set, value, get } => {
+            let v = Vault::open(&root).or_else(|_| Vault::init(&root))?;
+            if let Some(k) = set {
+                let val = value.context("--value required with --set")?;
+                v.set_config(&k, &val)?;
+                print_out(
+                    json,
+                    ndjson,
+                    &serde_json::json!({"set": k, "value": val}),
+                    || {
+                        println!("set {k}={val}");
+                    },
+                )?;
+                return Ok(0);
             }
+            if let Some(k) = get {
+                let val = v.get_config(&k)?;
+                print_out(
+                    json,
+                    ndjson,
+                    &serde_json::json!({"key": k, "value": val}),
+                    || match val {
+                        Some(x) => println!("{k}={x}"),
+                        None => println!("{k}=(unset)"),
+                    },
+                )?;
+                return Ok(0);
+            }
+            let all = v.list_config()?;
+            print_out(json, ndjson, &all, || {
+                if all.is_empty() {
+                    println!("(no config keys)");
+                }
+                for (k, val) in &all {
+                    println!("{k}={val}");
+                }
+            })?;
             Ok(0)
         }
         Command::Status => {
             let v = Vault::open(&root).context("open vault (run init first)")?;
             let status = v.status()?;
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&status)?);
-            } else {
+            print_out(json, ndjson, &status, || {
                 println!("vault: {}", status.root.display());
                 println!(
                     "contract={} schema={}",
@@ -124,14 +269,14 @@ fn run() -> Result<i32> {
                     status.blobs,
                     status.quarantine
                 );
-                if let Some(r) = status.last_run_id {
+                if let Some(r) = &status.last_run_id {
                     println!(
                         "last_run={} state={}",
                         r,
-                        status.last_run_state.unwrap_or_default()
+                        status.last_run_state.clone().unwrap_or_default()
                     );
                 }
-            }
+            })?;
             Ok(0)
         }
         Command::Discover { roots, provider } => {
@@ -143,17 +288,13 @@ fn run() -> Result<i32> {
                 cfg.providers = Some(provider);
             }
             let report = discover_sources(&cfg);
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "installation": report.installation,
-                        "results": report.results,
-                    }))?
-                );
-            } else {
+            let payload = serde_json::json!({
+                "installation": report.installation,
+                "results": report.results,
+            });
+            print_out(json, ndjson, &payload, || {
                 println!("installation {}", report.installation.id);
-                for r in report.results {
+                for r in &report.results {
                     let path = r
                         .source
                         .as_ref()
@@ -161,7 +302,7 @@ fn run() -> Result<i32> {
                         .unwrap_or_else(|| "-".into());
                     println!("{:?} {} — {}", r.decision, path, r.reason);
                 }
-            }
+            })?;
             Ok(0)
         }
         Command::Ingest {
@@ -170,6 +311,7 @@ fn run() -> Result<i32> {
             batch_size,
             fail_fast,
             force_rescan,
+            rebuild,
         } => {
             let mut v = Vault::open(&root).or_else(|_| Vault::init(&root))?;
             let mut cfg = IngestConfig {
@@ -183,9 +325,15 @@ fn run() -> Result<i32> {
                 cfg.providers = Some(provider);
             }
             let out = ingest(&mut v, &cfg).map_err(|e| anyhow::anyhow!(e))?;
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
+            let mut derive_stats = None;
+            if rebuild {
+                derive_stats = Some(v.rebuild_derived()?);
+            }
+            let payload = serde_json::json!({
+                "ingest": out,
+                "derived": derive_stats,
+            });
+            print_out(json, ndjson, &payload, || {
                 println!("run {}", out.run_id);
                 println!(
                     "sources={} observed={} inserted={} previously_seen={} quarantined={} failed={}",
@@ -196,18 +344,22 @@ fn run() -> Result<i32> {
                     out.stats.quarantined,
                     out.stats.failed
                 );
+                if let Some(d) = &derive_stats {
+                    println!(
+                        "derived turns={} search_docs={} branches={} correlations={}",
+                        d.turns, d.search_docs, d.branches, d.correlations
+                    );
+                }
                 for e in &out.errors {
                     eprintln!("warn: {e}");
                 }
-            }
+            })?;
             Ok(if out.errors.is_empty() { 0 } else { 2 })
         }
         Command::Verify => {
             let v = Vault::open(&root)?;
             let report = v.verify()?;
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
+            print_out(json, ndjson, &report, || {
                 println!(
                     "ok={} raw={} quarantine={} fk_violations={}",
                     report.ok,
@@ -215,10 +367,10 @@ fn run() -> Result<i32> {
                     report.quarantine_count,
                     report.foreign_key_violations
                 );
-                for n in report.notes {
+                for n in &report.notes {
                     println!("note: {n}");
                 }
-            }
+            })?;
             Ok(if report.ok { 0 } else { 3 })
         }
         Command::Doctor => {
@@ -229,64 +381,308 @@ fn run() -> Result<i32> {
                     notes.push(format!("vault_ok root={}", s.root.display()));
                     let rep = v.verify()?;
                     notes.push(format!("verify_ok={}", rep.ok));
+                    let docs: i64 = v
+                        .conn()
+                        .query_row("SELECT COUNT(*) FROM search_docs", [], |r| r.get(0))
+                        .unwrap_or(0);
+                    notes.push(format!("search_docs={docs}"));
                 }
                 Err(e) => notes.push(format!("vault_missing_or_locked: {e}")),
             }
             let manifests = registry::list_manifests();
             notes.push(format!("adapters={}", manifests.len()));
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "notes": notes,
-                        "adapters": manifests,
-                    }))?
-                );
-            } else {
-                for n in notes {
+            let payload = serde_json::json!({"notes": notes, "adapters": manifests});
+            print_out(json, ndjson, &payload, || {
+                for n in &notes {
                     println!("{n}");
                 }
-                for m in manifests {
+                for m in &manifests {
                     println!(
                         "adapter {} provider={} parser={}",
                         m.name, m.provider, m.parser_version
                     );
                 }
-            }
+            })?;
             Ok(0)
         }
         Command::Conformance => {
-            let report = conformance::run_reference_suite();
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                println!("adapter={} passed={}", report.adapter, report.passed);
-                for c in &report.cases {
-                    println!(
-                        "  {} {} — {}",
-                        if c.ok { "PASS" } else { "FAIL" },
-                        c.name,
-                        c.detail
-                    );
+            let report = conformance::run_all_suites();
+            print_out(json, ndjson, &report, || {
+                println!("passed={}", report.passed);
+                for r in &report.reports {
+                    println!("adapter={} passed={}", r.adapter, r.passed);
+                    for c in &r.cases {
+                        println!(
+                            "  {} {} — {}",
+                            if c.ok { "PASS" } else { "FAIL" },
+                            c.name,
+                            c.detail
+                        );
+                    }
                 }
-            }
+            })?;
             Ok(if report.passed { 0 } else { 4 })
         }
         Command::Adapters => {
             let manifests = registry::list_manifests();
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&manifests)?);
-            } else {
-                for m in manifests {
+            print_out(json, ndjson, &manifests, || {
+                for m in &manifests {
                     println!("{} ({})", m.name, m.provider);
+                }
+            })?;
+            Ok(0)
+        }
+        Command::Rebuild { dry_run } => {
+            let v = Vault::open(&root)?;
+            if dry_run {
+                let payload = serde_json::json!({
+                    "dry_run": true,
+                    "would_rebuild": ["turns","branches","correlations","usage","file_effects","repositories","search_fts"],
+                    "derivation_version": tv_store::DERIVATION_VERSION,
+                });
+                print_out(json, ndjson, &payload, || {
+                    println!(
+                        "dry-run: would rebuild derived projections ({})",
+                        tv_store::DERIVATION_VERSION
+                    );
+                })?;
+                return Ok(0);
+            }
+            let stats = v.rebuild_derived()?;
+            print_out(json, ndjson, &stats, || {
+                println!(
+                    "rebuilt turns={} branches={} correlations={} usage={} search_docs={} file_effects={} repos={}",
+                    stats.turns,
+                    stats.branches,
+                    stats.correlations,
+                    stats.usage_records,
+                    stats.search_docs,
+                    stats.file_effects,
+                    stats.repositories
+                );
+            })?;
+            Ok(0)
+        }
+        Command::Search { query, limit } => {
+            let v = Vault::open(&root)?;
+            let hits = v.search(&query, limit)?;
+            print_out(json, ndjson, &hits, || {
+                if hits.is_empty() {
+                    println!("(no hits)");
+                }
+                for h in &hits {
+                    println!(
+                        "[{}] {} session={} event={} — {}",
+                        h.kind,
+                        h.title.clone().unwrap_or_default(),
+                        h.session_id.clone().unwrap_or_default(),
+                        h.event_id.clone().unwrap_or_default(),
+                        h.snippet
+                    );
+                }
+            })?;
+            Ok(0)
+        }
+        Command::Sessions { limit } => {
+            let v = Vault::open(&root)?;
+            let rows = v.list_sessions(limit)?;
+            print_out(json, ndjson, &rows, || {
+                for s in &rows {
+                    println!(
+                        "{} provider={} events={} turns={} native={:?}",
+                        s.id, s.provider, s.event_count, s.turn_count, s.native_session_id
+                    );
+                }
+            })?;
+            Ok(0)
+        }
+        Command::Session { id } => {
+            let v = Vault::open(&root)?;
+            let row = v.get_session(&id)?;
+            match row {
+                Some(s) => {
+                    print_out(json, ndjson, &s, || {
+                        println!("{}", serde_json::to_string_pretty(&s).unwrap());
+                    })?;
+                    Ok(0)
+                }
+                None => {
+                    eprintln!("session not found: {id}");
+                    Ok(5)
+                }
+            }
+        }
+        Command::Lineage { session_id } => {
+            let v = Vault::open(&root)?;
+            let g = v.lineage(&session_id)?;
+            print_out(json, ndjson, &g, || {
+                println!("session {}", g.session_id);
+                println!(
+                    "events={} branches={} correlations={} tools={}",
+                    g.events.len(),
+                    g.branches.len(),
+                    g.correlations.len(),
+                    g.tools.len()
+                );
+                for e in g.events.iter().take(30) {
+                    println!(
+                        "  [{}] {} {} parent={:?}",
+                        e.sequence.unwrap_or(-1),
+                        e.event_type,
+                        e.native_type,
+                        e.parent_event_id
+                    );
+                }
+            })?;
+            Ok(0)
+        }
+        Command::Repositories { limit } => {
+            let v = Vault::open(&root)?;
+            let rows = v.list_repositories(limit)?;
+            print_out(json, ndjson, &rows, || {
+                for r in &rows {
+                    println!("{}", serde_json::to_string(r).unwrap());
+                }
+            })?;
+            Ok(0)
+        }
+        Command::Files { limit } => {
+            let v = Vault::open(&root)?;
+            let rows = v.list_file_effects(limit)?;
+            print_out(json, ndjson, &rows, || {
+                for r in &rows {
+                    println!("{}", serde_json::to_string(r).unwrap());
+                }
+            })?;
+            Ok(0)
+        }
+        Command::Usage => {
+            let v = Vault::open(&root)?;
+            let rows = v.usage_summary()?;
+            print_out(json, ndjson, &rows, || {
+                if rows.is_empty() {
+                    println!("(no usage records)");
+                }
+                for u in &rows {
+                    println!(
+                        "session={:?} model={:?} in={} out={} native_cost={:?} est={:?}",
+                        u.session_id,
+                        u.model,
+                        u.input_tokens,
+                        u.output_tokens,
+                        u.native_cost,
+                        u.estimated_cost
+                    );
+                }
+            })?;
+            Ok(0)
+        }
+        Command::Export {
+            out,
+            include_raw,
+            ndjson_events,
+        } => {
+            let v = Vault::open(&root)?;
+            if ndjson_events {
+                let path = out.join("events.ndjson");
+                std::fs::create_dir_all(&out)?;
+                let n = v.export_ndjson_events(&path)?;
+                print_out(
+                    json,
+                    ndjson,
+                    &serde_json::json!({"path": path, "events": n}),
+                    || {
+                        println!("wrote {n} events to {}", path.display());
+                    },
+                )?;
+            } else {
+                let manifest = v.export_bundle(&out, include_raw)?;
+                print_out(json, ndjson, &manifest, || {
+                    println!(
+                        "export {} files={} include_raw={include_raw} -> {}",
+                        manifest.export_id,
+                        manifest.files.len(),
+                        out.display()
+                    );
+                })?;
+            }
+            Ok(0)
+        }
+        Command::Backup { out } => {
+            let v = Vault::open(&root)?;
+            let rep = v.backup_to(&out)?;
+            print_out(json, ndjson, &rep, || {
+                println!(
+                    "backup {} bytes={} -> {}",
+                    rep.backup_id,
+                    rep.bytes,
+                    rep.path.display()
+                );
+            })?;
+            Ok(0)
+        }
+        Command::Restore { from, to } => {
+            // open source only to validate it exists; restore copies file
+            if !from.exists() {
+                bail!("backup not found: {}", from.display());
+            }
+            // use a temp vault handle? restore is associated method - open any vault or use static
+            // Create empty dest via init path on a throwaway open of existing if possible
+            let helper = if root.exists() {
+                Vault::open(&root)?
+            } else {
+                Vault::init(&root)?
+            };
+            let path = helper.restore_from(&from, &to)?;
+            print_out(
+                json,
+                ndjson,
+                &serde_json::json!({"restored_to": path}),
+                || {
+                    println!("restored vault to {}", path.display());
+                },
+            )?;
+            Ok(0)
+        }
+        Command::Gc { dry_run } => {
+            let v = Vault::open(&root)?;
+            let rep = v.gc(dry_run)?;
+            print_out(json, ndjson, &rep, || {
+                println!(
+                    "gc dry_run={} blobs_removed={}",
+                    rep.dry_run, rep.blobs_removed
+                );
+            })?;
+            Ok(0)
+        }
+        Command::Retention {
+            older_than_days,
+            dry_run,
+        } => {
+            let v = Vault::open(&root)?;
+            let rep = v.retention_quarantine(older_than_days, dry_run)?;
+            print_out(json, ndjson, &rep, || {
+                println!(
+                    "retention dry_run={} older_than_days={} raw_tombstoned={}",
+                    rep.dry_run, rep.older_than_days, rep.raw_tombstoned
+                );
+            })?;
+            Ok(0)
+        }
+        Command::Completions { shell } => {
+            // Deterministic minimal completion scripts (no clap_complete dep)
+            match shell {
+                ShellKind::Bash => {
+                    println!("{}", include_str!("../completions/trace-vault.bash"));
+                }
+                ShellKind::Zsh => {
+                    println!("{}", include_str!("../completions/trace-vault.zsh"));
+                }
+                ShellKind::Fish => {
+                    println!("{}", include_str!("../completions/trace-vault.fish"));
                 }
             }
             Ok(0)
         }
     }
-}
-
-#[allow(dead_code)]
-fn _bail() -> Result<()> {
-    bail!("x")
 }

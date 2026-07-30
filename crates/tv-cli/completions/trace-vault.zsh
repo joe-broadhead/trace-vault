@@ -1,0 +1,2 @@
+#compdef trace-vault
+_arguments '1:command:(init config status discover ingest verify doctor conformance adapters rebuild search sessions session lineage repositories files usage export backup restore gc retention completions)'

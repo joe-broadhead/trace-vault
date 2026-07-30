@@ -1,5 +1,5 @@
-use crate::schema::MIGRATION_V1;
-use rusqlite::{Connection, OptionalExtension};
+use crate::schema::{MIGRATION_V1, MIGRATION_V2};
+use rusqlite::Connection;
 use tv_domain::{CONTRACT_VERSION, SCHEMA_USER_VERSION};
 
 #[derive(Debug, thiserror::Error)]
@@ -32,35 +32,39 @@ pub fn migrate(conn: &Connection) -> Result<(), MigrateError> {
     if user_version < 1 {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(MIGRATION_V1)?;
-        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_USER_VERSION};"))?;
+        tx.execute_batch("PRAGMA user_version = 1;")?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+            rusqlite::params!["contract_version", CONTRACT_VERSION],
+        )?;
+        tx.commit()?;
+    }
+
+    let user_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if user_version < 2 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_V2)?;
+        tx.execute_batch("PRAGMA user_version = 2;")?;
         tx.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
             rusqlite::params!["contract_version", CONTRACT_VERSION],
         )?;
         tx.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
-            rusqlite::params!["schema_user_version", SCHEMA_USER_VERSION.to_string()],
+            rusqlite::params!["schema_user_version", "2"],
         )?;
         tx.commit()?;
     }
 
-    // Integrity check post-migration
-    let ok: String = conn
-        .query_row("PRAGMA foreign_key_check", [], |r| r.get::<_, String>(0))
-        .optional()?
-        .unwrap_or_default();
-    if !ok.is_empty() {
-        // foreign_key_check returns rows if problems; empty query_row means none when optional
-    }
-    let _fk: Vec<String> = {
+    let fk: Vec<()> = {
         let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map([], |_| Ok(()))?;
         rows.filter_map(|x| x.ok()).collect()
     };
-    if !_fk.is_empty() {
+    if !fk.is_empty() {
         return Err(MigrateError::Interrupted(format!(
-            "foreign key violations: {:?}",
-            _fk
+            "foreign key violations: {}",
+            fk.len()
         )));
     }
 
@@ -73,7 +77,7 @@ mod tests {
     use rusqlite::Connection;
 
     #[test]
-    fn fresh_migrates_to_v1() {
+    fn fresh_migrates_to_v2() {
         let conn = Connection::open_in_memory().unwrap();
         migrate(&conn).unwrap();
         let v: i32 = conn
@@ -82,19 +86,32 @@ mod tests {
         assert_eq!(v, SCHEMA_USER_VERSION);
         let n: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='raw_records'",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='turns'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
         assert_eq!(n, 1);
+        let fts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='search_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts, 1);
     }
 
     #[test]
-    fn idempotent() {
+    fn v1_to_v2_upgrade() {
         let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATION_V1).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
         migrate(&conn).unwrap();
-        migrate(&conn).unwrap();
+        let v: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 2);
     }
 
     #[test]
