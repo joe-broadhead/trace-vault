@@ -53,25 +53,42 @@ impl Vault {
         })
     }
 
+    /// Restore into `dest_root` via a staging directory, verify, then atomically adopt.
+    /// On verification failure the staging tree is discarded and `dest_root` is left untouched
+    /// (or removed if we created it empty for adoption).
     pub fn restore_from(
         &self,
         backup_sqlite: &Path,
         dest_root: &Path,
     ) -> Result<PathBuf, crate::vault::StoreError> {
-        fs::create_dir_all(dest_root)?;
-        let dest_db = dest_root.join("vault.sqlite3");
+        if !backup_sqlite.exists() {
+            return Err(crate::vault::StoreError::NotFound(
+                backup_sqlite.display().to_string(),
+            ));
+        }
+        let parent = dest_root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        fs::create_dir_all(&parent)?;
+        let staging = parent.join(format!(".tv-restore-staging-{}", Uuid::new_v4()));
+        if staging.exists() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        fs::create_dir_all(&staging)?;
+
+        let dest_db = staging.join("vault.sqlite3");
         fs::copy(backup_sqlite, &dest_db)?;
-        // If this was produced by backup_to, also restore the sibling blobs-{id}/ tree.
-        // Naming: vault-backup-{id}.sqlite3 + blobs-{id}/
+        // Sibling blobs-{id}/ from backup_to
         if let Some(name) = backup_sqlite.file_name().and_then(|s| s.to_str()) {
             if let Some(id) = name
                 .strip_prefix("vault-backup-")
                 .and_then(|s| s.strip_suffix(".sqlite3"))
             {
-                if let Some(parent) = backup_sqlite.parent() {
-                    let blobs_src = parent.join(format!("blobs-{id}"));
+                if let Some(bak_parent) = backup_sqlite.parent() {
+                    let blobs_src = bak_parent.join(format!("blobs-{id}"));
                     if blobs_src.is_dir() {
-                        copy_dir(&blobs_src, &dest_root.join("blobs"))?;
+                        copy_dir(&blobs_src, &staging.join("blobs"))?;
                     }
                 }
             }
@@ -79,11 +96,39 @@ impl Vault {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(dest_root, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o700));
             let _ = fs::set_permissions(&dest_db, fs::Permissions::from_mode(0o600));
         }
-        // open to migrate
-        let _ = Vault::open(dest_root)?;
+
+        // Open + migrate + verify before adopt
+        {
+            let staged = Vault::open(&staging)?;
+            let rep = staged.verify()?;
+            if !rep.ok {
+                drop(staged);
+                let _ = fs::remove_dir_all(&staging);
+                return Err(crate::vault::StoreError::Invalid(format!(
+                    "restore staging verify failed: notes={:?}",
+                    rep.notes
+                )));
+            }
+        }
+
+        // Atomic adopt: if dest exists, move aside then swap.
+        if dest_root.exists() {
+            let backup_old = parent.join(format!(".tv-restore-replaced-{}", Uuid::new_v4()));
+            fs::rename(dest_root, &backup_old)?;
+            if let Err(e) = fs::rename(&staging, dest_root) {
+                // best-effort rollback
+                let _ = fs::rename(&backup_old, dest_root);
+                let _ = fs::remove_dir_all(&staging);
+                return Err(e.into());
+            }
+            let _ = fs::remove_dir_all(&backup_old);
+        } else if let Err(e) = fs::rename(&staging, dest_root) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e.into());
+        }
         Ok(dest_root.to_path_buf())
     }
 

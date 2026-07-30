@@ -8,16 +8,19 @@ on:
 permissions:
   contents: read
 
+# Action SHAs pinned (immutable). Do not use floating major tags for supply-chain.
+# checkout@v4.2.2, rust-toolchain@v1, rust-cache@v2.7.8, cargo-deny-action@v2
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: "1.93.0"
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -38,7 +41,7 @@ jobs:
       - name: sbom generate
         run: python3 scripts/generate-sbom.py > /tmp/sbom.json && test -s /tmp/sbom.json
       - name: cargo-deny (licenses/advisories)
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
         with:
           command: check licenses bans sources
           arguments: --all-features
@@ -48,34 +51,49 @@ jobs:
           SOAK_CYCLES=20 TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/soak.sh
       - name: dogfood qualify
         run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/dogfood-qualify.sh /tmp/dogfood-report.json
+      - name: fixture accounting
+        run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/fixture-accounting.sh /tmp/fixture-accounting.json
+      - name: process-kill harness
+        run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/fault-kill-harness.sh
+
+  dual-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: "1.93.0"
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - name: dual release build compare
+        run: ./scripts/dual-build-compare.sh /tmp/dual-build-report.json
 
   macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: "1.93.0"
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
       - name: test
         run: cargo test --locked --workspace
       - name: build release
         run: cargo build --locked --release -p tv-cli
       - name: package smoke
         run: |
-          ./scripts/release-candidate.sh
+          SOAK_CYCLES=5 ./scripts/release-candidate.sh
           ./scripts/clean-install-smoke.sh dist/trace-vault-*-*.tar.gz
 
   windows:
     runs-on: windows-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: "1.93.0"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
       - name: test (experimental)
         run: cargo test --locked --workspace
       - name: build release (experimental)

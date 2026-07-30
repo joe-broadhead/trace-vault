@@ -274,6 +274,24 @@ impl Vault {
         emissions: &[CanonicalEmission],
         inline_threshold: usize,
     ) -> Result<IngestStats, StoreError> {
+        // Test-only fault injection (never set in production packaging).
+        if std::env::var("TRACE_VAULT_INJECT_COMMIT_FAIL")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            return Err(StoreError::Invalid(
+                "injected commit failure (TRACE_VAULT_INJECT_COMMIT_FAIL)".into(),
+            ));
+        }
+        if let Ok(n) = std::env::var("TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER") {
+            if let Ok(threshold) = n.parse::<u32>() {
+                if batch_index >= threshold {
+                    return Err(StoreError::Invalid(format!(
+                        "injected commit failure after batch {threshold} (TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER)"
+                    )));
+                }
+            }
+        }
         let tx = self.conn.unchecked_transaction()?;
         let mut stats = IngestStats::default();
 

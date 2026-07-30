@@ -32,8 +32,13 @@ trace-vault restore --from ~/Backups/trace-vault/vault-backup-....sqlite3 --to /
 
 ## Crash / lock
 - Only one writer: exclusive `vault.lock`
-- Stale lock: ensure no process holds it; remove only if process is dead
-- Cursor never advances past uncommitted batch
+- Stale lock after `kill -9`: ensure no process holds it, then `rm vault.lock`
+- Cursor never advances past uncommitted batch (failed commits leave prior cursor)
+- Qualification: `./scripts/fault-kill-harness.sh`
+
+## Restore
+- `restore` stages into a temp dir, runs `verify`, then renames into place
+- Corrupt backups fail without adopting the destination
 
 ## Soak (manual)
 Run ingest on a timer for multi-day; watch `status` for raw/session growth and verify weekly.

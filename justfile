@@ -57,3 +57,15 @@ dogfood:
 
 sign:
     ./scripts/sign-release.sh
+
+fault-kill:
+    ./scripts/fault-kill-harness.sh
+
+fixture-accounting:
+    ./scripts/fixture-accounting.sh
+
+dual-build:
+    ./scripts/dual-build-compare.sh
+
+qualify: test dogfood soak fault-kill fixture-accounting
+    @echo "qualification scripts complete (alpha; not RC)"

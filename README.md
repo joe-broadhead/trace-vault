@@ -1,6 +1,6 @@
 # trace-vault
 
-**v0.1.0-alpha.2** — local-first vault for agent work traces (private **alpha**).
+**v0.1.0-alpha.3** — local-first vault for agent work traces (private **alpha**).
 
 > **Not a public release candidate.** See [`docs/release/STATUS.md`](docs/release/STATUS.md).  
 > Repository visibility stays private. No network listeners, telemetry, or cloud services.

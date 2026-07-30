@@ -8,6 +8,10 @@
 | RC workflow | `release-candidate.yml` contents:read + actions:write only |
 | Locked builds | `--locked` everywhere |
 | Toolchain pin | `rust-toolchain.toml` |
+| **Actions pinned by SHA** | checkout, rust-toolchain, rust-cache, cargo-deny, upload-artifact |
+| Dual build evidence | `scripts/dual-build-compare.sh` + CI job `dual-build` |
+| Process-kill harness | `scripts/fault-kill-harness.sh` |
+| Fixture accounting | `scripts/fixture-accounting.sh` |
 | CODEOWNERS | `.github/CODEOWNERS` |
 | License/bans | `cargo deny` job |
 | No visibility APIs | workflows never call repo admin settings |

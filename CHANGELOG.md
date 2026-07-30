@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.0-alpha.3] — 2026-07-30
+
+### Added
+- Process-kill harness (`scripts/fault-kill-harness.sh`) and inject-fault env gates
+- Atomic restore staging with verify-before-adopt
+- Dual-build compare + fixture accounting scripts
+- CI Actions pinned by full commit SHA; dual-build + kill harness jobs
+
 ## [0.1.0-alpha.2] — 2026-07-30
 
 ### Fixed (external audit remediation)
