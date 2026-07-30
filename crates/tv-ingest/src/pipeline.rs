@@ -216,9 +216,13 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 }
             }
             SourceKind::SqliteDb => {
-                match adapter.read_sqlite_batch(&ctx, &cursor, cfg.batch_size) {
-                    Ok((raws, ems, new_cursor)) => {
-                        if !raws.is_empty() {
+                loop {
+                    match adapter.read_sqlite_batch(&ctx, &cursor, cfg.batch_size) {
+                        Ok((raws, ems, new_cursor)) => {
+                            if raws.is_empty() {
+                                cursor = new_cursor;
+                                break;
+                            }
                             match vault.commit_batch(
                                 &run_id,
                                 &src.id,
@@ -230,11 +234,26 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                                 cfg.inline_threshold,
                             ) {
                                 Ok(s) => total.merge(&s),
-                                Err(e) => errors.push(e.to_string()),
+                                Err(e) => {
+                                    errors.push(e.to_string());
+                                    if cfg.fail_fast {
+                                        break;
+                                    }
+                                }
+                            }
+                            cursor = new_cursor;
+                            batch_index += 1;
+                            // safety cap
+                            if batch_index > 10_000 {
+                                errors.push("sqlite batch safety cap reached".into());
+                                break;
                             }
                         }
+                        Err(e) => {
+                            errors.push(e.to_string());
+                            break;
+                        }
                     }
-                    Err(e) => errors.push(e.to_string()),
                 }
             }
             _ => {

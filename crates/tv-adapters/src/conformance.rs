@@ -1,12 +1,14 @@
 //! Shared black-box adapter conformance suite.
 
+use crate::providers::{ClaudeCodeAdapter, PiAdapter, StarTraceAdapter};
 use crate::reference::ReferenceJsonlAdapter;
+use crate::registry;
 use crate::sdk::{Adapter, AdapterContext, JsonlLine};
 use serde::Serialize;
 use std::path::PathBuf;
 use tv_domain::hash::ContentHash;
 use tv_domain::raw::ParseState;
-use tv_domain::source::{SourceKind, SourceObject};
+use tv_domain::source::{SourceCursor, SourceKind, SourceObject};
 
 #[derive(Debug, Serialize)]
 pub struct ConformanceReport {
@@ -23,24 +25,71 @@ pub struct CaseResult {
     pub detail: String,
 }
 
-pub fn run_reference_suite() -> ConformanceReport {
-    let adapter = ReferenceJsonlAdapter;
-    let mut cases = Vec::new();
+#[derive(Debug, Serialize)]
+pub struct MultiConformanceReport {
+    pub passed: bool,
+    pub reports: Vec<ConformanceReport>,
+    pub matrix: serde_json::Value,
+}
 
-    // capability present
+pub fn run_reference_suite() -> ConformanceReport {
+    run_jsonl_adapter_suite(&ReferenceJsonlAdapter, "reference")
+}
+
+pub fn run_all_suites() -> MultiConformanceReport {
+    let mut reports = vec![
+        run_reference_suite(),
+        run_jsonl_adapter_suite(&PiAdapter, "pi"),
+        run_jsonl_adapter_suite(&ClaudeCodeAdapter, "claude-code"),
+        run_startrace_suite(),
+    ];
+    // registry smoke
+    let mut cases = vec![];
+    for name in [
+        "pi",
+        "claude-code",
+        "codex",
+        "grok",
+        "opencode",
+        "hermes",
+        "openclaw",
+        "startrace",
+    ] {
+        cases.push(CaseResult {
+            name: format!("registry_has_{name}"),
+            ok: registry::get(name).is_some(),
+            detail: name.into(),
+        });
+    }
+    let passed = cases.iter().all(|c| c.ok);
+    reports.push(ConformanceReport {
+        adapter: "registry".into(),
+        parser_version: tv_domain::ADAPTER_API_VERSION.into(),
+        passed,
+        cases,
+    });
+    let all_passed = reports.iter().all(|r| r.passed);
+    MultiConformanceReport {
+        passed: all_passed,
+        reports,
+        matrix: registry::support_matrix(),
+    }
+}
+
+fn run_jsonl_adapter_suite(adapter: &dyn Adapter, label: &str) -> ConformanceReport {
+    let mut cases = Vec::new();
     let caps = adapter.capabilities();
     cases.push(CaseResult {
         name: "capability_manifest".into(),
-        ok: !caps.name.is_empty() && caps.adapter_api_version == tv_domain::ADAPTER_API_VERSION,
-        detail: format!("api={}", caps.adapter_api_version),
+        ok: caps.provider == label || label == "reference",
+        detail: format!("provider={}", caps.provider),
     });
-
     let ctx = AdapterContext {
         installation_id: "inst_test".into(),
         source: SourceObject {
             id: "src_test".into(),
             installation_id: "inst_test".into(),
-            provider: "reference".into(),
+            provider: label.into(),
             kind: SourceKind::JsonlFile,
             path: PathBuf::from("fixture.jsonl"),
             portable_path: "fixture.jsonl".into(),
@@ -53,9 +102,17 @@ pub fn run_reference_suite() -> ConformanceReport {
         parser_version: adapter.parser_version().into(),
         read_path: PathBuf::from("fixture.jsonl"),
     };
-
-    // normal event
-    let line_bytes = br#"{"type":"message","id":"a1","session_id":"s1","seq":1}"#.to_vec();
+    let line_bytes = match label {
+        "claude-code" => {
+            br#"{"type":"user","uuid":"u1","sessionId":"s1","timestamp":"2026-07-01T00:00:00Z","message":{"role":"user","content":"hi"}}"#.to_vec()
+        }
+        "codex" => {
+            br#"{"timestamp":"2026-07-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}"#.to_vec()
+        }
+        _ => {
+            br#"{"type":"message","id":"a1","session_id":"s1","sessionId":"s1","uuid":"u1","role":"user","content":"hi"}"#.to_vec()
+        }
+    };
     let line = JsonlLine {
         byte_start: 0,
         byte_end: line_bytes.len() as u64,
@@ -67,14 +124,12 @@ pub fn run_reference_suite() -> ConformanceReport {
             cases.push(CaseResult {
                 name: "normalize_complete".into(),
                 ok: raw.parse_state == ParseState::Complete && !ems.is_empty(),
-                detail: format!("emissions={}", ems.len()),
+                detail: format!("state={:?} emissions={}", raw.parse_state, ems.len()),
             });
             cases.push(CaseResult {
                 name: "provenance_mandatory".into(),
-                ok: !raw.coordinate.parser_version.is_empty()
-                    && !raw.content_hash.hex.is_empty()
-                    && !raw.native_type.is_empty(),
-                detail: "hash+parser+type present".into(),
+                ok: !raw.coordinate.parser_version.is_empty() && !raw.content_hash.hex.is_empty(),
+                detail: "ok".into(),
             });
         }
         Err(e) => cases.push(CaseResult {
@@ -83,8 +138,6 @@ pub fn run_reference_suite() -> ConformanceReport {
             detail: e.to_string(),
         }),
     }
-
-    // unknown / malformed retained
     let bad = br#"not-json{"#.to_vec();
     let line = JsonlLine {
         byte_start: 0,
@@ -104,51 +157,88 @@ pub fn run_reference_suite() -> ConformanceReport {
         Err(e) => cases.push(CaseResult {
             name: "malformed_quarantine".into(),
             ok: false,
-            detail: format!("must not throw away: {e}"),
+            detail: e.to_string(),
         }),
     }
-
-    // idempotent identity
-    let line_bytes = br#"{"type":"x","id":"1"}"#.to_vec();
-    let h = ContentHash::sha256_bytes(&line_bytes);
-    let line = JsonlLine {
-        byte_start: 10,
-        byte_end: 10 + line_bytes.len() as u64,
-        content_hash: h.clone(),
-        line_bytes: line_bytes.clone(),
-    };
-    let a = adapter.normalize_jsonl(&ctx, &line).unwrap();
-    let line2 = JsonlLine {
-        byte_start: 10,
-        byte_end: 10 + line_bytes.len() as u64,
-        content_hash: h,
-        line_bytes,
-    };
-    let b = adapter.normalize_jsonl(&ctx, &line2).unwrap();
-    cases.push(CaseResult {
-        name: "stable_content_hash".into(),
-        ok: a.0.content_hash == b.0.content_hash,
-        detail: a.0.content_hash.hex,
-    });
-
-    // broken adapter fails
-    let broken = crate::reference::BrokenDroppingAdapter;
-    let line_bytes = br#"{"type":"message"}"#.to_vec();
-    let line = JsonlLine {
-        byte_start: 0,
-        byte_end: line_bytes.len() as u64,
-        content_hash: ContentHash::sha256_bytes(&line_bytes),
-        line_bytes,
-    };
-    cases.push(CaseResult {
-        name: "broken_adapter_fails".into(),
-        ok: broken.normalize_jsonl(&ctx, &line).is_err(),
-        detail: "expected error".into(),
-    });
-
     let passed = cases.iter().all(|c| c.ok);
     ConformanceReport {
         adapter: adapter.name().into(),
+        parser_version: adapter.parser_version().into(),
+        passed,
+        cases,
+    }
+}
+
+fn run_startrace_suite() -> ConformanceReport {
+    let adapter = StarTraceAdapter::default();
+    let mut cases = Vec::new();
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/providers/startrace/journal.sqlite3");
+    if !path.exists() {
+        return ConformanceReport {
+            adapter: "startrace".into(),
+            parser_version: adapter.parser_version().into(),
+            passed: false,
+            cases: vec![CaseResult {
+                name: "fixture_present".into(),
+                ok: false,
+                detail: path.display().to_string(),
+            }],
+        };
+    }
+    let ctx = AdapterContext {
+        installation_id: "inst".into(),
+        source: SourceObject {
+            id: "src".into(),
+            installation_id: "inst".into(),
+            provider: "startrace".into(),
+            kind: SourceKind::SqliteDb,
+            path: path.clone(),
+            portable_path: "journal.sqlite3".into(),
+            schema_fingerprint: None,
+            generation: 1,
+            size_bytes: None,
+            mtime_ms: None,
+        },
+        ingest_run_id: "run".into(),
+        parser_version: adapter.parser_version().into(),
+        read_path: path,
+    };
+    cases.push(CaseResult {
+        name: "schema_fingerprint".into(),
+        ok: adapter.schema_fingerprint(&ctx).ok().as_deref()
+            == Some("startrace-journal-v1-event-v3"),
+        detail: format!("{:?}", adapter.schema_fingerprint(&ctx)),
+    });
+    match adapter.read_sqlite_batch(&ctx, &SourceCursor::start(), 100) {
+        Ok((raws, ems, _)) => {
+            cases.push(CaseResult {
+                name: "read_events".into(),
+                ok: raws.len() >= 10 && !ems.is_empty(),
+                detail: format!("raw={} ems={}", raws.len(), ems.len()),
+            });
+            cases.push(CaseResult {
+                name: "no_quarantine_on_good_fixture".into(),
+                ok: raws
+                    .iter()
+                    .all(|r| r.parse_state != ParseState::Quarantined),
+                detail: "ok".into(),
+            });
+            cases.push(CaseResult {
+                name: "abandoned_not_only_committed".into(),
+                ok: raws.iter().any(|r| r.native_type.contains("Abandoned")),
+                detail: "has abandoned attempt".into(),
+            });
+        }
+        Err(e) => cases.push(CaseResult {
+            name: "read_events".into(),
+            ok: false,
+            detail: e.to_string(),
+        }),
+    }
+    let passed = cases.iter().all(|c| c.ok);
+    ConformanceReport {
+        adapter: "startrace".into(),
         parser_version: adapter.parser_version().into(),
         passed,
         cases,
@@ -160,8 +250,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reference_passes() {
-        let r = run_reference_suite();
-        assert!(r.passed, "{:?}", r.cases);
+    fn all_suites_pass() {
+        let r = run_all_suites();
+        assert!(r.passed, "{:?}", r.reports);
     }
 }

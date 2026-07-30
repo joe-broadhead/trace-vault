@@ -1,14 +1,14 @@
 # trace-vault
 
-**Pre-release (M1 core).** Local-first, lossless master database of agent work traces.
+**Pre-release (M2 adapters).** Local-first, lossless master database of agent work traces.
 
-> Status: **private development**. Not production-complete. Provider adapters beyond the reference implementation are placeholders until M2. No network listeners, telemetry, or cloud features.
+> Status: **private development**. M1 core + M2 provider adapters for Pi, Claude Code, Codex, Grok, OpenCode, Hermes, OpenClaw, and StarTrace. No network listeners, telemetry, or cloud features.
 
 ## What it is
 
 trace-vault ingests supported agent traces **read-only**, preserves every source record with exact provenance, and stores a rebuildable local SQLite vault for audit and search (search lands in M3).
 
-## M1 (this tree)
+## M1–M2 (this tree)
 
 - Rust workspace with dependency direction: `tv-domain` → `tv-store` / `tv-adapters` → `tv-ingest` → `tv-cli`
 - Versioned SQLite migrations and canonical schema
@@ -17,7 +17,8 @@ trace-vault ingests supported agent traces **read-only**, preserves every source
 - WAL-consistent SQLite snapshots (online backup)
 - Transactional batch ingest (cursor advances only with committed output)
 - Adapter SDK + capability manifests + reference adapters
-- Conformance suite for the reference adapter
+- Conformance suite for reference + key providers
+- Eight provider adapters (JSONL + SQLite) with sanitized fixtures
 - CLI: `init`, `status`, `discover`, `ingest`, `verify`, `doctor`, `conformance`, `adapters`
 
 ## Quick start

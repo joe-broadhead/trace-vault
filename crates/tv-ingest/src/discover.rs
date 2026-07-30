@@ -15,6 +15,7 @@ pub struct DiscoveryReport {
 pub fn discover_sources(cfg: &IngestConfig) -> DiscoveryReport {
     let installation = make_installation(cfg.roots.clone());
     let mut results = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
 
     for root in &cfg.roots {
         if !root.exists() {
@@ -25,14 +26,18 @@ pub fn discover_sources(cfg: &IngestConfig) -> DiscoveryReport {
             });
             continue;
         }
-        // Conventional patterns for reference + known agent roots
-        for entry in WalkDir::new(root).follow_links(false).max_depth(6) {
+        for entry in WalkDir::new(root).follow_links(false).max_depth(8) {
             let Ok(entry) = entry else { continue };
             let path = entry.path();
-            if path.is_file() {
-                if let Some(r) = classify_file(&installation, path, cfg) {
-                    results.push(r);
-                }
+            if !path.is_file() {
+                continue;
+            }
+            let canon = path.to_path_buf();
+            if !seen_paths.insert(canon.clone()) {
+                continue;
+            }
+            if let Some(r) = classify_file(&installation, path, cfg) {
+                results.push(r);
             }
         }
     }
@@ -49,31 +54,56 @@ fn classify_file(
     cfg: &IngestConfig,
 ) -> Option<DiscoveryResult> {
     let name = path.file_name()?.to_string_lossy();
+    // Skip WAL/SHM sidecars
+    if name.ends_with("-wal") || name.ends_with("-shm") || name.ends_with(".migrated") {
+        return Some(DiscoveryResult {
+            source: None,
+            decision: DiscoveryDecision::Skipped,
+            reason: format!("sqlite sidecar/migrated file {}", path.display()),
+        });
+    }
+
+    let path_l = path.to_string_lossy().to_ascii_lowercase();
     let (provider, kind) = if name.ends_with(".jsonl") || name.ends_with(".jsonl.gz") {
-        // reference adapter uses *.jsonl under any root; also map known names
-        let provider = if path_contains(path, "star-trace") {
-            "startrace"
-        } else if path_contains(path, "claude") {
+        let provider = if path_l.contains("claude") {
             "claude-code"
-        } else if path_contains(path, "codex") {
+        } else if path_l.contains("codex") || name.starts_with("rollout-") {
             "codex"
-        } else if path_contains(path, "grok") {
+        } else if path_l.contains("/.grok/") || path_l.contains("grok") {
             "grok"
-        } else if path_contains(path, ".pi") || path_contains(path, "pi-") {
+        } else if path_l.contains("/.pi/") || path_l.contains("/pi/") {
             "pi"
+        } else if path_l.contains("openclaw") {
+            "openclaw"
+        } else if path_l.contains("star-trace") || path_l.contains("startrace") {
+            "startrace"
         } else {
             "reference"
         };
         (provider, SourceKind::JsonlFile)
-    } else if name.ends_with(".sqlite3") || name.ends_with(".sqlite") || name.ends_with(".db") {
-        let provider = if name == "journal.sqlite3" || path_contains(path, "star-trace") {
-            "startrace"
-        } else if path_contains(path, "opencode") {
-            "opencode"
-        } else if path_contains(path, "hermes") {
-            "hermes"
-        } else if path_contains(path, "openclaw") {
+    } else if name == "journal.sqlite3"
+        || name.starts_with("journal") && (name.ends_with(".sqlite3") || name.ends_with(".sqlite"))
+        || (name.ends_with(".sqlite3") || name.ends_with(".sqlite"))
+            && (path_l.contains("star-trace") || path_l.contains("startrace"))
+    {
+        ("startrace", SourceKind::SqliteDb)
+    } else if name == "opencode.db" || (name.ends_with(".db") && path_l.contains("opencode")) {
+        ("opencode", SourceKind::SqliteDb)
+    } else if name == "state.db" || path_l.contains("hermes") && name.ends_with(".db") {
+        ("hermes", SourceKind::SqliteDb)
+    } else if name.ends_with(".sqlite") || name.ends_with(".sqlite3") || name.ends_with(".db") {
+        let provider = if path_l.contains("openclaw") {
             "openclaw"
+        } else if path_l.contains("opencode") {
+            "opencode"
+        } else if path_l.contains("hermes") {
+            "hermes"
+        } else if name == "journal.sqlite3"
+            || name.starts_with("journal")
+            || path_l.contains("startrace")
+            || path_l.contains("star-trace")
+        {
+            "startrace"
         } else {
             "reference-sqlite"
         };
@@ -81,6 +111,15 @@ fn classify_file(
     } else {
         return None;
     };
+
+    // Skip FTS-ish or non-trace DBs for hermes kanban etc.
+    if provider == "hermes" && name != "state.db" {
+        return Some(DiscoveryResult {
+            source: None,
+            decision: DiscoveryDecision::Skipped,
+            reason: format!("hermes non-state db skipped: {}", path.display()),
+        });
+    }
 
     if let Some(filter) = &cfg.providers {
         if !filter.iter().any(|p| p == provider) {
@@ -126,12 +165,8 @@ fn classify_file(
     Some(DiscoveryResult {
         source: Some(src),
         decision: DiscoveryDecision::Included,
-        reason: format!("matched conventional source at {}", path.display()),
+        reason: format!("matched {provider} source at {}", path.display()),
     })
-}
-
-fn path_contains(path: &Path, needle: &str) -> bool {
-    path.to_string_lossy().to_ascii_lowercase().contains(needle)
 }
 
 #[allow(dead_code)]

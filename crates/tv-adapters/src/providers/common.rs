@@ -1,0 +1,250 @@
+//! Shared helpers for provider adapters.
+
+use crate::sdk::{AdapterContext, JsonlLine};
+use serde_json::{json, Value};
+use tv_domain::canonical::{
+    CanonicalEmission, CanonicalEntity, EventEntity, SessionEntity, ToolExecutionEntity,
+};
+use tv_domain::hash::ContentHash;
+use tv_domain::ids::DeterministicId;
+use tv_domain::raw::{ParseState, ProvenanceCoordinate, RawPayload, RawRecordEnvelope};
+use tv_domain::time::now_utc;
+
+pub fn session_id(provider: &str, native: &str) -> String {
+    DeterministicId::from_parts("sess", &[provider, native]).into_string()
+}
+
+pub fn event_id(session: &str, parts: &[&str]) -> String {
+    let mut v = vec![session];
+    v.extend_from_slice(parts);
+    DeterministicId::from_parts("evt", &v).into_string()
+}
+
+pub fn tool_id(session: &str, call_id: &str) -> String {
+    DeterministicId::from_parts("tool", &[session, call_id]).into_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn raw_envelope(
+    ctx: &AdapterContext,
+    content_hash: ContentHash,
+    bytes: &[u8],
+    coordinate: String,
+    native_type: &str,
+    native_id: Option<String>,
+    parse_state: ParseState,
+    parse_reason: Option<String>,
+    native_json: Option<Value>,
+    schema_fp: Option<String>,
+    parser_version: &str,
+) -> (String, RawRecordEnvelope) {
+    let raw_id = tv_domain::ids::raw_record_id(
+        &ctx.installation_id,
+        &ctx.source.id,
+        &coordinate,
+        &content_hash,
+    )
+    .into_string();
+    let env = RawRecordEnvelope {
+        content_hash,
+        payload: RawPayload::inline_utf8(bytes),
+        native_type: native_type.into(),
+        observed_at: now_utc().to_rfc3339(),
+        coordinate: ProvenanceCoordinate {
+            installation_id: ctx.installation_id.clone(),
+            source_id: ctx.source.id.clone(),
+            coordinate,
+            snapshot_id: None,
+            native_id,
+            schema_fingerprint: schema_fp,
+            parser_version: parser_version.into(),
+            ingest_run_id: ctx.ingest_run_id.clone(),
+        },
+        parse_state,
+        parse_reason,
+        native_json,
+    };
+    (raw_id, env)
+}
+
+pub fn emit_session(
+    raw_id: &str,
+    provider: &str,
+    sid: &str,
+    native_session_id: Option<String>,
+    parent: Option<String>,
+    meta: Value,
+) -> CanonicalEmission {
+    CanonicalEmission {
+        raw_record_id: raw_id.into(),
+        confidence: 1.0,
+        entity: CanonicalEntity::Session(SessionEntity {
+            id: sid.into(),
+            provider: provider.into(),
+            native_session_id,
+            parent_session_id: parent,
+            started_at: None,
+            ended_at: None,
+            metadata: meta,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_event(
+    raw_id: &str,
+    eid: &str,
+    sid: &str,
+    sequence: Option<i64>,
+    event_type: &str,
+    native_type: &str,
+    occurred_at: Option<String>,
+    content_hash: ContentHash,
+    payload: Value,
+    parent_event_id: Option<String>,
+) -> CanonicalEmission {
+    CanonicalEmission {
+        raw_record_id: raw_id.into(),
+        confidence: 1.0,
+        entity: CanonicalEntity::Event(EventEntity {
+            id: eid.into(),
+            session_id: sid.into(),
+            sequence,
+            event_type: event_type.into(),
+            native_type: native_type.into(),
+            occurred_at,
+            content_hash,
+            payload,
+            parent_event_id,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn emit_tool(
+    raw_id: &str,
+    tid: &str,
+    sid: &str,
+    call_event: Option<String>,
+    result_event: Option<String>,
+    tool_name: Option<String>,
+    status: &str,
+    meta: Value,
+) -> CanonicalEmission {
+    CanonicalEmission {
+        raw_record_id: raw_id.into(),
+        confidence: 1.0,
+        entity: CanonicalEntity::ToolExecution(ToolExecutionEntity {
+            id: tid.into(),
+            session_id: sid.into(),
+            call_event_id: call_event,
+            result_event_id: result_event,
+            tool_name,
+            status: status.into(),
+            metadata: meta,
+        }),
+    }
+}
+
+pub fn parse_jsonl_value(line: &JsonlLine) -> Result<Value, String> {
+    serde_json::from_slice(&line.line_bytes).map_err(|e| e.to_string())
+}
+
+pub fn str_field(v: &Value, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(x) = v.get(*k) {
+            if let Some(s) = x.as_str() {
+                return Some(s.to_string());
+            }
+            if let Some(n) = x.as_i64() {
+                return Some(n.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn jsonl_base(
+    ctx: &AdapterContext,
+    line: &JsonlLine,
+    provider: &str,
+    schema_fp: &str,
+    parser_version: &str,
+    map: impl FnOnce(
+        &Value,
+        &str,
+        &str,
+    ) -> (
+        String,
+        ParseState,
+        Option<String>,
+        Option<String>,
+        Vec<CanonicalEmission>,
+    ),
+) -> Result<(RawRecordEnvelope, Vec<CanonicalEmission>), crate::sdk::AdapterError> {
+    let coord = format!("byte:{}-{}", line.byte_start, line.byte_end);
+    match parse_jsonl_value(line) {
+        Ok(v) => {
+            let (native_type, state, reason, native_id, emissions) =
+                map(&v, &line.content_hash.hex, provider);
+            let (raw_id, mut env) = raw_envelope(
+                ctx,
+                line.content_hash.clone(),
+                &line.line_bytes,
+                coord,
+                &native_type,
+                native_id,
+                state,
+                reason,
+                Some(v),
+                Some(schema_fp.into()),
+                parser_version,
+            );
+            // rewrite emissions raw ids if needed
+            let emissions: Vec<_> = emissions
+                .into_iter()
+                .map(|mut e| {
+                    e.raw_record_id = raw_id.clone();
+                    e
+                })
+                .collect();
+            let _ = &mut env;
+            Ok((env, emissions))
+        }
+        Err(e) => {
+            let (_id, env) = raw_envelope(
+                ctx,
+                line.content_hash.clone(),
+                &line.line_bytes,
+                coord,
+                "malformed",
+                None,
+                ParseState::Quarantined,
+                Some(e),
+                None,
+                Some(schema_fp.into()),
+                parser_version,
+            );
+            Ok((env, vec![]))
+        }
+    }
+}
+
+pub fn empty_sqlite(
+    cursor: &tv_domain::source::SourceCursor,
+) -> (
+    Vec<RawRecordEnvelope>,
+    Vec<CanonicalEmission>,
+    tv_domain::source::SourceCursor,
+) {
+    (vec![], vec![], cursor.clone())
+}
+
+pub fn not_jsonl() -> crate::sdk::AdapterError {
+    crate::sdk::AdapterError::Message("this adapter does not read jsonl".into())
+}
+
+#[allow(dead_code)]
+pub fn _json_unit() -> Value {
+    json!({})
+}

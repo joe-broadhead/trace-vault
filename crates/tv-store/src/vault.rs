@@ -640,7 +640,16 @@ mod tests {
             content_fingerprint: Some(hash.hex.clone()),
         };
         let s1 = v
-            .commit_batch(&run, &src.id, 0, &before, &after, std::slice::from_ref(&rec), &[], 1024)
+            .commit_batch(
+                &run,
+                &src.id,
+                0,
+                &before,
+                &after,
+                std::slice::from_ref(&rec),
+                &[],
+                1024,
+            )
             .unwrap();
         assert_eq!(s1.inserted, 1);
         let s2 = v
