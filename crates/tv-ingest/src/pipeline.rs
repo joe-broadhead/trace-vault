@@ -28,7 +28,14 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
     // Stable install UUID (independent of root set / order).
     let install_uuid = vault.ensure_install_uuid().map_err(|e| e.to_string())?;
     let mut report = discover_sources(cfg);
-    report.installation.id = install_uuid;
+    report.installation.id = install_uuid.clone();
+    // Discovery-built sources inherit make_installation()'s placeholder id;
+    // re-bind every source to the vault-persisted install UUID (FK integrity).
+    for r in &mut report.results {
+        if let Some(src) = r.source.as_mut() {
+            src.installation_id = install_uuid.clone();
+        }
+    }
     vault
         .upsert_installation(&report.installation)
         .map_err(|e| e.to_string())?;
