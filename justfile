@@ -34,7 +34,7 @@ smoke:
     cargo run --locked -p tv-cli -- conformance
 
 deny:
-    cargo deny check licenses bans sources
+    cargo deny check licenses bans sources advisories
 
 ci: fmt-check clippy test smoke deny
 

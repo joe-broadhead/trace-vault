@@ -1,4 +1,6 @@
 [advisories]
+# Fail CI on known RustSec advisories; yanked crates warn only.
+version = 2
 yanked = "warn"
 
 [licenses]

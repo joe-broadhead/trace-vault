@@ -524,12 +524,26 @@ impl Vault {
                     }
                 }
 
-                let meta = json!({
+                let mut meta = json!({
                     "source": "derive_usage",
                     "model_key": u.model,
                     "had_native_cost": u.native_cost.is_some(),
                     "cumulative": cumulative,
+                    "estimated_cost_is_approximate": true,
                 });
+                // Flag provisional tick conversion when native cost came from Grok ticks path.
+                if cumulative || u.provider.as_deref() == Some("grok") {
+                    if let Some(obj) = meta.as_object_mut() {
+                        obj.insert(
+                            "native_cost_scale".into(),
+                            json!(GROK_TICK_SCALE_PROVISIONAL),
+                        );
+                        obj.insert(
+                            "native_cost_confidence".into(),
+                            json!("provisional"),
+                        );
+                    }
+                }
                 c.execute(
                     "INSERT OR REPLACE INTO usage_records(
                        id, session_id, event_id, provider, model,
@@ -750,8 +764,13 @@ fn payload_role(payload: &str) -> Option<&str> {
     }
 }
 
-/// Grok reports USD as integer ticks; live samples show 1 tick = 1e-9 USD.
+/// Provisional Grok USD conversion: ticks / 1e9.
+///
+/// **Not vendor-documented in-repo.** Derived from live sample magnitudes
+/// (session-level multi-dollar totals). Surface as provisional in metadata;
+/// operators must not treat native_cost from ticks as invoice-grade.
 const GROK_COST_USD_TICKS_PER_DOLLAR: f64 = 1_000_000_000.0;
+const GROK_TICK_SCALE_PROVISIONAL: &str = "provisional_1e-9_usd_per_tick";
 
 #[derive(Debug, Clone, Default)]
 struct UsageExtract {
@@ -1125,7 +1144,7 @@ fn parse_usage_blob(blob: &Value, root: &Value) -> UsageExtract {
 }
 
 fn extract_native_cost(v: &Value) -> Option<f64> {
-    // Grok ticks → USD
+    // Grok ticks → USD (provisional scale — see GROK_TICK_SCALE_PROVISIONAL)
     if let Some(ticks) = f64_field(v, &["costUsdTicks", "cost_usd_ticks"]) {
         return Some(ticks / GROK_COST_USD_TICKS_PER_DOLLAR);
     }

@@ -33,6 +33,10 @@ pub struct VerifyReport {
     pub event_parent_orphans: i64,
     pub session_parent_orphans: i64,
     pub occurrence_orphans: i64,
+    pub usage_ref_orphans: i64,
+    pub file_effect_orphans: i64,
+    pub turn_ref_orphans: i64,
+    pub branch_ref_orphans: i64,
     pub notes: Vec<String>,
 }
 
@@ -110,6 +114,39 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         "SELECT COUNT(*) FROM occurrences o
          WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.id = o.canonical_event_id)
             OR NOT EXISTS (SELECT 1 FROM raw_records r WHERE r.id = o.raw_record_id)",
+    )?;
+    // Derived-table soft refs (populated by rebuild).
+    let usage_ref_orphans = count(
+        "SELECT COUNT(*) FROM usage_records u
+         WHERE (u.session_id IS NOT NULL AND TRIM(u.session_id) != ''
+                AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = u.session_id))
+            OR (u.event_id IS NOT NULL AND TRIM(u.event_id) != ''
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = u.event_id))
+            OR (u.raw_record_id IS NOT NULL AND TRIM(u.raw_record_id) != ''
+                AND NOT EXISTS (SELECT 1 FROM raw_records r WHERE r.id = u.raw_record_id))",
+    )?;
+    let file_effect_orphans = count(
+        "SELECT COUNT(*) FROM file_effects f
+         WHERE (f.session_id IS NOT NULL AND TRIM(f.session_id) != ''
+                AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = f.session_id))
+            OR (f.event_id IS NOT NULL AND TRIM(f.event_id) != ''
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = f.event_id))",
+    )?;
+    let turn_ref_orphans = count(
+        "SELECT COUNT(*) FROM turns t
+         WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = t.session_id)
+            OR (t.user_event_id IS NOT NULL AND TRIM(t.user_event_id) != ''
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = t.user_event_id))
+            OR (t.assistant_event_id IS NOT NULL AND TRIM(t.assistant_event_id) != ''
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = t.assistant_event_id))",
+    )?;
+    let branch_ref_orphans = count(
+        "SELECT COUNT(*) FROM branches b
+         WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = b.session_id)
+            OR (b.parent_branch_id IS NOT NULL AND TRIM(b.parent_branch_id) != ''
+                AND NOT EXISTS (SELECT 1 FROM branches p WHERE p.id = b.parent_branch_id))
+            OR (b.head_event_id IS NOT NULL AND TRIM(b.head_event_id) != ''
+                AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = b.head_event_id))",
     )?;
     // Hard: tool rows with dangling or cross-session present references.
     let tool_ref_orphans = count(
@@ -429,6 +466,18 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
     if occurrence_orphans > 0 {
         notes.push(format!("occurrence_orphans={occurrence_orphans}"));
     }
+    if usage_ref_orphans > 0 {
+        notes.push(format!("usage_ref_orphans={usage_ref_orphans}"));
+    }
+    if file_effect_orphans > 0 {
+        notes.push(format!("file_effect_orphans={file_effect_orphans}"));
+    }
+    if turn_ref_orphans > 0 {
+        notes.push(format!("turn_ref_orphans={turn_ref_orphans}"));
+    }
+    if branch_ref_orphans > 0 {
+        notes.push(format!("branch_ref_orphans={branch_ref_orphans}"));
+    }
 
     // Hard integrity only. tool_half_orphans is incompleteness (live unfinished
     // tools) and must not fail verify or block restore of an otherwise healthy vault.
@@ -448,7 +497,11 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         && raw_blob_ref_orphans == 0
         && event_parent_orphans == 0
         && session_parent_orphans == 0
-        && occurrence_orphans == 0;
+        && occurrence_orphans == 0
+        && usage_ref_orphans == 0
+        && file_effect_orphans == 0
+        && turn_ref_orphans == 0
+        && branch_ref_orphans == 0;
 
     Ok(VerifyReport {
         ok,
@@ -471,6 +524,10 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         event_parent_orphans,
         session_parent_orphans,
         occurrence_orphans,
+        usage_ref_orphans,
+        file_effect_orphans,
+        turn_ref_orphans,
+        branch_ref_orphans,
         notes,
     })
 }

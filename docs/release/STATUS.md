@@ -46,13 +46,16 @@ External audit of `89470de` found release-blocking defects. Remediation train st
 | Turn session-boundary uses previous session id | Done |
 | Branch: parent is not event id; default not dual-active with forks | Done |
 | Blob verify: aes-gcm decrypt + zstd decode when possible; fail without key | Done |
+| CI cargo-deny includes **advisories** (not only licenses/bans/sources) | Done |
+| Verify: usage/file/turn/branch soft-ref orphans | Done |
+| Grok tick scale documented as provisional in provider docs + metadata | Done |
 
 ## Remaining before any RC claim
 
 - Dual-table projection generations (transaction is current atomicity model)
 - StarTrace fixtures from **pinned upstream binary**
-- Sustained **live** dogfood — do not use as sole archive until re-audit
-- Confirm Grok `costUsdTicks` USD scale with upstream evidence
-- cargo-deny advisories; branch protection; independent review; Joseph approval
+- Sustained multi-day **live** dogfood + Joseph/independent RC approval
+- Official confirmation of Grok `costUsdTicks` USD scale (still provisional)
+- Branch protection enforced on GitHub
 
 See `docs/release/RC_GATE.md` (NOT APPROVED). **Still REJECT for irreplaceable live archives until independent re-audit.**

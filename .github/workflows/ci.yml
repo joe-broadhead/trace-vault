@@ -40,10 +40,11 @@ jobs:
           cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault rebuild
       - name: sbom generate
         run: python3 scripts/generate-sbom.py > /tmp/sbom.json && test -s /tmp/sbom.json
-      - name: cargo-deny (licenses/advisories)
+      - name: cargo-deny (licenses/bans/sources/advisories)
         uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
         with:
-          command: check licenses bans sources
+          # Advisories were missing from CI (static audit finding); include them.
+          command: check licenses bans sources advisories
           arguments: --all-features
       - name: accelerated soak
         run: |
