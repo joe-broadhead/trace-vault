@@ -30,15 +30,22 @@ External audit of `89470de` found release-blocking defects. Remediation train st
 | StarTrace head failure still extracts events (no suppress/loop) | Done |
 | Grok native session id (no global `default` collapse) | Done |
 | Usage tokens/costs derivation | Improved (tick scale provisional; estimates approximate) |
+| OpenCode composite per-table HWM cursor (no terminal `done`) | Done |
+| OpenCode `part` table ingestion | Done |
+| JSONL valid final record without newline | Done |
+| Source generation starts at 1 (first replace = g2) | Done |
+| StarTrace integrity marker once per session (`#head` cursor) | Done |
+| Grok usage inherits aggregate reasoning/cache; full cumulative compare | Done |
+| Verify: full raw scan, blob-ref reconcile, same-session tools, path confine | Improved |
 
 ## Remaining before any RC claim
 
-- Full unsampled zero-drop verify (including encrypted/compressed blob content when keyed)
-- StarTrace fixtures from **pinned upstream binary** (not only local generator)
-- Sustained **live** dogfood (JOE-1428 must stay open) — do not ingest irreplaceable histories until re-audit
-- Confirm or document Grok `costUsdTicks` USD scale with upstream evidence
-- OpenCode **part** stage completeness, Hermes/Codex depth
-- Branch protection, human independent review (JOE-1447), Joseph approval (JOE-1449)
-- Atomic staged rebuild; deterministic export; advisory cargo-deny
+- Decrypt/decompress verification for aes-gcm/zstd when key present (still presence-only)
+- Soft-graph refs (parent_event, branches, occurrences, usage FKs) still incomplete
+- StarTrace fixtures from **pinned upstream binary**
+- Sustained **live** dogfood — do not use as sole archive until re-audit
+- Confirm Grok `costUsdTicks` USD scale with upstream evidence
+- Hermes/Codex/OpenClaw depth; atomic staged rebuild; cargo-deny advisories
+- Branch protection, independent review, Joseph approval
 
-See `docs/release/RC_GATE.md` (NOT APPROVED). **Still REJECT for irreplaceable live archives until independent re-audit of P0s.**
+See `docs/release/RC_GATE.md` (NOT APPROVED). **Still REJECT for irreplaceable live archives until independent re-audit.**

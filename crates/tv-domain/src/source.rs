@@ -62,9 +62,11 @@ pub struct SourceCursor {
 
 impl SourceCursor {
     pub fn start() -> Self {
+        // Generation starts at 1 so the first file replacement becomes g2
+        // (avoids aliasing initial scan and first rewrite both as g1).
         Self {
             position: "0".into(),
-            generation: 0,
+            generation: 1,
             content_fingerprint: None,
         }
     }

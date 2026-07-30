@@ -65,203 +65,266 @@ impl Adapter for OpenCodeAdapter {
         limit: usize,
     ) -> Result<(Vec<RawRecordEnvelope>, Vec<CanonicalEmission>, SourceCursor), AdapterError> {
         let conn = open_ro(&ctx.read_path)?;
-        // Cursor format: stage:offset where stage in session|message|part|event
-        let (stage, offset) = parse_stage_cursor(cursor);
+        // Composite high-water cursor — NEVER a terminal "done" state. Mutable DBs grow;
+        // every snapshot re-queries each table from its own max rowid (audit re-P0-2).
+        // Format: {"session":N,"message":N,"event":N,"part":N}
+        let mut hw = parse_hw_cursor(cursor, &conn);
         let fp = self.schema_fingerprint(ctx).ok();
         let mut raws = Vec::new();
         let mut ems = Vec::new();
-        let mut next_stage = stage.clone();
-        let mut next_offset = offset;
+        let mut remaining = limit;
 
-        match stage.as_str() {
-            "session" if table_exists(&conn, "session") => {
-                let mut stmt = conn.prepare(
-                    "SELECT rowid, id, parent_id, title, directory, time_created FROM session WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(rusqlite::params![offset, limit as i64], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, Option<i64>>(5)?,
-                    ))
-                })?;
-                for row in rows {
-                    let (rowid, id, parent, title, dir, _tc) = row?;
-                    next_offset = rowid;
-                    let payload = json!({"id":id,"parent_id":parent,"title":title,"directory":dir});
-                    let bytes = payload.to_string().into_bytes();
-                    let hash = ContentHash::sha256_bytes(&bytes);
-                    let coord = format!("session:rowid:{rowid}");
-                    let (raw_id, env) = raw_envelope(
-                        ctx,
-                        hash.clone(),
-                        &bytes,
-                        coord,
-                        "session",
-                        Some(id.clone()),
-                        ParseState::Complete,
-                        None,
-                        Some(payload.clone()),
-                        fp.clone(),
-                        self.parser_version(),
-                    );
-                    let sid = session_id(&ctx.installation_id, "opencode", &id);
-                    ems.push(emit_session(
-                        &raw_id,
-                        "opencode",
-                        &sid,
-                        Some(id),
-                        parent.map(|p| session_id(&ctx.installation_id, "opencode", &p)),
-                        payload,
-                    ));
-                    raws.push(env);
-                }
-                if raws.len() < limit {
-                    next_stage = "message".into();
-                    next_offset = 0;
-                }
+        // Sessions
+        if remaining > 0 && table_exists(&conn, "session") {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, id, parent_id, title, directory, time_created FROM session WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![hw.session, remaining as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (rowid, id, parent, title, dir, _tc) = row?;
+                hw.session = rowid;
+                remaining = remaining.saturating_sub(1);
+                let payload = json!({"id":id,"parent_id":parent,"title":title,"directory":dir});
+                let bytes = payload.to_string().into_bytes();
+                let hash = ContentHash::sha256_bytes(&bytes);
+                let (raw_id, env) = raw_envelope(
+                    ctx,
+                    hash.clone(),
+                    &bytes,
+                    format!("session:rowid:{rowid}"),
+                    "session",
+                    Some(id.clone()),
+                    ParseState::Complete,
+                    None,
+                    Some(payload.clone()),
+                    fp.clone(),
+                    self.parser_version(),
+                );
+                let sid = session_id(&ctx.installation_id, "opencode", &id);
+                ems.push(emit_session(
+                    &raw_id,
+                    "opencode",
+                    &sid,
+                    Some(id),
+                    parent.map(|p| session_id(&ctx.installation_id, "opencode", &p)),
+                    payload,
+                ));
+                raws.push(env);
             }
-            "message" if table_exists(&conn, "message") => {
-                let mut stmt = conn.prepare(
-                    "SELECT rowid, id, session_id, data, time_created FROM message WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(rusqlite::params![offset, limit as i64], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<i64>>(4)?,
-                    ))
-                })?;
-                for row in rows {
-                    let (rowid, id, sess, data, _) = row?;
-                    next_offset = rowid;
-                    let payload: Value =
-                        serde_json::from_str(&data).unwrap_or(json!({"raw": data}));
-                    let bytes = data.into_bytes();
-                    let hash = ContentHash::sha256_bytes(&bytes);
-                    let coord = format!("message:rowid:{rowid}");
-                    let (raw_id, env) = raw_envelope(
-                        ctx,
-                        hash.clone(),
-                        &bytes,
-                        coord,
-                        "message",
-                        Some(id.clone()),
-                        ParseState::Complete,
-                        None,
-                        Some(payload.clone()),
-                        fp.clone(),
-                        self.parser_version(),
-                    );
-                    let sid = session_id(&ctx.installation_id, "opencode", &sess);
-                    ems.push(emit_session(
-                        &raw_id,
-                        "opencode",
-                        &sid,
-                        Some(sess.clone()),
-                        None,
-                        json!({}),
-                    ));
-                    let eid = event_id(&sid, &["message", &id]);
-                    ems.push(emit_event(
-                        &raw_id,
-                        &eid,
-                        &sid,
-                        Some(rowid),
-                        "message",
-                        "message",
-                        None,
-                        hash,
-                        payload,
-                        None,
-                    ));
-                    raws.push(env);
-                }
-                if raws.len() < limit {
-                    next_stage = "event".into();
-                    next_offset = 0;
-                }
+        }
+
+        // Messages
+        if remaining > 0 && table_exists(&conn, "message") {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, id, session_id, data, time_created FROM message WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![hw.message, remaining as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (rowid, id, sess, data, _) = row?;
+                hw.message = rowid;
+                remaining = remaining.saturating_sub(1);
+                let payload: Value = serde_json::from_str(&data).unwrap_or(json!({"raw": data}));
+                let bytes = data.into_bytes();
+                let hash = ContentHash::sha256_bytes(&bytes);
+                let (raw_id, env) = raw_envelope(
+                    ctx,
+                    hash.clone(),
+                    &bytes,
+                    format!("message:rowid:{rowid}"),
+                    "message",
+                    Some(id.clone()),
+                    ParseState::Complete,
+                    None,
+                    Some(payload.clone()),
+                    fp.clone(),
+                    self.parser_version(),
+                );
+                let sid = session_id(&ctx.installation_id, "opencode", &sess);
+                ems.push(emit_session(
+                    &raw_id,
+                    "opencode",
+                    &sid,
+                    Some(sess.clone()),
+                    None,
+                    json!({}),
+                ));
+                ems.push(emit_event(
+                    &raw_id,
+                    &event_id(&sid, &["message", &id]),
+                    &sid,
+                    Some(rowid),
+                    "message",
+                    "message",
+                    None,
+                    hash,
+                    payload,
+                    None,
+                ));
+                raws.push(env);
             }
-            "event" if table_exists(&conn, "event") => {
-                let mut stmt = conn.prepare(
-                    "SELECT rowid, id, aggregate_id, seq, type, data FROM event WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(rusqlite::params![offset, limit as i64], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                    ))
-                })?;
-                for row in rows {
-                    let (rowid, id, agg, seq, ty, data) = row?;
-                    next_offset = rowid;
-                    let payload: Value =
-                        serde_json::from_str(&data).unwrap_or(json!({"raw": data}));
-                    let mut full = payload;
-                    if let Value::Object(ref mut m) = full {
-                        m.insert("type".into(), json!(ty));
-                        m.insert("aggregate_id".into(), json!(agg));
+        }
+
+        // Parts (tool/reasoning/usage fragments often live here)
+        if remaining > 0 && table_exists(&conn, "part") {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, id, message_id, session_id, data FROM part WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![hw.part, remaining as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (rowid, id, msg_id, sess, data) = row?;
+                hw.part = rowid;
+                remaining = remaining.saturating_sub(1);
+                let payload: Value = serde_json::from_str(&data).unwrap_or(json!({"raw": data}));
+                let mut full = payload;
+                if let Value::Object(ref mut m) = full {
+                    m.insert("part_id".into(), json!(id));
+                    if let Some(mid) = &msg_id {
+                        m.insert("message_id".into(), json!(mid));
                     }
-                    let bytes = full.to_string().into_bytes();
-                    let hash = ContentHash::sha256_bytes(&bytes);
-                    let coord = format!("event:rowid:{rowid}");
-                    let (raw_id, env) = raw_envelope(
-                        ctx,
-                        hash.clone(),
-                        &bytes,
-                        coord,
-                        &ty,
-                        Some(id.clone()),
-                        ParseState::Complete,
-                        None,
-                        Some(full.clone()),
-                        fp.clone(),
-                        self.parser_version(),
-                    );
-                    let sid = session_id(&ctx.installation_id, "opencode", &agg);
+                }
+                let bytes = full.to_string().into_bytes();
+                let hash = ContentHash::sha256_bytes(&bytes);
+                let native = full
+                    .get("type")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("part")
+                    .to_string();
+                let sess_key = sess
+                    .clone()
+                    .or_else(|| msg_id.clone())
+                    .unwrap_or_else(|| format!("part-{id}"));
+                let (raw_id, env) = raw_envelope(
+                    ctx,
+                    hash.clone(),
+                    &bytes,
+                    format!("part:rowid:{rowid}"),
+                    &native,
+                    Some(id.clone()),
+                    ParseState::Complete,
+                    None,
+                    Some(full.clone()),
+                    fp.clone(),
+                    self.parser_version(),
+                );
+                let sid = session_id(&ctx.installation_id, "opencode", &sess_key);
+                if let Some(s) = sess {
                     ems.push(emit_session(
                         &raw_id,
                         "opencode",
                         &sid,
-                        Some(agg),
+                        Some(s),
                         None,
                         json!({}),
                     ));
-                    ems.push(emit_event(
-                        &raw_id,
-                        &event_id(&sid, &["event", &id]),
-                        &sid,
-                        Some(seq),
-                        "event",
-                        &ty,
-                        None,
-                        hash,
-                        full,
-                        None,
-                    ));
-                    raws.push(env);
                 }
-                if raws.len() < limit {
-                    next_stage = "done".into();
-                    next_offset = 0;
-                }
+                ems.push(emit_event(
+                    &raw_id,
+                    &event_id(&sid, &["part", &id]),
+                    &sid,
+                    Some(rowid),
+                    "part",
+                    &native,
+                    None,
+                    hash,
+                    full,
+                    None,
+                ));
+                raws.push(env);
             }
-            _ => {
-                next_stage = "done".into();
+        }
+
+        // Events
+        if remaining > 0 && table_exists(&conn, "event") {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, id, aggregate_id, seq, type, data FROM event WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![hw.event, remaining as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (rowid, id, agg, seq, ty, data) = row?;
+                hw.event = rowid;
+                remaining = remaining.saturating_sub(1);
+                let payload: Value = serde_json::from_str(&data).unwrap_or(json!({"raw": data}));
+                let mut full = payload;
+                if let Value::Object(ref mut m) = full {
+                    m.insert("type".into(), json!(ty));
+                    m.insert("aggregate_id".into(), json!(agg));
+                }
+                let bytes = full.to_string().into_bytes();
+                let hash = ContentHash::sha256_bytes(&bytes);
+                let (raw_id, env) = raw_envelope(
+                    ctx,
+                    hash.clone(),
+                    &bytes,
+                    format!("event:rowid:{rowid}"),
+                    &ty,
+                    Some(id.clone()),
+                    ParseState::Complete,
+                    None,
+                    Some(full.clone()),
+                    fp.clone(),
+                    self.parser_version(),
+                );
+                let sid = session_id(&ctx.installation_id, "opencode", &agg);
+                ems.push(emit_session(
+                    &raw_id,
+                    "opencode",
+                    &sid,
+                    Some(agg),
+                    None,
+                    json!({}),
+                ));
+                ems.push(emit_event(
+                    &raw_id,
+                    &event_id(&sid, &["event", &id]),
+                    &sid,
+                    Some(seq),
+                    "event",
+                    &ty,
+                    None,
+                    hash,
+                    full,
+                    None,
+                ));
+                raws.push(env);
             }
         }
 
         let new_cursor = SourceCursor {
-            position: format!("{next_stage}:{next_offset}"),
+            position: hw.to_position(),
             generation: cursor.generation,
             content_fingerprint: cursor.content_fingerprint.clone(),
         };
@@ -290,16 +353,87 @@ fn table_exists(conn: &Connection, name: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn parse_stage_cursor(cursor: &SourceCursor) -> (String, i64) {
-    if cursor.position.is_empty() || cursor.position == "0" {
-        return ("session".into(), 0);
+#[derive(Debug, Clone, Default)]
+struct HwCursor {
+    session: i64,
+    message: i64,
+    part: i64,
+    event: i64,
+}
+
+impl HwCursor {
+    fn to_position(&self) -> String {
+        serde_json::json!({
+            "session": self.session,
+            "message": self.message,
+            "part": self.part,
+            "event": self.event,
+        })
+        .to_string()
     }
-    let mut parts = cursor.position.splitn(2, ':');
-    let stage = parts.next().unwrap_or("session").to_string();
-    let off = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+}
+
+fn max_rowid(conn: &Connection, table: &str) -> i64 {
+    if !table_exists(conn, table) {
+        return 0;
+    }
+    conn.query_row(
+        &format!("SELECT COALESCE(MAX(rowid), 0) FROM {table}"),
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
+/// Parse composite high-water marks. Migrates legacy `stage:offset` / `done:0` cursors:
+/// terminal `done` becomes current MAX(rowid) per table so only *new* rows are read.
+fn parse_hw_cursor(cursor: &SourceCursor, conn: &Connection) -> HwCursor {
+    let pos = cursor.position.as_str();
+    if pos.is_empty() || pos == "0" || pos == "{}" {
+        return HwCursor::default();
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(pos) {
+        if let Some(obj) = v.as_object() {
+            return HwCursor {
+                session: obj.get("session").and_then(|x| x.as_i64()).unwrap_or(0),
+                message: obj.get("message").and_then(|x| x.as_i64()).unwrap_or(0),
+                part: obj.get("part").and_then(|x| x.as_i64()).unwrap_or(0),
+                event: obj.get("event").and_then(|x| x.as_i64()).unwrap_or(0),
+            };
+        }
+    }
+    // Legacy stage:offset
+    let mut parts = pos.splitn(2, ':');
+    let stage = parts.next().unwrap_or("session");
+    let off = parts.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
     if stage == "done" {
-        ("done".into(), 0)
-    } else {
-        (stage, off)
+        // Was permanently stuck: resume from current maxima so growth is visible.
+        return HwCursor {
+            session: max_rowid(conn, "session"),
+            message: max_rowid(conn, "message"),
+            part: max_rowid(conn, "part"),
+            event: max_rowid(conn, "event"),
+        };
     }
+    let mut hw = HwCursor::default();
+    match stage {
+        "session" => hw.session = off,
+        "message" => {
+            hw.session = max_rowid(conn, "session");
+            hw.message = off;
+        }
+        "part" => {
+            hw.session = max_rowid(conn, "session");
+            hw.message = max_rowid(conn, "message");
+            hw.part = off;
+        }
+        "event" => {
+            hw.session = max_rowid(conn, "session");
+            hw.message = max_rowid(conn, "message");
+            hw.part = max_rowid(conn, "part");
+            hw.event = off;
+        }
+        _ => {}
+    }
+    hw
 }

@@ -445,19 +445,44 @@ impl Vault {
                 };
 
                 if cumulative {
-                    // Skip if existing row already has equal-or-higher token total.
-                    let existing: Option<(i64, i64)> = c
+                    // Keep the lexicographically "greater" cumulative snapshot across
+                    // (input, output, cache_r, cache_w, reasoning, native_cost) — not
+                    // input+output alone (audit re-P0-4).
+                    let existing: Option<(i64, i64, i64, i64, i64, f64)> = c
                         .query_row(
-                            "SELECT COALESCE(input_tokens,0)+COALESCE(output_tokens,0),
-                                    COALESCE(input_tokens,0)
+                            "SELECT COALESCE(input_tokens,0), COALESCE(output_tokens,0),
+                                    COALESCE(cache_read_tokens,0), COALESCE(cache_write_tokens,0),
+                                    COALESCE(reasoning_tokens,0), COALESCE(native_cost,0)
                              FROM usage_records WHERE id=?1",
                             [&id],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
+                            |r| {
+                                Ok((
+                                    r.get(0)?,
+                                    r.get(1)?,
+                                    r.get(2)?,
+                                    r.get(3)?,
+                                    r.get(4)?,
+                                    r.get(5)?,
+                                ))
+                            },
                         )
                         .ok();
-                    let new_total = u.input.unwrap_or(0) + u.output.unwrap_or(0);
-                    if let Some((old_total, _)) = existing {
-                        if new_total <= old_total {
+                    if let Some(old) = existing {
+                        let new = (
+                            u.input.unwrap_or(0),
+                            u.output.unwrap_or(0),
+                            u.cache_read.unwrap_or(0),
+                            u.cache_write.unwrap_or(0),
+                            u.reasoning.unwrap_or(0),
+                            u.native_cost.unwrap_or(0.0),
+                        );
+                        let not_greater = new.0 <= old.0
+                            && new.1 <= old.1
+                            && new.2 <= old.2
+                            && new.3 <= old.3
+                            && new.4 <= old.4
+                            && new.5 <= old.5;
+                        if not_greater {
                             continue;
                         }
                     }
@@ -825,17 +850,43 @@ fn extract_usage_records(root: &Value) -> Vec<UsageExtract> {
         seen_blobs.push(root.clone());
     }
 
-    // Grok per-model breakdown
+    // Grok per-model breakdown — inherit aggregate fields missing on model objects
+    // (e.g. reasoningTokens often only on parent usage; audit re-P0-4).
     if let Some(model_usage) = root
         .pointer("/params/update/usage/modelUsage")
         .or_else(|| root.pointer("/usage/modelUsage"))
         .and_then(|x| x.as_object())
     {
+        let parent_usage = root
+            .pointer("/params/update/usage")
+            .or_else(|| root.pointer("/usage"))
+            .cloned()
+            .unwrap_or(json!({}));
+        let parent = parse_usage_blob(&parent_usage, root);
         for (model, blob) in model_usage {
             let mut u = parse_usage_blob(blob, root);
             u.model = Some(model.clone());
             if u.provider.is_none() {
                 u.provider = Some("grok".into());
+            }
+            // Fill gaps from aggregate usage when model blob omits a field.
+            if u.reasoning.is_none() {
+                u.reasoning = parent.reasoning;
+            }
+            if u.cache_read.is_none() {
+                u.cache_read = parent.cache_read;
+            }
+            if u.cache_write.is_none() {
+                u.cache_write = parent.cache_write;
+            }
+            if u.native_cost.is_none() {
+                u.native_cost = parent.native_cost;
+            }
+            if u.input.is_none() {
+                u.input = parent.input;
+            }
+            if u.output.is_none() {
+                u.output = parent.output;
             }
             if has_any_tokens(&u) {
                 out.push(u);
@@ -1315,8 +1366,8 @@ mod tests {
                                 "inputTokens": 1000,
                                 "outputTokens": 50,
                                 "cachedReadTokens": 400,
-                                "reasoningTokens": 10,
                                 "costUsdTicks": 2_500_000_000i64
+                                // reasoningTokens only on parent — must inherit
                             }
                         }
                     }

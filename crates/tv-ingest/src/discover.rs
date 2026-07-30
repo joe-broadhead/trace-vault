@@ -84,7 +84,19 @@ fn classify_file(
     }
 
     let path_l = path.to_string_lossy().to_ascii_lowercase();
-    let (provider, kind) = if name.ends_with(".jsonl") || name.ends_with(".jsonl.gz") {
+    // Gzip JSONL is not yet streamed; do not claim support (audit re-P0-3).
+    if name.ends_with(".jsonl.gz") || name.ends_with(".jsonl.zst") {
+        return Some(DiscoveryResult {
+            source: None,
+            decision: DiscoveryDecision::Skipped,
+            reason: format!(
+                "compressed jsonl not supported yet (use uncompressed .jsonl): {}",
+                path.display()
+            ),
+        });
+    }
+
+    let (provider, kind) = if name.ends_with(".jsonl") {
         let provider = if path_l.contains("claude") {
             "claude-code"
         } else if path_l.contains("codex") || name.starts_with("rollout-") {

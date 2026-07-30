@@ -153,30 +153,30 @@ fn read_binary_batch(
             break;
         }
         // Session-level integrity: note failures, but NEVER skip native event rows.
-        // Suppressing events on head mismatch caused silent loss + re-ingest loops
-        // (cursor never advanced while quarantine re-emitted). Audit P0-4.
+        // Emit the integrity marker at most once per session (cursor key `sid#head`).
+        let head_key = format!("{sid}#head");
         let head_err = validate_session_head(conn, sid).err();
         if let Some(ref note) = head_err {
-            let bytes = note.clone().into_bytes();
-            let hash = ContentHash::sha256_bytes(&bytes);
-            let (_raw_id, env) = raw_envelope(
-                ctx,
-                hash,
-                &bytes,
-                format!("sess:{sid}:head"),
-                "session_integrity",
-                Some(sid.clone()),
-                ParseState::Quarantined,
-                Some(note.clone()),
-                None,
-                Some(FINGERPRINT.into()),
-                this.parser_version(),
-            );
-            raws.push(env);
-            remaining = remaining.saturating_sub(1);
-            if remaining == 0 {
-                // Still fall through if no room — events wait for next batch.
-                // Cursor for this session advances only when event rows are read.
+            if !curs.contains_key(&head_key) {
+                let bytes = note.clone().into_bytes();
+                let hash = ContentHash::sha256_bytes(&bytes);
+                let (_raw_id, env) = raw_envelope(
+                    ctx,
+                    hash,
+                    &bytes,
+                    format!("sess:{sid}:head"),
+                    "session_integrity",
+                    Some(sid.clone()),
+                    ParseState::Quarantined,
+                    Some(note.clone()),
+                    None,
+                    Some(FINGERPRINT.into()),
+                    this.parser_version(),
+                );
+                raws.push(env);
+                remaining = remaining.saturating_sub(1);
+                // Mark marker as emitted so subsequent batches converge (re-P1-1).
+                curs.insert(head_key, 1);
             }
         }
 

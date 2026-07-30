@@ -64,35 +64,52 @@ impl JsonlReader {
         if buf.len() > self.max_record_bytes {
             return Err(JsonlError::TooLarge(buf.len()));
         }
-        // Incomplete final line at EOF (no trailing newline): do NOT advance the
-        // cursor. Live writers commonly leave a partial JSON object mid-line; if we
-        // committed past it, the completed record would be permanently lost.
-        if !buf.ends_with(b"\n") {
-            // Seeking BufReader discards its internal buffer and rewinds the file.
+        let had_newline = buf.ends_with(b"\n");
+        // Strip trailing newline if present for JSON parse.
+        let mut line = buf;
+        if had_newline {
+            line.pop();
+            if line.ends_with(b"\r") {
+                line.pop();
+            }
+        }
+        if line.is_empty() {
+            if had_newline {
+                self.pos += n as u64;
+                return self.next_record();
+            }
+            // Empty partial at EOF — wait.
             self.reader.seek(SeekFrom::Start(start))?;
             self.pos = start;
             return Ok(None);
         }
-        self.pos += n as u64;
-        // strip trailing newline
-        if buf.ends_with(b"\n") {
-            buf.pop();
-            if buf.ends_with(b"\r") {
-                buf.pop();
+
+        // Final buffer without newline: accept only if it is complete valid JSON
+        // (closed file with no trailing newline). Incomplete mid-write JSON seeks
+        // back and waits (does not advance cursor).
+        if !had_newline {
+            let complete = std::str::from_utf8(&line)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
+                .is_some();
+            if !complete {
+                self.reader.seek(SeekFrom::Start(start))?;
+                self.pos = start;
+                return Ok(None);
             }
+            // Valid final record without newline — ingest it.
         }
-        if buf.is_empty() {
-            return self.next_record();
-        }
-        let content_hash = ContentHash::sha256_bytes(&buf);
-        let json = match std::str::from_utf8(&buf) {
+
+        self.pos += n as u64;
+        let content_hash = ContentHash::sha256_bytes(&line);
+        let json = match std::str::from_utf8(&line) {
             Ok(s) => serde_json::from_str(s).map_err(|e| e.to_string()),
             Err(_) => Err(format!("invalid utf-8 at {start}")),
         };
         Ok(Some(JsonlRecord {
             byte_start: start,
             byte_end: self.pos,
-            line_bytes: buf,
+            line_bytes: line,
             content_hash,
             json,
         }))
@@ -149,7 +166,7 @@ mod tests {
     #[test]
     fn partial_final_line_does_not_advance() {
         let mut f = NamedTempFile::new().unwrap();
-        write!(f, r#"{{"id":1}}"#).unwrap(); // no trailing newline
+        write!(f, r#"{{"id":1}}"#).unwrap();
         write!(f, "\n").unwrap();
         write!(f, r#"{{"id":2,"partial":"#).unwrap(); // incomplete at EOF
         f.flush().unwrap();
@@ -163,5 +180,19 @@ mod tests {
             pos_after,
             "partial tail must not advance cursor"
         );
+    }
+
+    #[test]
+    fn complete_final_record_without_newline_is_ingested() {
+        let mut f = NamedTempFile::new().unwrap();
+        write!(f, r#"{{"id":1}}"#).unwrap();
+        write!(f, "\n").unwrap();
+        write!(f, r#"{{"id":2,"done":true}}"#).unwrap(); // valid JSON, no trailing \n
+        f.flush().unwrap();
+        let mut r = JsonlReader::open(f.path(), &SourceCursor::start(), 1024 * 1024).unwrap();
+        assert_eq!(r.next_record().unwrap().unwrap().json.unwrap()["id"], 1);
+        let b = r.next_record().unwrap().unwrap();
+        assert_eq!(b.json.unwrap()["id"], 2);
+        assert!(r.next_record().unwrap().is_none());
     }
 }

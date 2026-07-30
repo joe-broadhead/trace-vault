@@ -42,14 +42,8 @@ fn grok_native_session_id(v: &serde_json::Value, ctx: &AdapterContext) -> String
             return name.to_string();
         }
     }
-    // Last resort: stable per-file identity, never a global "default".
-    format!(
-        "file:{}",
-        ctx.read_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown")
-    )
+    // Last resort: source-scoped identity (never a global "default", never bare filename).
+    format!("src:{}", ctx.source.id)
 }
 
 impl Adapter for GrokAdapter {

@@ -87,32 +87,43 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
            AND NOT EXISTS (SELECT 1 FROM sessions x WHERE x.id=e.to_id)
          )",
     )?;
-    // Hard: tool rows with dangling present references (session or event ids).
+    // Hard: tool rows with dangling or cross-session present references.
     let tool_ref_orphans = count(
         "SELECT COUNT(*) FROM tool_executions t
          WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = t.session_id)
             OR (
                  t.call_event_id IS NOT NULL AND TRIM(t.call_event_id) != ''
-                 AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = t.call_event_id)
+                 AND NOT EXISTS (
+                   SELECT 1 FROM events e
+                   WHERE e.id = t.call_event_id AND e.session_id = t.session_id
+                 )
                )
             OR (
                  t.result_event_id IS NOT NULL AND TRIM(t.result_event_id) != ''
-                 AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id = t.result_event_id)
+                 AND NOT EXISTS (
+                   SELECT 1 FROM events e
+                   WHERE e.id = t.result_event_id AND e.session_id = t.session_id
+                 )
                )",
     )?;
 
-    // Soft incompleteness: open call/result only when present refs resolve.
-    // Empty string is treated like NULL.
+    // Soft incompleteness: open call/result only when present refs resolve in-session.
     let tool_half_orphans = count(
         "SELECT COUNT(*) FROM tool_executions t
          WHERE EXISTS (SELECT 1 FROM sessions s WHERE s.id = t.session_id)
            AND (
                 t.call_event_id IS NULL OR TRIM(t.call_event_id) = ''
-                OR EXISTS (SELECT 1 FROM events e WHERE e.id = t.call_event_id)
+                OR EXISTS (
+                  SELECT 1 FROM events e
+                  WHERE e.id = t.call_event_id AND e.session_id = t.session_id
+                )
               )
            AND (
                 t.result_event_id IS NULL OR TRIM(t.result_event_id) = ''
-                OR EXISTS (SELECT 1 FROM events e WHERE e.id = t.result_event_id)
+                OR EXISTS (
+                  SELECT 1 FROM events e
+                  WHERE e.id = t.result_event_id AND e.session_id = t.session_id
+                )
               )
            AND (
                 t.call_event_id IS NULL OR TRIM(t.call_event_id) = ''
@@ -129,16 +140,15 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
             OR EXISTS (SELECT 1 FROM tombstones t WHERE t.entity_kind='raw_record' AND t.entity_id=r.id)",
     )?;
 
-    // Inline raw payload hash verification via typed RawPayload (serde snake_case:
-    // {"inline":{"bytes_b64":"...","encoding":"hex"}} — not PascalCase "Inline").
+    // Full raw payload verification (no LIMIT): every non-excluded row must
+    // deserialize as RawPayload; inline bodies re-hash; blob refs must exist.
     let mut raw_hash_mismatches = 0i64;
+    let mut raw_blob_ref_orphans = 0i64;
     {
         let mut stmt = conn
             .prepare(
                 "SELECT id, content_hash_hex, payload_json FROM raw_records
-                 WHERE parse_state != 'excluded'
-                   AND (payload_json LIKE '%\"inline\"%' OR payload_json LIKE '%\"Inline\"%')
-                 LIMIT 2000",
+                 WHERE parse_state != 'excluded'",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -152,12 +162,12 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
             .map_err(|e| e.to_string())?;
         for row in rows {
             let (id, expected, payload_json) = row.map_err(|e| e.to_string())?;
-            let bytes = match serde_json::from_str::<RawPayload>(&payload_json) {
+            match serde_json::from_str::<RawPayload>(&payload_json) {
                 Ok(RawPayload::Inline {
                     bytes_b64,
                     encoding,
                 }) => {
-                    if encoding == "hex" {
+                    let bytes = if encoding == "hex" {
                         hex::decode(&bytes_b64).ok()
                     } else {
                         base64::Engine::decode(
@@ -165,24 +175,55 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                             &bytes_b64,
                         )
                         .ok()
+                    };
+                    match bytes {
+                        Some(bytes) => {
+                            let got = ContentHash::sha256_bytes(&bytes).hex;
+                            if got != expected {
+                                raw_hash_mismatches += 1;
+                                if raw_hash_mismatches <= 5 {
+                                    notes.push(format!("raw hash mismatch id={id}"));
+                                }
+                            }
+                        }
+                        None => {
+                            raw_hash_mismatches += 1;
+                            notes.push(format!("raw payload decode failed id={id}"));
+                        }
                     }
                 }
-                Ok(RawPayload::Blob { .. }) => continue,
+                Ok(RawPayload::Blob { hash, .. }) => {
+                    let n: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM blobs WHERE hash_hex=?1",
+                            [&hash.hex],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if n == 0 {
+                        raw_blob_ref_orphans += 1;
+                        if raw_blob_ref_orphans <= 5 {
+                            notes.push(format!(
+                                "raw blob ref missing id={id} hash={}",
+                                hash.hex
+                            ));
+                        }
+                    }
+                }
                 Err(_) => {
-                    // Legacy pointer fallback (snake_case or accidental PascalCase)
-                    serde_json::from_str::<serde_json::Value>(&payload_json)
-                        .ok()
-                        .and_then(|v| {
-                            let data = v
-                                .pointer("/inline/bytes_b64")
-                                .or_else(|| v.pointer("/Inline/bytes_b64"))
-                                .and_then(|x| x.as_str())?;
+                    // Legacy pointer fallback for inline only
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload_json) {
+                        if let Some(data) = v
+                            .pointer("/inline/bytes_b64")
+                            .or_else(|| v.pointer("/Inline/bytes_b64"))
+                            .and_then(|x| x.as_str())
+                        {
                             let enc = v
                                 .pointer("/inline/encoding")
                                 .or_else(|| v.pointer("/Inline/encoding"))
                                 .and_then(|x| x.as_str())
                                 .unwrap_or("hex");
-                            if enc == "hex" {
+                            let bytes = if enc == "hex" {
                                 hex::decode(data).ok()
                             } else {
                                 base64::Engine::decode(
@@ -190,38 +231,44 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                                     data,
                                 )
                                 .ok()
+                            };
+                            match bytes {
+                                Some(bytes) => {
+                                    let got = ContentHash::sha256_bytes(&bytes).hex;
+                                    if got != expected {
+                                        raw_hash_mismatches += 1;
+                                    }
+                                }
+                                None => {
+                                    raw_hash_mismatches += 1;
+                                }
                             }
-                        })
-                }
-            };
-            match bytes {
-                Some(bytes) => {
-                    let got = ContentHash::sha256_bytes(&bytes).hex;
-                    if got != expected {
-                        raw_hash_mismatches += 1;
-                        if raw_hash_mismatches <= 5 {
-                            notes.push(format!("raw hash mismatch id={id}"));
+                        } else {
+                            raw_hash_mismatches += 1;
+                            if raw_hash_mismatches <= 5 {
+                                notes.push(format!("raw payload_json invalid id={id}"));
+                            }
                         }
-                    }
-                }
-                None => {
-                    // Only count when payload looks inline but bytes unreadable
-                    if payload_json.contains("\"inline\"") || payload_json.contains("\"Inline\"") {
+                    } else {
                         raw_hash_mismatches += 1;
-                        notes.push(format!("raw payload decode failed id={id}"));
+                        notes.push(format!("raw payload_json invalid id={id}"));
                     }
                 }
             }
         }
     }
+    if raw_blob_ref_orphans > 0 {
+        notes.push(format!("raw_blob_ref_orphans={raw_blob_ref_orphans}"));
+    }
 
-    // Blob presence + hash of plaintext blob files. Unreadable files count as missing.
-    // Encrypted (aes-gcm) and zstd bodies are presence-checked only (hash is of plaintext).
+    // Blob presence + hash of plaintext blob files. Paths must stay under vault/blobs.
+    // Encrypted (aes-gcm) and zstd: presence + readable only (content is not plaintext hash).
     let mut blob_missing = 0i64;
     let mut blob_hash_mismatches = 0i64;
+    let blobs_root = root.join("blobs");
     {
         let mut stmt = conn
-            .prepare("SELECT hash_hex, path, compression, size_bytes FROM blobs LIMIT 5000")
+            .prepare("SELECT hash_hex, path, compression, size_bytes FROM blobs")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
@@ -234,26 +281,46 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
             })
             .map_err(|e| e.to_string())?;
         for row in rows {
-            let (hex, rel, compression, _size) = row.map_err(|e| e.to_string())?;
-            let path = root.join("blobs").join(&rel);
-            let alt = root.join("blobs").join(&hex[..2.min(hex.len())]).join(&hex);
+            let (hex, rel, compression, size) = row.map_err(|e| e.to_string())?;
+            // Reject path escape: only relative paths under blobs/
+            if rel.contains("..") || std::path::Path::new(&rel).is_absolute() {
+                blob_missing += 1;
+                notes.push(format!("blob path escapes vault hash={hex} path={rel}"));
+                continue;
+            }
+            let path = blobs_root.join(&rel);
+            let alt = blobs_root.join(&hex[..2.min(hex.len())]).join(&hex);
             let file = if path.exists() {
                 path
             } else if alt.exists() {
                 alt
-            } else if root.join(&rel).exists() {
-                root.join(&rel)
             } else {
                 blob_missing += 1;
                 continue;
             };
+            // Canonicalize when possible to ensure under blobs_root
+            if let (Ok(canon), Ok(root_canon)) = (file.canonicalize(), blobs_root.canonicalize()) {
+                if !canon.starts_with(&root_canon) {
+                    blob_missing += 1;
+                    notes.push(format!("blob path outside blobs/ hash={hex}"));
+                    continue;
+                }
+            }
             match std::fs::read(&file) {
                 Ok(bytes) => {
                     if compression.as_deref() != Some("aes-gcm")
                         && compression.as_deref() != Some("zstd")
                     {
                         let got = ContentHash::sha256_bytes(&bytes).hex;
-                        if got != hex && !bytes.starts_with(b"TV01") {
+                        if got != hex {
+                            blob_hash_mismatches += 1;
+                        }
+                        if size > 0 && bytes.len() as i64 != size {
+                            // size is plaintext size for blobs table
+                            notes.push(format!(
+                                "blob size mismatch hash={hex} meta={size} file={}",
+                                bytes.len()
+                            ));
                             blob_hash_mismatches += 1;
                         }
                     }
@@ -316,7 +383,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         && blob_hash_mismatches == 0
         && tombstone_leaks_in_search == 0
         && edge_endpoint_orphans == 0
-        && tool_ref_orphans == 0;
+        && tool_ref_orphans == 0
+        && raw_blob_ref_orphans == 0;
 
     Ok(VerifyReport {
         ok,
