@@ -218,7 +218,7 @@ fn run_startrace_suite() -> ConformanceReport {
     cases.push(CaseResult {
         name: "schema_fingerprint".into(),
         ok: adapter.schema_fingerprint(&ctx).ok().as_deref()
-            == Some("startrace-journal-v1-event-v3-binary"),
+            == Some("startrace-journal-v1-event-v1-binary"),
         detail: format!("{:?}", adapter.schema_fingerprint(&ctx)),
     });
     match adapter.read_sqlite_batch(&ctx, &SourceCursor::start(), 100) {

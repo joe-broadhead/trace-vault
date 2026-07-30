@@ -1,4 +1,4 @@
-# Product claim → evidence matrix (v0.1.0-rc.1)
+# Product claim → evidence matrix (alpha — not RC)
 
 Machine-oriented companion to `docs/release/RC_GATE.md`. Severity: **B** = release blocker if unmet.
 

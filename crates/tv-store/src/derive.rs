@@ -676,9 +676,13 @@ fn parse_duration_ms(start: &str, end: &str) -> Option<i64> {
 /// Lightweight redaction for search documents — never index secrets-looking material.
 pub fn redact_text(input: &str) -> String {
     let mut out = input.to_string();
-    // truncate huge
+    // Truncate on a UTF-8 char boundary (never mid-codepoint).
     if out.len() > 8000 {
-        out.truncate(8000);
+        let mut end = 8000;
+        while end > 0 && !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
         out.push('…');
     }
     // redact common secret patterns

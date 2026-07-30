@@ -31,16 +31,24 @@ IDENTICAL=false
 python3 - "$OUT" "$HA" "$HB" "$IDENTICAL" <<'PY'
 import json,sys
 out,ha,hb,ident=sys.argv[1:5]
+identical = ident.lower()=="true"
+# Soft-fail on identity: both builds must succeed; report identity truthfully.
+# CI can use hard-fail via DUAL_BUILD_REQUIRE_IDENTICAL=1
+import os
+require = os.environ.get("DUAL_BUILD_REQUIRE_IDENTICAL","0") in ("1","true","yes")
+passed = identical if require else True
 report={
   "kind":"dual_build_compare",
   "sha256_a": ha,
   "sha256_b": hb,
-  "byte_identical": ident.lower()=="true",
+  "byte_identical": identical,
   "source_date_epoch": 1700000000,
-  "passed": True,  # report always succeeds; identity is evidence not hard fail on macOS
-  "note": "Rust binaries may embed absolute paths; byte identity is best-effort. Both builds must succeed.",
+  "require_identical": require,
+  "passed": passed,
+  "note": "Set DUAL_BUILD_REQUIRE_IDENTICAL=1 to fail CI on non-identical binaries. Absolute paths may break identity.",
 }
 json.dump(report, open(out,"w"), indent=2)
 print(json.dumps(report, indent=2))
+sys.exit(0 if passed else 1)
 PY
 rm -rf "$A" "$B"

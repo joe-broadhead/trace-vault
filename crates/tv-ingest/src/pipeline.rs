@@ -25,7 +25,10 @@ pub struct DiscoverySummary {
 }
 
 pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, String> {
-    let report = discover_sources(cfg);
+    // Stable install UUID (independent of root set / order).
+    let install_uuid = vault.ensure_install_uuid().map_err(|e| e.to_string())?;
+    let mut report = discover_sources(cfg);
+    report.installation.id = install_uuid;
     vault
         .upsert_installation(&report.installation)
         .map_err(|e| e.to_string())?;
@@ -238,9 +241,42 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 loop {
                     match adapter.read_sqlite_batch(&ctx, &cursor, cfg.batch_size) {
                         Ok((raws, ems, new_cursor)) => {
+                            let stage_done = new_cursor.position.starts_with("done")
+                                || new_cursor.position == "done:0";
+                            // Empty raws may still be a legitimate stage transition
+                            // (e.g. session→message). Commit cursor-only advances.
                             if raws.is_empty() {
-                                // EOF — only adopt cursor if adapter reports same or advanced
-                                // committed position with no unpaid work.
+                                if new_cursor.position != cursor.position {
+                                    match vault.commit_batch(
+                                        &run_id,
+                                        &src.id,
+                                        batch_index,
+                                        &cursor,
+                                        &new_cursor,
+                                        &[],
+                                        &[],
+                                        cfg.inline_threshold,
+                                    ) {
+                                        Ok(s) => {
+                                            total.merge(&s);
+                                            cursor = new_cursor;
+                                            batch_index += 1;
+                                        }
+                                        Err(e) => {
+                                            errors.push(format!(
+                                                "source {} cursor-only stage commit failed (cursor stays at {}): {e}",
+                                                src.id, cursor.position
+                                            ));
+                                            source_error = true;
+                                            break;
+                                        }
+                                    }
+                                    if stage_done {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                // True EOF: no unpaid work and no cursor motion.
                                 break;
                             }
                             match vault.commit_batch(

@@ -339,6 +339,7 @@ impl Vault {
                             .optional()?
                             .map(|v| v == "1")
                             .unwrap_or(false);
+                        // Fail closed when encryption is enabled without a key.
                         let (store_bytes, compression): (Vec<u8>, Option<&str>) = if encryption_on {
                             let key = crate::security::resolve_key_material(&self.root)?
                                 .ok_or_else(|| {
@@ -560,7 +561,7 @@ impl Vault {
             }
         }
 
-        // Enforce tombstones: never re-activate content that was provenance-deleted.
+        // Enforce raw-id tombstones only (provenance-scoped anti-resurrection).
         for rec in records {
             let raw_id = tv_domain::ids::raw_record_id(
                 &rec.coordinate.installation_id,
@@ -571,10 +572,8 @@ impl Vault {
             .into_string();
             let tomb: i64 = tx
                 .query_row(
-                    "SELECT COUNT(*) FROM tombstones WHERE
-                       (entity_kind='raw_record' AND entity_id=?1)
-                       OR (entity_kind='content_hash' AND entity_id=?2)",
-                    params![raw_id, rec.content_hash.hex],
+                    "SELECT COUNT(*) FROM tombstones WHERE entity_kind='raw_record' AND entity_id=?1",
+                    params![raw_id],
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
@@ -585,7 +584,6 @@ impl Vault {
                      WHERE id=?1",
                     params![raw_id],
                 )?;
-                // Remove any events/search that may have been just inserted for this raw.
                 tx.execute(
                     "DELETE FROM search_fts WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
                     params![raw_id],

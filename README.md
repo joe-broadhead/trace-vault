@@ -1,13 +1,15 @@
 # trace-vault
 
-**v0.1.0-alpha.3** — local-first vault for agent work traces (private **alpha**).
+**v0.1.0-alpha.4** — local-first vault for agent work traces (private **alpha**).
 
 > **Not a public release candidate.** See [`docs/release/STATUS.md`](docs/release/STATUS.md).  
 > Repository visibility stays private. No network listeners, telemetry, or cloud services.
 
-## One-sentence promise
+## One-sentence promise (aspiration / VISION)
 
-**trace-vault ingests supported agent traces read-only, preserves every source record with exact provenance, reconstructs execution and lineage faithfully, avoids double-counting copied history, and exposes one rebuildable local SQLite vault for search, audit, and export.**
+**trace-vault aims to** ingest supported agent traces read-only, preserve source records with provenance, reconstruct lineage, avoid double-counting copied history, and expose a rebuildable local SQLite vault.
+
+**Alpha honesty:** not all of that is fully proven yet. Fixture-backed adapters vary in depth; verification is stronger but still not a complete zero-drop certificate; do not treat this as a sole archival system of record.
 
 ## Why it exists
 
@@ -58,20 +60,20 @@ trace-vault backup --out ~/Backups/trace-vault
 
 Default vault: `~/.trace-vault` (mode `0700`, DB `0600` on Unix).
 
-## Providers (v0.1)
+## Providers (alpha — fixture-backed, depth varies)
 
-| Provider | Storage | Fingerprint family |
-|----------|---------|-------------------|
-| Pi | JSONL sessions | `pi-jsonl-v3` |
-| Claude Code | JSONL transcripts | `claude-code-jsonl-v1` |
-| Codex | rollout JSONL | `codex-rollout-v1` |
-| Grok | events / chat JSONL | `grok-events-v1` |
-| OpenCode | SQLite `opencode.db` | `opencode-sqlite-v1` |
-| Hermes | SQLite `state.db` | `hermes-state-v1` |
-| OpenClaw | SQLite + JSONL | `openclaw-sqlite-v1` / `jsonl-v3` |
-| StarTrace | `journal.sqlite3` | `startrace-journal-v1-event-v3` |
+| Provider | Storage | Status |
+|----------|---------|--------|
+| Pi | JSONL | fixture-tested |
+| Claude Code | JSONL | fixture-tested |
+| Codex | rollout JSONL | fixture-tested (shallow session model) |
+| Grok | events JSONL | fixture-tested |
+| OpenCode | SQLite | fixture-tested (parts stage incomplete) |
+| Hermes | SQLite | fixture-tested (messages/sessions only) |
+| OpenClaw | SQLite + JSONL | fixture-tested |
+| StarTrace | journal SQLite | fixture-tested (`startrace.session.event.v1` hash domain) |
 
-Details: [`docs/providers/SUPPORT_MATRIX.md`](docs/providers/SUPPORT_MATRIX.md).
+Do **not** claim production support for all eight. Details: [`docs/providers/SUPPORT_MATRIX.md`](docs/providers/SUPPORT_MATRIX.md).
 
 ## Architecture (layers)
 
@@ -120,9 +122,9 @@ just ci   # if just is installed
 
 ## Release candidate
 
-This tree targets **v0.1.0-rc.1**. Publication checklist: [`docs/release/RC_GATE.md`](docs/release/RC_GATE.md).
+This tree is **`0.1.0-alpha.3`** (or later alpha). Status: [`docs/release/STATUS.md`](docs/release/STATUS.md). Gate: [`docs/release/RC_GATE.md`](docs/release/RC_GATE.md) — **not approved**.
 
-**Hard rule:** no automation may make this repository public. Only Joseph may change visibility and authorize the first public release.
+**Hard rule:** no automation may make this repository public. Only Joseph may change visibility and authorize any public release.
 
 ## License
 

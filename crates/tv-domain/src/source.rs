@@ -141,22 +141,26 @@ mod directories {
     }
 }
 
+/// Build an installation record. Identity should be overridden with a vault-persisted
+/// stable UUID (`Vault::ensure_install_uuid`) — roots/order must not define identity.
 pub fn make_installation(roots: Vec<PathBuf>) -> Installation {
     let hostname = hostname_best_effort();
     let username = std::env::var("USER")
         .ok()
         .or_else(|| std::env::var("USERNAME").ok());
+    // Fingerprint is observational metadata only (not identity).
     let mut parts: Vec<String> = vec![
         hostname.clone().unwrap_or_default(),
         username.clone().unwrap_or_default(),
     ];
-    for r in &roots {
-        parts.push(path_portable(r));
-    }
-    let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
-    let id = crate::ids::installation_id(&refs);
+    let mut portable_roots: Vec<String> = roots.iter().map(|r| path_portable(r)).collect();
+    portable_roots.sort(); // order-independent observational fingerprint
+    parts.extend(portable_roots);
+    // Deterministic fallback id for unit tests without a vault; production ingest
+    // always overwrites with vault-persisted install_uuid (root-order independent).
+    let fallback = crate::ids::installation_id(&["stable-machine-placeholder"]);
     Installation {
-        id: id.into_string(),
+        id: fallback.into_string(),
         fingerprint: parts.join("|"),
         hostname,
         username,

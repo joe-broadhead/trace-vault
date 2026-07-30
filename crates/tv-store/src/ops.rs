@@ -218,6 +218,18 @@ impl Vault {
         Ok(())
     }
 
+    /// Persist a stable install UUID independent of hostname/roots/order.
+    pub fn ensure_install_uuid(&self) -> Result<String, crate::vault::StoreError> {
+        if let Some(existing) = self.get_config("install_uuid")? {
+            if !existing.is_empty() {
+                return Ok(existing);
+            }
+        }
+        let id = format!("inst_{}", Uuid::new_v4());
+        self.set_config("install_uuid", &id)?;
+        Ok(id)
+    }
+
     pub fn get_config(&self, key: &str) -> Result<Option<String>, crate::vault::StoreError> {
         let v = self
             .conn()

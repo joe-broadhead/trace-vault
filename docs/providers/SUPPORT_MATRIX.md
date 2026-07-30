@@ -11,7 +11,7 @@ Generated from adapter capability manifests. Do not hand-edit provider lists wit
 | OpenCode | `opencode` | sqlite_db | opencode-sqlite-v1:* | 0.2.0 |
 | Hermes | `hermes` | sqlite_db | hermes-state-v1:schema=* | 0.2.0 |
 | OpenClaw | `openclaw` | sqlite_db, jsonl_file | openclaw-sqlite-v1, openclaw-jsonl-v3 | 0.2.0 |
-| StarTrace | `startrace` | sqlite_db | startrace-journal-v1-event-v3-binary | 0.3.0 |
+| StarTrace | `startrace` | sqlite_db | startrace-journal-v1-event-v1-binary | 0.4.0 |
 
 ## Conventional discovery roots
 
@@ -30,5 +30,6 @@ Generated from adapter capability manifests. Do not hand-edit provider lists wit
 
 Fixtures under `fixtures/providers/` are synthetic. Live ingest may contain secrets — never commit real sessions. Hermes FTS tables are never ingested as content. StarTrace evaluator receipts are evidence, not independent truth claims.
 
-## RC note
-Support claims for v0.1.0-rc.1 are fixture-backed. Live schema drift may report partial/unknown.
+## Alpha note
+Support claims are **fixture-backed only** (alpha). Not a production support matrix.
+Live schema drift may report partial/unknown. Do not advertise all eight as fully supported.

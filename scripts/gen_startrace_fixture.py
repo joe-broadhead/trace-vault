@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Generate StarTrace journal fixtures with binary hash-chain schema."""
+"""Generate StarTrace journal fixtures matching upstream contract.
+
+Hash domain: startrace.session.event.v1
+Session columns: created_ts_ms, updated_ts_ms, has_plan, head_*, event_count, byte_count
+Event columns: ts_ms, schema_version, payload/previous_hash/event_hash BLOBs
+"""
 from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sqlite3
 import struct
 import sys
 from pathlib import Path
 
-DOMAIN = b"startrace.event.v3"
+DOMAIN = b"startrace.session.event.v1"
 GENESIS = b"\x00" * 32
 
 
@@ -50,13 +56,14 @@ def init_db(path: Path) -> sqlite3.Connection:
         PRAGMA user_version = 1;
         CREATE TABLE sessions (
           session_id TEXT PRIMARY KEY,
-          created_at_ms INTEGER NOT NULL,
-          updated_at_ms INTEGER NOT NULL,
+          created_ts_ms INTEGER NOT NULL,
+          updated_ts_ms INTEGER NOT NULL,
           head_entry_id TEXT,
           head_hash BLOB,
           event_count INTEGER NOT NULL DEFAULT 0,
           byte_count INTEGER NOT NULL DEFAULT 0,
-          parent_session_id TEXT
+          parent_session_id TEXT,
+          has_plan INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE events (
           session_id TEXT NOT NULL,
@@ -75,13 +82,13 @@ def init_db(path: Path) -> sqlite3.Connection:
     return conn
 
 
-def append_chain(conn: sqlite3.Connection, session_id: str, events: list[dict], parent_session=None):
+def append_chain(conn: sqlite3.Connection, session_id: str, events: list[dict], parent_session=None, has_plan=0):
     prev = GENESIS
     last_entry = None
     total_bytes = 0
     base_ts = 1_700_000_000_000
     for i, ev in enumerate(events):
-        payload = json.dumps(ev, separators=(",", ":")).encode()
+        payload = json.dumps(ev, separators=(",", ":"), ensure_ascii=False).encode()
         entry_id = f"{session_id}-e{i}"
         parent = f"{session_id}-e{i-1}" if i > 0 else None
         ts = base_ts + i
@@ -96,9 +103,9 @@ def append_chain(conn: sqlite3.Connection, session_id: str, events: list[dict], 
         last_entry = entry_id
         total_bytes += len(payload)
     conn.execute(
-        """INSERT INTO sessions(session_id, created_at_ms, updated_at_ms, head_entry_id,
-           head_hash, event_count, byte_count, parent_session_id)
-           VALUES (?,?,?,?,?,?,?,?)""",
+        """INSERT INTO sessions(session_id, created_ts_ms, updated_ts_ms, head_entry_id,
+           head_hash, event_count, byte_count, parent_session_id, has_plan)
+           VALUES (?,?,?,?,?,?,?,?,?)""",
         (
             session_id,
             base_ts,
@@ -108,6 +115,7 @@ def append_chain(conn: sqlite3.Connection, session_id: str, events: list[dict], 
             len(events),
             total_bytes,
             parent_session,
+            has_plan,
         ),
     )
 
@@ -136,10 +144,10 @@ def main() -> int:
             {"type": "EvaluatorReceipt", "score": 1},
             {"type": "Checkpoint"},
             {"type": "SessionTerminated"},
-            {"type": "UserMessageCommitted", "text": "again"},  # seq 12
+            {"type": "UserMessageCommitted", "text": "again"},
         ],
+        has_plan=1,
     )
-    # second session with overlapping sequence numbers (must not be skipped)
     append_chain(
         conn,
         "sess-b",
@@ -152,9 +160,6 @@ def main() -> int:
     )
     conn.commit()
     conn.close()
-
-    # corrupt: copy then flip one event_hash byte
-    import shutil
 
     shutil.copy(good, bad)
     c2 = sqlite3.connect(bad)
@@ -170,7 +175,7 @@ def main() -> int:
     )
     c2.commit()
     c2.close()
-    print(f"wrote {good} and {bad}")
+    print(f"wrote {good} and {bad} domain={DOMAIN!r}")
     return 0
 
 

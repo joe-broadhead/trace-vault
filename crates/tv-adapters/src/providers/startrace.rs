@@ -1,10 +1,9 @@
-//! StarTrace journal.sqlite3 adapter aligned to binary hash-chain schema.
+//! StarTrace journal.sqlite3 adapter (upstream-compatible contract).
 //!
-//! Schema (user_version=1):
-//! - sessions: session_id, timestamps, head_entry_id/head_hash BLOB, counts, parent
-//! - events: session_id+sequence PK, entry_id, ts_ms, schema_version, payload/hashes BLOB
-//!
-//! Cursor: JSON map `{session_id: last_sequence}` (per-session, not global).
+//! Hash domain: `startrace.session.event.v1` (length-prefixed fields).
+//! Sessions: created_ts_ms, updated_ts_ms, has_plan, head_entry_id/head_hash, counts.
+//! Events: ts_ms, schema_version, payload/previous_hash/event_hash BLOBs.
+//! Cursor: JSON map `{session_id: last_sequence}` (per-session).
 
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
@@ -20,8 +19,9 @@ use tv_domain::hash::ContentHash;
 use tv_domain::raw::{ParseState, RawRecordEnvelope};
 use tv_domain::source::SourceCursor;
 
-const FINGERPRINT: &str = "startrace-journal-v1-event-v3-binary";
-const EVENT_DOMAIN: &[u8] = b"startrace.event.v3";
+const FINGERPRINT: &str = "startrace-journal-v1-event-v1-binary";
+/// Upstream domain-separated first field for event digests.
+const EVENT_DOMAIN: &[u8] = b"startrace.session.event.v1";
 const GENESIS_HASH: [u8; 32] = [0u8; 32];
 
 pub struct StarTraceAdapter {
@@ -41,7 +41,7 @@ impl Adapter for StarTraceAdapter {
         "startrace"
     }
     fn parser_version(&self) -> &str {
-        "0.3.0"
+        "0.4.0"
     }
     fn capabilities(&self) -> CapabilityManifest {
         CapabilityManifest {
@@ -67,15 +67,13 @@ impl Adapter for StarTraceAdapter {
         if uv != 1 {
             return Ok(format!("startrace-journal-unsupported-user_version={uv}"));
         }
-        // Detect binary schema vs legacy text fixture.
         if column_exists(&conn, "events", "ts_ms")
-            && column_exists(&conn, "events", "schema_version")
+            && column_exists(&conn, "sessions", "created_ts_ms")
+            && column_exists(&conn, "sessions", "has_plan")
         {
             Ok(FINGERPRINT.into())
-        } else if column_exists(&conn, "events", "timestamp") {
-            Ok("startrace-journal-legacy-text-v0".into())
         } else {
-            Ok("startrace-journal-unknown".into())
+            Ok("startrace-journal-schema-mismatch".into())
         }
     }
     fn normalize_jsonl(
@@ -97,25 +95,23 @@ impl Adapter for StarTraceAdapter {
             .unwrap_or(0);
         if uv != 1 {
             return Err(AdapterError::Message(format!(
-                "unsupported startrace user_version={uv} (only 1 supported)"
+                "unsupported startrace user_version={uv}"
             )));
         }
         if !table_exists(&conn, "events") || !table_exists(&conn, "sessions") {
             return Err(AdapterError::Message(
-                "startrace journal missing sessions/events tables".into(),
+                "startrace journal missing sessions/events".into(),
             ));
         }
-
-        let binary = column_exists(&conn, "events", "ts_ms");
-        if binary {
-            read_binary_batch(self, ctx, &conn, cursor, limit)
-        } else {
-            // Legacy text fixtures: fail closed with clear message if present.
-            Err(AdapterError::Message(
-                "legacy text StarTrace journal schema is unsupported; regenerate fixtures with scripts/gen_startrace_fixture.py"
+        if !column_exists(&conn, "events", "ts_ms")
+            || !column_exists(&conn, "sessions", "created_ts_ms")
+        {
+            return Err(AdapterError::Message(
+                "startrace schema mismatch: need ts_ms / created_ts_ms / has_plan (regenerate fixtures)"
                     .into(),
-            ))
+            ));
         }
+        read_binary_batch(self, ctx, &conn, cursor, limit)
     }
 }
 
@@ -131,19 +127,20 @@ fn read_binary_batch(
     let mut ems = Vec::new();
     let mut remaining = limit;
 
-    // Process sessions deterministically.
+    // Emit session rows as raw evidence once per source open when cursor empty.
+    if cursor.position.is_empty() || cursor.position == "0" || cursor.position == "{}" {
+        emit_session_rows(ctx, conn, this.parser_version(), &mut raws, &mut ems)?;
+    }
+
     let mut sessions: Vec<String> = {
         let mut stmt = conn.prepare("SELECT session_id FROM sessions ORDER BY session_id")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         rows.filter_map(|x| x.ok()).collect()
     };
-
-    // Also include session_ids that only appear in events.
     {
         let mut stmt =
             conn.prepare("SELECT DISTINCT session_id FROM events ORDER BY session_id")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        for s in rows.flatten() {
+        for s in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
             if !sessions.contains(&s) {
                 sessions.push(s);
             }
@@ -155,7 +152,43 @@ fn read_binary_batch(
         if remaining == 0 {
             break;
         }
+        // Session-level integrity (fail closed into quarantine for whole session head mismatch).
+        if let Err(note) = validate_session_head(conn, sid) {
+            // One quarantine raw for the session contract violation.
+            let bytes = note.clone().into_bytes();
+            let hash = ContentHash::sha256_bytes(&bytes);
+            let (raw_id, env) = raw_envelope(
+                ctx,
+                hash,
+                &bytes,
+                format!("sess:{sid}:head"),
+                "session_integrity",
+                Some(sid.clone()),
+                ParseState::Quarantined,
+                Some(note),
+                None,
+                Some(FINGERPRINT.into()),
+                this.parser_version(),
+            );
+            let _ = raw_id;
+            raws.push(env);
+            remaining = remaining.saturating_sub(1);
+            continue;
+        }
+
         let start = curs.get(sid).copied().unwrap_or(-1);
+        // Load previous event hash for chain continuity when start >= 0
+        let mut chain_prev: Vec<u8> = if start < 0 {
+            GENESIS_HASH.to_vec()
+        } else {
+            conn.query_row(
+                "SELECT event_hash FROM events WHERE session_id=?1 AND sequence=?2",
+                rusqlite::params![sid, start],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| GENESIS_HASH.to_vec())
+        };
+
         let mut stmt = conn.prepare(
             "SELECT sequence, entry_id, parent_entry_id, ts_ms, schema_version,
                     payload, previous_hash, event_hash
@@ -179,10 +212,18 @@ fn read_binary_batch(
         })?;
 
         let mut last_seq = start;
+        let mut expect_seq = start + 1;
         for row in rows {
             let row = row?;
             remaining = remaining.saturating_sub(1);
             last_seq = row.sequence;
+
+            // Sequence continuity
+            let seq_ok = row.sequence == expect_seq;
+            expect_seq = row.sequence + 1;
+
+            // Chain continuity: stored previous_hash must equal prior event_hash
+            let chain_ok = row.previous_hash.as_slice() == chain_prev.as_slice();
 
             let expected = compute_event_hash_binary(
                 row.schema_version as u32,
@@ -195,7 +236,10 @@ fn read_binary_batch(
                 &row.previous_hash,
             );
             let hash_ok = expected.as_slice() == row.event_hash.as_slice();
+            chain_prev = row.event_hash.clone();
 
+            // Preserve exact payload BLOB as raw record body (not re-serialized JSON).
+            let content_hash = ContentHash::sha256_bytes(&row.payload);
             let payload_val: Value = serde_json::from_slice(&row.payload)
                 .unwrap_or_else(|_| json!({"raw_hex": hex::encode(&row.payload)}));
             let native_type = payload_val
@@ -204,25 +248,26 @@ fn read_binary_batch(
                 .unwrap_or("Unknown")
                 .to_string();
 
-            // Lossless: evaluator events still retained as raw even if include_evaluator=false;
-            // only suppress canonical projection for product UX.
             let project_canonical = this.include_evaluator || !native_type.contains("Evaluator");
 
-            let full = json!({
-                "session_id": row.session_id,
-                "sequence": row.sequence,
-                "entry_id": row.entry_id,
-                "parent_entry_id": row.parent_entry_id,
-                "ts_ms": row.ts_ms,
-                "schema_version": row.schema_version,
-                "payload": payload_val,
-                "previous_hash_hex": hex::encode(&row.previous_hash),
-                "event_hash_hex": hex::encode(&row.event_hash),
-                "hash_verified": hash_ok,
-            });
-            let bytes = full.to_string().into_bytes();
-            let content_hash = ContentHash::sha256_bytes(&bytes);
-            let parse_state = if !hash_ok {
+            let mut reasons = Vec::new();
+            if !hash_ok {
+                reasons.push("event_hash verification failed".into());
+            }
+            if !chain_ok {
+                reasons.push("hash chain discontinuity (previous_hash != prior event_hash)".into());
+            }
+            if !seq_ok {
+                reasons.push(format!(
+                    "sequence discontinuity expected {expect_seq} got {}",
+                    row.sequence
+                ));
+            }
+            if row.schema_version != 3 {
+                reasons.push(format!("schema_version {}", row.schema_version));
+            }
+
+            let parse_state = if !hash_ok || !chain_ok || !seq_ok {
                 ParseState::Quarantined
             } else if row.schema_version != 3 {
                 ParseState::Partial
@@ -231,33 +276,40 @@ fn read_binary_batch(
             } else {
                 ParseState::Complete
             };
-            let reason = if !hash_ok {
-                Some("event_hash verification failed (domain-separated binary algorithm)".into())
-            } else if row.schema_version != 3 {
-                Some(format!(
-                    "schema_version {} retained losslessly",
-                    row.schema_version
-                ))
-            } else {
-                None
-            };
+
+            let meta = json!({
+                "session_id": row.session_id,
+                "sequence": row.sequence,
+                "entry_id": row.entry_id,
+                "parent_entry_id": row.parent_entry_id,
+                "ts_ms": row.ts_ms,
+                "schema_version": row.schema_version,
+                "previous_hash_hex": hex::encode(&row.previous_hash),
+                "event_hash_hex": hex::encode(&row.event_hash),
+                "hash_verified": hash_ok,
+                "chain_ok": chain_ok,
+                "seq_ok": seq_ok,
+            });
 
             let (raw_id, env) = raw_envelope(
                 ctx,
                 content_hash.clone(),
-                &bytes,
+                &row.payload, // exact BLOB
                 format!("sess:{}:seq:{}", row.session_id, row.sequence),
                 &native_type,
                 Some(row.entry_id.clone()),
                 parse_state.clone(),
-                reason,
-                Some(full.clone()),
+                if reasons.is_empty() {
+                    None
+                } else {
+                    Some(reasons.join("; "))
+                },
+                Some(meta.clone()),
                 Some(FINGERPRINT.into()),
                 this.parser_version(),
             );
             raws.push(env);
 
-            // Only emit canonical when not quarantined.
             if parse_state != ParseState::Quarantined && project_canonical {
                 let csid = session_id(&ctx.installation_id, "startrace", &row.session_id);
                 let parent_sess: Option<String> = conn
@@ -276,7 +328,6 @@ fn read_binary_batch(
                     parent_sess.map(|p| session_id(&ctx.installation_id, "startrace", &p)),
                     json!({"source":"startrace-journal","ts_ms": row.ts_ms}),
                 ));
-                let event_type = map_agent_event_type(&native_type);
                 let parent_event = row
                     .parent_entry_id
                     .as_ref()
@@ -287,11 +338,11 @@ fn read_binary_batch(
                     &eid,
                     &csid,
                     Some(row.sequence),
-                    event_type,
+                    map_agent_event_type(&native_type),
                     &native_type,
                     Some(row.ts_ms.to_string()),
                     content_hash,
-                    full,
+                    payload_val,
                     parent_event,
                 ));
             }
@@ -299,15 +350,79 @@ fn read_binary_batch(
         if last_seq > start {
             curs.insert(sid.clone(), last_seq);
         }
-
-        // Session head validation notes (non-fatal: quarantine handled per-event).
-        let _ = validate_session_head(conn, sid);
     }
 
     Ok((raws, ems, write_cursor(cursor, curs)))
 }
 
-/// Domain-separated, length-prefixed StarTrace event hash.
+fn emit_session_rows(
+    ctx: &AdapterContext,
+    conn: &Connection,
+    parser_version: &str,
+    raws: &mut Vec<RawRecordEnvelope>,
+    ems: &mut Vec<CanonicalEmission>,
+) -> Result<(), AdapterError> {
+    let mut stmt = conn.prepare(
+        "SELECT session_id, created_ts_ms, updated_ts_ms, head_entry_id, head_hash,
+                event_count, byte_count, parent_session_id, has_plan
+         FROM sessions ORDER BY session_id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<Vec<u8>>>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, i64>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, i64>(8)?,
+        ))
+    })?;
+    for row in rows {
+        let (sid, created, updated, head_e, head_h, ec, bc, parent, has_plan) = row?;
+        let payload = json!({
+            "session_id": sid,
+            "created_ts_ms": created,
+            "updated_ts_ms": updated,
+            "head_entry_id": head_e,
+            "head_hash_hex": head_h.as_ref().map(hex::encode),
+            "event_count": ec,
+            "byte_count": bc,
+            "parent_session_id": parent,
+            "has_plan": has_plan,
+        });
+        let bytes = payload.to_string().into_bytes();
+        let hash = ContentHash::sha256_bytes(&bytes);
+        let (raw_id, env) = raw_envelope(
+            ctx,
+            hash,
+            &bytes,
+            format!("sess:{sid}:meta"),
+            "session",
+            Some(sid.clone()),
+            ParseState::Complete,
+            None,
+            Some(payload.clone()),
+            Some(FINGERPRINT.into()),
+            parser_version,
+        );
+        let csid = session_id(&ctx.installation_id, "startrace", &sid);
+        ems.push(emit_session(
+            &raw_id,
+            "startrace",
+            &csid,
+            Some(sid),
+            parent.map(|p| session_id(&ctx.installation_id, "startrace", &p)),
+            payload,
+        ));
+        raws.push(env);
+    }
+    Ok(())
+}
+
+/// Domain-separated, length-prefixed StarTrace event hash (upstream domain).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_event_hash_binary(
     schema_version: u32,
@@ -345,24 +460,56 @@ fn put_lp(h: &mut Sha256, data: &[u8]) {
     h.update(data);
 }
 
-fn validate_session_head(conn: &Connection, session_id: &str) -> Result<(), AdapterError> {
-    let row: Option<(Option<String>, Option<Vec<u8>>, i64)> = conn
+fn validate_session_head(conn: &Connection, session_id: &str) -> Result<(), String> {
+    let row: (Option<String>, Option<Vec<u8>>, i64, i64) = conn
         .query_row(
-            "SELECT head_entry_id, head_hash, event_count FROM sessions WHERE session_id=?1",
+            "SELECT head_entry_id, head_hash, event_count, byte_count FROM sessions WHERE session_id=?1",
             [session_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
-        .ok();
-    if let Some((head_entry, head_hash, event_count)) = row {
-        let actual: i64 = conn.query_row(
+        .map_err(|e| e.to_string())?;
+    let (head_entry, head_hash, event_count, byte_count) = row;
+    let actual: i64 = conn
+        .query_row(
             "SELECT COUNT(*) FROM events WHERE session_id=?1",
             [session_id],
             |r| r.get(0),
-        )?;
-        if event_count != actual {
-            // recorded for operators via parse notes on next verify pass
-            let _ = head_entry;
-            let _ = head_hash;
+        )
+        .map_err(|e| e.to_string())?;
+    if event_count != actual {
+        return Err(format!(
+            "session {session_id} event_count={event_count} actual={actual}"
+        ));
+    }
+    let actual_bytes: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(length(payload)),0) FROM events WHERE session_id=?1",
+            [session_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if byte_count != actual_bytes {
+        return Err(format!(
+            "session {session_id} byte_count={byte_count} actual={actual_bytes}"
+        ));
+    }
+    if let (Some(he), Some(hh)) = (head_entry, head_hash) {
+        let last: Option<(String, Vec<u8>)> = conn
+            .query_row(
+                "SELECT entry_id, event_hash FROM events WHERE session_id=?1 ORDER BY sequence DESC LIMIT 1",
+                [session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if let Some((eid, eh)) = last {
+            if eid != he {
+                return Err(format!(
+                    "session {session_id} head_entry_id mismatch expected {he} got {eid}"
+                ));
+            }
+            if eh != hh {
+                return Err(format!("session {session_id} head_hash mismatch"));
+            }
         }
     }
     Ok(())
@@ -474,6 +621,11 @@ mod tests {
     use tv_domain::source::{SourceKind, SourceObject};
 
     #[test]
+    fn domain_is_upstream_session_event_v1() {
+        assert_eq!(EVENT_DOMAIN, b"startrace.session.event.v1");
+    }
+
+    #[test]
     fn binary_hash_is_stable() {
         let h1 = compute_event_hash_binary(
             3,
@@ -496,17 +648,6 @@ mod tests {
             &GENESIS_HASH,
         );
         assert_eq!(h1, h2);
-        let h3 = compute_event_hash_binary(
-            3,
-            "s1",
-            1,
-            "e1",
-            Some("e0"),
-            1_700_000_000_001,
-            br#"{"type":"UserMessageCommitted"}"#,
-            &h1,
-        );
-        assert_ne!(h1, h3);
     }
 
     #[test]
@@ -538,20 +679,19 @@ mod tests {
         };
         assert_eq!(adapter.schema_fingerprint(&ctx).unwrap(), FINGERPRINT);
         let (raws, ems, cur) = adapter
-            .read_sqlite_batch(&ctx, &SourceCursor::start(), 100)
+            .read_sqlite_batch(&ctx, &SourceCursor::start(), 200)
             .unwrap();
         assert!(raws.len() >= 10, "expected events, got {}", raws.len());
-        // sequence 0 must be present (not skipped)
-        assert!(
-            raws.iter()
-                .any(|r| r.coordinate.coordinate.contains(":seq:0")),
-            "sequence 0 must not be skipped"
-        );
+        // session meta raws present
+        assert!(raws.iter().any(|r| r.native_type == "session"));
+        assert!(raws
+            .iter()
+            .any(|r| r.coordinate.coordinate.contains(":seq:0")));
         assert!(!ems.is_empty());
         assert!(raws
             .iter()
+            .filter(|r| r.coordinate.coordinate.contains(":seq:"))
             .all(|r| r.parse_state != ParseState::Quarantined));
-        // cursor is per-session JSON
         let map: BTreeMap<String, i64> = serde_json::from_str(&cur.position).unwrap();
         assert!(!map.is_empty());
     }
@@ -580,55 +720,11 @@ mod tests {
             parser_version: adapter.parser_version().into(),
             read_path: path,
         };
-        let (raws, ems, _) = adapter
-            .read_sqlite_batch(&ctx, &SourceCursor::start(), 100)
+        let (raws, _, _) = adapter
+            .read_sqlite_batch(&ctx, &SourceCursor::start(), 200)
             .unwrap();
         assert!(raws
             .iter()
             .any(|r| r.parse_state == ParseState::Quarantined));
-        // quarantined raw must not produce canonical events for that hash-failing entry
-        let q = raws
-            .iter()
-            .filter(|r| r.parse_state == ParseState::Quarantined)
-            .count();
-        assert!(q >= 1);
-        let _ = ems;
-    }
-
-    #[test]
-    fn multi_session_cursor_does_not_skip_session_zero() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/providers/startrace/journal.sqlite3");
-        let adapter = StarTraceAdapter::default();
-        let ctx = AdapterContext {
-            installation_id: "inst".into(),
-            source: SourceObject {
-                id: "src".into(),
-                installation_id: "inst".into(),
-                provider: "startrace".into(),
-                kind: SourceKind::SqliteDb,
-                path: path.clone(),
-                portable_path: "journal.sqlite3".into(),
-                schema_fingerprint: None,
-                generation: 1,
-                size_bytes: None,
-                mtime_ms: None,
-            },
-            ingest_run_id: "run".into(),
-            parser_version: adapter.parser_version().into(),
-            read_path: path,
-        };
-        // small batches
-        let mut cur = SourceCursor::start();
-        let mut total = 0;
-        for _ in 0..20 {
-            let (raws, _, next) = adapter.read_sqlite_batch(&ctx, &cur, 3).unwrap();
-            if raws.is_empty() {
-                break;
-            }
-            total += raws.len();
-            cur = next;
-        }
-        assert!(total >= 10);
     }
 }

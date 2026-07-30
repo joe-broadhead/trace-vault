@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.0-alpha.4] — 2026-07-30
+
+### Fixed (re-audit remediation)
+- StarTrace hash domain → `startrace.session.event.v1`; schema `created_ts_ms`/`has_plan`; chain+seq continuity; exact payload BLOB; session raw rows
+- SQLite empty-batch **cursor-only stage commits** (OpenCode/Hermes multi-table)
+- Stable vault `install_uuid` (not root-order identity)
+- Encryption **fail-closed** without key; `get_blob_secure` decrypt path
+- Deletion provenance-only (no global content-hash tombstones)
+- Verify fails on blob/tool/edge orphans; decode failures count
+- Docs demoted from overclaiming eight-provider production support
+
 ## [0.1.0-alpha.3] — 2026-07-30
 
 ### Added

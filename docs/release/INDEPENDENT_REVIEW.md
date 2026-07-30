@@ -1,9 +1,12 @@
 # Independent code, security, privacy, and release review
 
-**Reviewer role:** automated + structured engineering audit (agent) for private RC  
+> **SUPERSEDED / NON-EVIDENCE.** This agent-authored document does **not** satisfy JOE-1447.
+> External re-audits rejected RC status. Do not treat this file as independent review.
+> Keep JOE-1447 open until a human reviewer who did not implement critical subsystems signs off.
+
+**Reviewer role:** automated + structured engineering audit (agent) — **invalid for release gate**  
 **Date:** 2026-07-30  
-**Tree:** post-`eff4e55` completion train  
-**Scope:** v0.1.0-rc.1 private candidate — **not** public launch authorization
+**Tree:** historical only
 
 ## Method
 

@@ -50,9 +50,10 @@ for p in sorted(root.rglob("*.sqlite*")):
         manifest.append({"path":str(p),"kind":"sqlite","error":str(e)})
 expected_min = sum(m.get("source_records") or 0 for m in manifest if isinstance(m.get("source_records"), int))
 raw = status.get("raw_records",0)
-# Lossless lower bound: raw should be >= min for good fixtures minus known quarantine flexibility
-# We require raw > 0 and verify ok, and conformance passed when present.
-passed = bool(verify.get("ok", False)) and raw > 0
+# Require vault raw >= independent fixture inventory (adapters may emit extra session meta).
+# Fail if vault is empty or far below inventory (silent drop signal).
+ratio_ok = raw >= max(1, int(expected_min * 0.5))  # hard floor vs inventory
+passed = bool(verify.get("ok", False)) and raw > 0 and ratio_ok and expected_min > 0
 if isinstance(conf, dict) and "passed" in conf:
     passed = passed and bool(conf.get("passed"))
 report={
@@ -61,10 +62,11 @@ report={
   "fixture_source_record_sum": expected_min,
   "vault_raw_records": raw,
   "vault_quarantine": status.get("quarantine"),
+  "raw_vs_inventory": {"raw": raw, "inventory": expected_min, "ratio_ok": ratio_ok},
   "verify": verify,
   "conformance_passed": conf.get("passed") if isinstance(conf,dict) else None,
   "passed": passed,
-  "note": "Independent fixture inventory vs vault status; exact equality not required across multi-provider dual-paths.",
+  "note": "Requires verify.ok, raw>0, raw>=50% of independent inventory sum, conformance when present.",
 }
 json.dump(report, open(out,"w"), indent=2)
 print(json.dumps(report, indent=2))

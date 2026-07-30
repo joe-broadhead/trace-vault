@@ -72,12 +72,16 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
     let raw_count = count("SELECT COUNT(*) FROM raw_records")?;
 
     // Soft graph integrity (no FK on these)
+    // An edge is orphaned if EITHER endpoint is missing from events and sessions.
     let edge_endpoint_orphans = count(
         "SELECT COUNT(*) FROM edges e
-         WHERE NOT EXISTS (SELECT 1 FROM events x WHERE x.id=e.from_id)
+         WHERE (
+           NOT EXISTS (SELECT 1 FROM events x WHERE x.id=e.from_id)
            AND NOT EXISTS (SELECT 1 FROM sessions x WHERE x.id=e.from_id)
-           AND NOT EXISTS (SELECT 1 FROM events x WHERE x.id=e.to_id)
-           AND NOT EXISTS (SELECT 1 FROM sessions x WHERE x.id=e.to_id)",
+         ) OR (
+           NOT EXISTS (SELECT 1 FROM events x WHERE x.id=e.to_id)
+           AND NOT EXISTS (SELECT 1 FROM sessions x WHERE x.id=e.to_id)
+         )",
     )?;
     let tool_half_orphans = count(
         "SELECT COUNT(*) FROM tool_executions
@@ -114,28 +118,40 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
             .map_err(|e| e.to_string())?;
         for row in rows {
             let (id, expected, payload_json) = row.map_err(|e| e.to_string())?;
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&payload_json) {
-                // RawPayload::Inline stores hex in `bytes_b64` (historical field name).
-                if let Some(data) = v.pointer("/Inline/bytes_b64").and_then(|x| x.as_str()) {
-                    let enc = v
-                        .pointer("/Inline/encoding")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("hex");
-                    let bytes = if enc == "hex" {
-                        hex::decode(data).ok()
-                    } else {
-                        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
-                            .ok()
-                    };
-                    if let Some(bytes) = bytes {
-                        let got = ContentHash::sha256_bytes(&bytes).hex;
-                        if got != expected {
-                            raw_hash_mismatches += 1;
-                            if raw_hash_mismatches <= 5 {
-                                notes.push(format!("raw hash mismatch id={id}"));
+            match serde_json::from_str::<serde_json::Value>(&payload_json) {
+                Ok(v) => {
+                    // RawPayload::Inline stores hex in `bytes_b64` (historical field name).
+                    if let Some(data) = v.pointer("/Inline/bytes_b64").and_then(|x| x.as_str()) {
+                        let enc = v
+                            .pointer("/Inline/encoding")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("hex");
+                        let bytes = if enc == "hex" {
+                            hex::decode(data).ok()
+                        } else {
+                            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+                                .ok()
+                        };
+                        match bytes {
+                            Some(bytes) => {
+                                let got = ContentHash::sha256_bytes(&bytes).hex;
+                                if got != expected {
+                                    raw_hash_mismatches += 1;
+                                    if raw_hash_mismatches <= 5 {
+                                        notes.push(format!("raw hash mismatch id={id}"));
+                                    }
+                                }
+                            }
+                            None => {
+                                raw_hash_mismatches += 1;
+                                notes.push(format!("raw payload decode failed id={id}"));
                             }
                         }
                     }
+                }
+                Err(_) => {
+                    raw_hash_mismatches += 1;
+                    notes.push(format!("raw payload_json invalid id={id}"));
                 }
             }
         }
@@ -212,6 +228,16 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         ));
     }
 
+    if blob_hash_mismatches > 0 {
+        notes.push(format!("blob_hash_mismatches={blob_hash_mismatches}"));
+    }
+    if tool_half_orphans > 0 {
+        notes.push(format!("tool_half_orphans={tool_half_orphans}"));
+    }
+    if edge_endpoint_orphans > 0 {
+        notes.push(format!("edge_endpoint_orphans={edge_endpoint_orphans}"));
+    }
+
     let ok = integrity_check_ok
         && fk_count == 0
         && raw_without_source == 0
@@ -220,7 +246,10 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         && user_version == SCHEMA_USER_VERSION
         && raw_hash_mismatches == 0
         && blob_missing == 0
-        && tombstone_leaks_in_search == 0;
+        && blob_hash_mismatches == 0
+        && tombstone_leaks_in_search == 0
+        && tool_half_orphans == 0
+        && edge_endpoint_orphans == 0;
 
     Ok(VerifyReport {
         ok,

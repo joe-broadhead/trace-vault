@@ -213,45 +213,37 @@ impl Vault {
     }
 
     pub fn put_blob_secure(&self, bytes: &[u8], compress: bool) -> Result<ContentHash, StoreError> {
+        let enabled = self.encryption_enabled();
         let key = resolve_key_material(&self.root)?;
-        let store_bytes = if let Some(k) = key {
-            if self.encryption_enabled() {
-                encrypt_blob(&k, bytes)?
-            } else {
-                bytes.to_vec()
-            }
+        // Fail closed: encryption enabled requires key material.
+        let (store_bytes, compression) = if enabled {
+            let k = key.ok_or_else(|| {
+                StoreError::Invalid(
+                    "encryption enabled but key unavailable (TRACE_VAULT_KEY_FILE or keys/master.key)"
+                        .into(),
+                )
+            })?;
+            (encrypt_blob(&k, bytes)?, Some("aes-gcm".to_string()))
+        } else if compress && bytes.len() > 256 {
+            (zstd::encode_all(bytes, 3)?, Some("zstd".to_string()))
         } else {
-            bytes.to_vec()
+            (bytes.to_vec(), None)
         };
         // hash is always of plaintext for identity
         let hash = ContentHash::sha256_bytes(bytes);
-        // write via existing blob store semantics by storing encrypted bytes under plaintext hash name
-        // (integrity of ciphertext verified on decrypt path)
         let rel = format!("{}/{}", &hash.hex[..2], &hash.hex);
         let path = self.root.join("blobs").join(&rel);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         if !path.exists() {
-            let final_bytes = if compress && store_bytes.len() > 256 && key.is_none() {
-                zstd::encode_all(&store_bytes[..], 3)?
-            } else {
-                store_bytes
-            };
-            fs::write(&path, &final_bytes)?;
+            fs::write(&path, &store_bytes)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
             }
         }
-        let compression = if self.encryption_enabled() {
-            Some("aes-gcm".to_string())
-        } else if compress {
-            Some("zstd".to_string())
-        } else {
-            None
-        };
         self.conn().execute(
             "INSERT OR IGNORE INTO blobs(hash_algo, hash_hex, size_bytes, compression, path, created_at)
              VALUES ('sha256', ?1, ?2, ?3, ?4, ?5)",
@@ -264,6 +256,41 @@ impl Vault {
             ],
         )?;
         Ok(hash)
+    }
+
+    /// Read a blob, decrypting when compression=aes-gcm.
+    pub fn get_blob_secure(
+        &self,
+        hash: &tv_domain::hash::ContentHash,
+    ) -> Result<Vec<u8>, StoreError> {
+        let (rel, compression): (String, Option<String>) = self
+            .conn()
+            .query_row(
+                "SELECT path, compression FROM blobs WHERE hash_hex=?1",
+                [&hash.hex],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| StoreError::NotFound(hash.hex.clone()))?;
+        let on_disk = fs::read(self.root.join("blobs").join(&rel))?;
+        let plaintext = match compression.as_deref() {
+            Some("aes-gcm") => {
+                let k = resolve_key_material(&self.root)?.ok_or_else(|| {
+                    StoreError::Invalid("encrypted blob requires key material".into())
+                })?;
+                decrypt_blob(&k, &on_disk)?
+            }
+            Some("zstd") => zstd::decode_all(on_disk.as_slice())
+                .map_err(|e| StoreError::Invalid(format!("zstd decode: {e}")))?,
+            _ => on_disk,
+        };
+        let got = tv_domain::hash::ContentHash::sha256_bytes(&plaintext);
+        if got.hex != hash.hex {
+            return Err(StoreError::Invalid(format!(
+                "blob plaintext hash mismatch expected {} got {}",
+                hash.hex, got.hex
+            )));
+        }
+        Ok(plaintext)
     }
 
     /// Delete by provenance: tombstone + redact content + strip search/derived surfaces.
@@ -331,26 +358,22 @@ impl Vault {
                 plan.to_string()
             ],
         )?;
-        if let Some(ch) = &content_hash {
-            let th = DeterministicId::from_parts("tomb", &["hash", ch]).into_string();
-            tx.execute(
-                "INSERT OR REPLACE INTO tombstones(id, entity_kind, entity_id, reason, deleted_at, provenance_json)
-                 VALUES (?1,'content_hash',?2,'delete_by_provenance',?3,?4)",
-                params![th, ch, now_utc().to_rfc3339(), plan.to_string()],
-            )?;
-        }
-        // Redact sealed raw content (do not leave recoverable payload in vault).
+        // Provenance-scoped only: do NOT tombstone by content_hash globally
+        // (that would suppress unrelated observations of identical bytes).
+        let _ = content_hash;
+
+        // Redact sealed raw content for this raw id only.
         tx.execute(
             "UPDATE raw_records SET parse_state='excluded', parse_reason='tombstoned:delete_by_provenance',
              payload_json='{\"redacted\":true,\"tombstoned\":true}', native_json=NULL WHERE id=?1",
             [raw_record_id],
         )?;
-        // Redact canonical event payloads tied to this raw.
+        // Redact canonical event payloads tied to this raw only.
         tx.execute(
             "UPDATE events SET payload_json='{\"redacted\":true,\"tombstoned\":true}' WHERE raw_record_id=?1",
             [raw_record_id],
         )?;
-        // Strip search surfaces.
+        // Strip search surfaces for this raw's events.
         tx.execute(
             "DELETE FROM search_fts WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
             [raw_record_id],
@@ -370,7 +393,6 @@ impl Vault {
             "DELETE FROM occurrences WHERE raw_record_id=?1",
             [raw_record_id],
         )?;
-        // Sessions keep structural shell but clear metadata if only this raw.
         tx.execute(
             "UPDATE sessions SET metadata_json='{\"tombstoned\":true}' WHERE raw_record_id=?1",
             [raw_record_id],
@@ -378,7 +400,7 @@ impl Vault {
         tx.commit()?;
         self.audit(
             "delete_by_provenance",
-            serde_json::json!({"raw_record_id": raw_record_id, "events": events, "redacted": true}),
+            serde_json::json!({"raw_record_id": raw_record_id, "events": events, "redacted": true, "scope": "raw_record_id_only"}),
         )?;
         Ok(plan)
     }
