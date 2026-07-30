@@ -4,7 +4,7 @@ use crate::providers::common::{
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use rusqlite::Connection;
-use serde_json::json;
+use serde_json::{json, Value};
 use tv_domain::canonical::CanonicalEmission;
 use tv_domain::hash::ContentHash;
 use tv_domain::raw::{ParseState, RawRecordEnvelope};
@@ -58,45 +58,20 @@ impl Adapter for HermesAdapter {
         limit: usize,
     ) -> Result<(Vec<RawRecordEnvelope>, Vec<CanonicalEmission>, SourceCursor), AdapterError> {
         let conn = open_ro(&ctx.read_path)?;
-        // Never query messages_fts*
-        let start: i64 = cursor.position.parse().unwrap_or(0);
+        // Composite HWM — always revisit sessions AND messages (audit: one-way
+        // messages:N cursor made new empty sessions invisible forever).
+        let mut hw = parse_hw(cursor, &conn);
         let fp = self.schema_fingerprint(ctx).ok();
         let mut raws = Vec::new();
         let mut ems = Vec::new();
+        let mut remaining = limit;
 
-        // First pass sessions if offset 0 and no messages yet — use dual cursor "messages:N"
-        let (kind, off) = if cursor.position.starts_with("messages:") {
-            (
-                "messages",
-                cursor
-                    .position
-                    .trim_start_matches("messages:")
-                    .parse()
-                    .unwrap_or(0),
-            )
-        } else if cursor.position.starts_with("sessions:") {
-            (
-                "sessions",
-                cursor
-                    .position
-                    .trim_start_matches("sessions:")
-                    .parse()
-                    .unwrap_or(0),
-            )
-        } else if start == 0 {
-            ("sessions", 0)
-        } else {
-            ("messages", start)
-        };
-
-        #[allow(unused_assignments)]
-        let mut next = String::new();
-        if kind == "sessions" {
+        if remaining > 0 && table_exists(&conn, "sessions") {
             let mut stmt = conn.prepare(
                 "SELECT rowid, id, parent_session_id, model, started_at, ended_at, title, cwd, message_count, tool_call_count
                  FROM sessions WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
             )?;
-            let rows = stmt.query_map(rusqlite::params![off, limit as i64], |r| {
+            let rows = stmt.query_map(rusqlite::params![hw.sessions, remaining as i64], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -110,10 +85,10 @@ impl Adapter for HermesAdapter {
                     r.get::<_, Option<i64>>(9)?,
                 ))
             })?;
-            let mut last = off;
             for row in rows {
                 let (rowid, id, parent, model, started, ended, title, cwd, mc, tc) = row?;
-                last = rowid;
+                hw.sessions = rowid;
+                remaining = remaining.saturating_sub(1);
                 let payload = json!({
                     "id": id, "parent_session_id": parent, "model": model,
                     "started_at": started, "ended_at": ended, "title": title, "cwd": cwd,
@@ -145,17 +120,14 @@ impl Adapter for HermesAdapter {
                 ));
                 raws.push(env);
             }
-            next = if raws.len() < limit {
-                "messages:0".into()
-            } else {
-                format!("sessions:{last}")
-            };
-        } else {
+        }
+
+        if remaining > 0 && table_exists(&conn, "messages") {
             let mut stmt = conn.prepare(
                 "SELECT rowid, id, session_id, role, content, tool_call_id, tool_calls, tool_name, timestamp, finish_reason, active
                  FROM messages WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
             )?;
-            let rows = stmt.query_map(rusqlite::params![off, limit as i64], |r| {
+            let rows = stmt.query_map(rusqlite::params![hw.messages, remaining as i64], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, i64>(1)?,
@@ -170,7 +142,6 @@ impl Adapter for HermesAdapter {
                     r.get::<_, Option<i64>>(10)?,
                 ))
             })?;
-            let mut last = off;
             for row in rows {
                 let (
                     rowid,
@@ -185,7 +156,8 @@ impl Adapter for HermesAdapter {
                     fr,
                     active,
                 ) = row?;
-                last = rowid;
+                hw.messages = rowid;
+                remaining = remaining.saturating_sub(1);
                 let payload = json!({
                     "id": id, "session_id": sess, "role": role, "content": content,
                     "tool_call_id": tool_call_id, "tool_calls": tool_calls, "tool_name": tool_name,
@@ -229,19 +201,89 @@ impl Adapter for HermesAdapter {
                 ));
                 raws.push(env);
             }
-            next = format!("messages:{last}");
         }
 
         Ok((
             raws,
             ems,
             SourceCursor {
-                position: next,
+                position: hw.to_position(),
                 generation: cursor.generation,
                 content_fingerprint: cursor.content_fingerprint.clone(),
             },
         ))
     }
+}
+
+#[derive(Debug, Default)]
+struct Hw {
+    sessions: i64,
+    messages: i64,
+}
+
+impl Hw {
+    fn to_position(&self) -> String {
+        json!({"sessions": self.sessions, "messages": self.messages}).to_string()
+    }
+}
+
+fn table_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        [name],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .unwrap_or(false)
+}
+
+fn max_rowid(conn: &Connection, table: &str) -> i64 {
+    if !table_exists(conn, table) {
+        return 0;
+    }
+    conn.query_row(
+        &format!("SELECT COALESCE(MAX(rowid),0) FROM {table}"),
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
+fn parse_hw(cursor: &SourceCursor, conn: &Connection) -> Hw {
+    let pos = cursor.position.as_str();
+    if pos.is_empty() || pos == "0" {
+        return Hw::default();
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(pos) {
+        if let Some(o) = v.as_object() {
+            return Hw {
+                sessions: o.get("sessions").and_then(|x| x.as_i64()).unwrap_or(0),
+                messages: o.get("messages").and_then(|x| x.as_i64()).unwrap_or(0),
+            };
+        }
+    }
+    // Legacy: messages:N or sessions:N — migrate so sessions stay live
+    if let Some(rest) = pos.strip_prefix("messages:") {
+        let m = rest.parse().unwrap_or(0);
+        return Hw {
+            sessions: max_rowid(conn, "sessions"),
+            messages: m,
+        };
+    }
+    if let Some(rest) = pos.strip_prefix("sessions:") {
+        return Hw {
+            sessions: rest.parse().unwrap_or(0),
+            messages: 0,
+        };
+    }
+    // Bare number was old messages cursor
+    if let Ok(n) = pos.parse::<i64>() {
+        return Hw {
+            sessions: max_rowid(conn, "sessions"),
+            messages: n,
+        };
+    }
+    Hw::default()
 }
 
 fn open_ro(path: &std::path::Path) -> Result<Connection, AdapterError> {

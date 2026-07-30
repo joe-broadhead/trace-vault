@@ -11,6 +11,57 @@ use tv_domain::source::SourceCursor;
 
 pub struct CodexAdapter;
 
+/// Resolve native session for a Codex rollout line.
+fn codex_native_session(
+    v: &serde_json::Value,
+    payload: &serde_json::Value,
+    outer: &str,
+    ctx: &AdapterContext,
+) -> String {
+    // session_meta carries the session id
+    if outer == "session_meta" {
+        if let Some(s) = payload.get("id").and_then(|x| x.as_str()) {
+            if !s.is_empty() {
+                return s.to_string();
+            }
+        }
+    }
+    for path in [
+        "/session_id",
+        "/sessionId",
+        "/payload/session_id",
+        "/payload/sessionId",
+        "/payload/id",
+    ] {
+        if let Some(s) = v.pointer(path).and_then(|x| x.as_str()) {
+            if !s.is_empty() && s != "default" {
+                return s.to_string();
+            }
+        }
+    }
+    // Path: .../sessions/<session-id>/... or rollout file stem
+    if let Some(name) = ctx
+        .read_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+    {
+        if name.len() >= 8 && !name.ends_with(".jsonl") {
+            return name.to_string();
+        }
+    }
+    if let Some(stem) = ctx
+        .read_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+    {
+        if stem.starts_with("rollout-") || stem.len() >= 8 {
+            return format!("file:{stem}");
+        }
+    }
+    format!("src:{}", ctx.source.id)
+}
+
 impl Adapter for CodexAdapter {
     fn name(&self) -> &str {
         "codex"
@@ -61,27 +112,15 @@ impl Adapter for CodexAdapter {
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .to_string();
-                let sess = if outer == "session_meta" {
-                    payload
-                        .get("id")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("default")
-                } else {
-                    "default"
-                };
-                // Prefer session from path-scoped default; for fixtures use payload id when present
-                let sess = if outer == "session_meta" {
-                    sess
-                } else {
-                    // Keep per-file session via content hash seed when unknown
-                    "default"
-                };
-                let sid = session_id(&ctx.installation_id, provider, sess);
+                // Never collapse all rollout rows onto installation-wide "default"
+                // (audit P1). Prefer native session ids, then parent dir, then source.
+                let sess = codex_native_session(v, &payload, outer.as_str(), ctx);
+                let sid = session_id(&ctx.installation_id, provider, &sess);
                 let mut emissions = vec![emit_session(
                     "",
                     provider,
                     &sid,
-                    Some(sess.into()),
+                    Some(sess.clone()),
                     None,
                     json!({"source":"codex","outer_type": outer}),
                 )];

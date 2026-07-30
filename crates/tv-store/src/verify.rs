@@ -28,6 +28,9 @@ pub struct VerifyReport {
     /// Tool rows whose session_id or nonempty event ids do not resolve — hard fail.
     pub tool_ref_orphans: i64,
     pub edge_endpoint_orphans: i64,
+    pub event_parent_orphans: i64,
+    pub session_parent_orphans: i64,
+    pub occurrence_orphans: i64,
     pub notes: Vec<String>,
 }
 
@@ -86,6 +89,25 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
            NOT EXISTS (SELECT 1 FROM events x WHERE x.id=e.to_id)
            AND NOT EXISTS (SELECT 1 FROM sessions x WHERE x.id=e.to_id)
          )",
+    )?;
+    // Parent event must exist and share session when set.
+    let event_parent_orphans = count(
+        "SELECT COUNT(*) FROM events e
+         WHERE e.parent_event_id IS NOT NULL AND TRIM(e.parent_event_id) != ''
+           AND NOT EXISTS (
+             SELECT 1 FROM events p
+             WHERE p.id = e.parent_event_id AND p.session_id = e.session_id
+           )",
+    )?;
+    let session_parent_orphans = count(
+        "SELECT COUNT(*) FROM sessions s
+         WHERE s.parent_session_id IS NOT NULL AND TRIM(s.parent_session_id) != ''
+           AND NOT EXISTS (SELECT 1 FROM sessions p WHERE p.id = s.parent_session_id)",
+    )?;
+    let occurrence_orphans = count(
+        "SELECT COUNT(*) FROM occurrences o
+         WHERE NOT EXISTS (SELECT 1 FROM events e WHERE e.id = o.canonical_event_id)
+            OR NOT EXISTS (SELECT 1 FROM raw_records r WHERE r.id = o.raw_record_id)",
     )?;
     // Hard: tool rows with dangling or cross-session present references.
     let tool_ref_orphans = count(
@@ -368,6 +390,15 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
     if edge_endpoint_orphans > 0 {
         notes.push(format!("edge_endpoint_orphans={edge_endpoint_orphans}"));
     }
+    if event_parent_orphans > 0 {
+        notes.push(format!("event_parent_orphans={event_parent_orphans}"));
+    }
+    if session_parent_orphans > 0 {
+        notes.push(format!("session_parent_orphans={session_parent_orphans}"));
+    }
+    if occurrence_orphans > 0 {
+        notes.push(format!("occurrence_orphans={occurrence_orphans}"));
+    }
 
     // Hard integrity only. tool_half_orphans is incompleteness (live unfinished
     // tools) and must not fail verify or block restore of an otherwise healthy vault.
@@ -384,7 +415,10 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         && tombstone_leaks_in_search == 0
         && edge_endpoint_orphans == 0
         && tool_ref_orphans == 0
-        && raw_blob_ref_orphans == 0;
+        && raw_blob_ref_orphans == 0
+        && event_parent_orphans == 0
+        && session_parent_orphans == 0
+        && occurrence_orphans == 0;
 
     Ok(VerifyReport {
         ok,
@@ -404,6 +438,9 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         tool_half_orphans,
         tool_ref_orphans,
         edge_endpoint_orphans,
+        event_parent_orphans,
+        session_parent_orphans,
+        occurrence_orphans,
         notes,
     })
 }

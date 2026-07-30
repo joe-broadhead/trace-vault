@@ -37,15 +37,19 @@ External audit of `89470de` found release-blocking defects. Remediation train st
 | StarTrace integrity marker once per session (`#head` cursor) | Done |
 | Grok usage inherits aggregate reasoning/cache; full cumulative compare | Done |
 | Verify: full raw scan, blob-ref reconcile, same-session tools, path confine | Improved |
+| Verify: event/session parent + occurrence orphans hard-fail | Done |
+| Codex/Pi/OpenClaw session identity (no global `default`) | Done |
+| Hermes composite sessions+messages HWM | Done |
+| OpenClaw both acp_replay + subagent_runs | Done |
+| SQLite file fingerprint/generation on replace | Done |
 
 ## Remaining before any RC claim
 
 - Decrypt/decompress verification for aes-gcm/zstd when key present (still presence-only)
-- Soft-graph refs (parent_event, branches, occurrences, usage FKs) still incomplete
+- Branch/turn/usage soft-graph completeness; atomic staged rebuild
 - StarTrace fixtures from **pinned upstream binary**
 - Sustained **live** dogfood — do not use as sole archive until re-audit
 - Confirm Grok `costUsdTicks` USD scale with upstream evidence
-- Hermes/Codex/OpenClaw depth; atomic staged rebuild; cargo-deny advisories
-- Branch protection, independent review, Joseph approval
+- cargo-deny advisories; branch protection; independent review; Joseph approval
 
 See `docs/release/RC_GATE.md` (NOT APPROVED). **Still REJECT for irreplaceable live archives until independent re-audit.**

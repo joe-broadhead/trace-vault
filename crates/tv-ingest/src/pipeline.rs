@@ -98,16 +98,13 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             vault.get_cursor(&src.id).map_err(|e| e.to_string())?
         };
 
-        if matches!(src.kind, SourceKind::JsonlFile) {
+        // Fingerprint JSONL and SQLite sources. Replacement/rewrite resets generation
+        // and cursor so lower rowids / rewritten files are not permanently skipped.
+        if matches!(src.kind, SourceKind::JsonlFile | SourceKind::SqliteDb) {
             match file_fingerprint(&src.path) {
                 Ok(fp) => {
                     if let Some(prev) = &cursor.content_fingerprint {
                         if prev != &fp {
-                            let pos: u64 = cursor.position.parse().unwrap_or(0);
-                            let len = std::fs::metadata(&src.path).map(|m| m.len()).unwrap_or(0);
-                            // Fingerprint = size:mtime:head64hash. Keep cursor only for pure
-                            // append (size grew, head sample unchanged, pos still in range).
-                            // Same-size rewrite/replace must reset even if size matches.
                             let prev_parts: Vec<&str> = prev.split(':').collect();
                             let new_parts: Vec<&str> = fp.split(':').collect();
                             let prev_size: u64 =
@@ -116,9 +113,23 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                                 new_parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
                             let prev_head = prev_parts.get(2).copied().unwrap_or("");
                             let new_head = new_parts.get(2).copied().unwrap_or("");
-                            let append_only =
-                                new_size > prev_size && prev_head == new_head && pos <= len;
-                            if !append_only {
+                            // JSONL: pure append keeps byte cursor. SQLite: any head/size
+                            // change that is not a simple grow of the DB file still resets
+                            // (replacement with lower rowids would otherwise skip forever).
+                            let pos: u64 = cursor.position.parse().unwrap_or(0);
+                            let len =
+                                std::fs::metadata(&src.path).map(|m| m.len()).unwrap_or(0);
+                            let append_only = matches!(src.kind, SourceKind::JsonlFile)
+                                && new_size > prev_size
+                                && prev_head == new_head
+                                && pos <= len;
+                            // SQLite: grow-only with same head → keep HWM cursor; else reset
+                            let sqlite_grow_only = matches!(src.kind, SourceKind::SqliteDb)
+                                && new_size > prev_size
+                                && prev_head == new_head;
+                            if append_only || sqlite_grow_only {
+                                cursor.content_fingerprint = Some(fp);
+                            } else {
                                 cursor = SourceCursor {
                                     position: "0".into(),
                                     generation: cursor.generation.saturating_add(1),
@@ -126,8 +137,6 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                                 };
                                 src.generation = cursor.generation;
                                 let _ = vault.upsert_source(&src);
-                            } else {
-                                cursor.content_fingerprint = Some(fp);
                             }
                         }
                     } else {

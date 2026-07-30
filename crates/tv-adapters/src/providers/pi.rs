@@ -55,20 +55,35 @@ impl Adapter for PiAdapter {
                     .unwrap_or("unknown")
                     .to_string();
                 let native_id = v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string());
+                // Prefer sessionId; for session rows use id; never global "default"
+                // so model_change and messages stay in the same session when possible.
                 let sess_native = v
                     .get("sessionId")
                     .or_else(|| v.get("id").filter(|_| ty == "session"))
                     .and_then(|x| x.as_str())
-                    .unwrap_or("default");
-                let sid = session_id(&ctx.installation_id, provider, sess_native);
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        // Inherit session from parentId chain is not available here;
+                        // use path folder or source-scoped fallback.
+                        ctx.read_path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|s| s.to_str())
+                            .filter(|n| n.len() >= 4)
+                            .map(|s| s.to_string())
+                    })
+                    .unwrap_or_else(|| format!("src:{}", ctx.source.id));
+                let sid = session_id(&ctx.installation_id, provider, &sess_native);
                 let mut emissions = vec![emit_session(
                     "",
                     provider,
                     &sid,
-                    Some(sess_native.into()),
+                    Some(sess_native.clone()),
                     None,
                     json!({"source":"pi"}),
                 )];
+                // Parent events must be resolved in the same session; if parent
+                // was emitted under another id, prefer native id within this session.
                 let parent = v
                     .get("parentId")
                     .and_then(|x| x.as_str())

@@ -77,17 +77,19 @@ impl Adapter for OpenClawAdapter {
                     .unwrap_or("unknown")
                     .to_string();
                 let native_id = v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string());
-                let sess = if ty == "session" {
-                    native_id.as_deref().unwrap_or("default")
-                } else {
-                    "default"
-                };
-                let sid = session_id(&ctx.installation_id, provider, sess);
+                let sess = v
+                    .get("sessionId")
+                    .or_else(|| v.get("session_id"))
+                    .or_else(|| v.get("id").filter(|_| ty == "session"))
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("src:{}", ctx.source.id));
+                let sid = session_id(&ctx.installation_id, provider, &sess);
                 let mut emissions = vec![emit_session(
                     "",
                     provider,
                     &sid,
-                    Some(sess.into()),
+                    Some(sess.clone()),
                     None,
                     json!({"source":"openclaw-jsonl"}),
                 )];
@@ -125,17 +127,18 @@ impl Adapter for OpenClawAdapter {
     ) -> Result<(Vec<RawRecordEnvelope>, Vec<CanonicalEmission>, SourceCursor), AdapterError> {
         let conn = open_ro(&ctx.read_path)?;
         let fp = self.schema_fingerprint(ctx).ok();
-        let start: i64 = cursor.position.parse().unwrap_or(0);
+        // Composite HWM: always visit BOTH acp_replay_events and subagent_runs
+        // when present (audit: if/else if dropped subagents when acp exists).
+        let mut hw = parse_openclaw_hw(cursor, &conn);
         let mut raws = Vec::new();
         let mut ems = Vec::new();
-        let mut last = start;
+        let mut remaining = limit;
 
-        // Prefer acp_replay_events when present; skip FTS-like tables
-        if table_exists(&conn, "acp_replay_events") {
+        if remaining > 0 && table_exists(&conn, "acp_replay_events") {
             let mut stmt = conn.prepare(
                 "SELECT rowid, session_id, seq, type, payload FROM acp_replay_events WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
             )?;
-            let rows = stmt.query_map(rusqlite::params![start, limit as i64], |r| {
+            let rows = stmt.query_map(rusqlite::params![hw.acp, remaining as i64], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -146,7 +149,8 @@ impl Adapter for OpenClawAdapter {
             })?;
             for row in rows {
                 let (rowid, sess, seq, ty, payload) = row?;
-                last = rowid;
+                hw.acp = rowid;
+                remaining = remaining.saturating_sub(1);
                 let data: Value = serde_json::from_str(&payload).unwrap_or(json!({"raw": payload}));
                 let full = json!({"session_id": sess, "seq": seq, "type": ty, "payload": data});
                 let bytes = full.to_string().into_bytes();
@@ -187,12 +191,13 @@ impl Adapter for OpenClawAdapter {
                 ));
                 raws.push(env);
             }
-        } else if table_exists(&conn, "subagent_runs") && start == 0 {
-            // emit subagent linkage rows once
+        }
+
+        if remaining > 0 && table_exists(&conn, "subagent_runs") {
             let mut stmt = conn.prepare(
                 "SELECT rowid, id, parent_session_id, status, meta_json FROM subagent_runs WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
             )?;
-            let rows = stmt.query_map(rusqlite::params![start, limit as i64], |r| {
+            let rows = stmt.query_map(rusqlite::params![hw.subagent, remaining as i64], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
@@ -203,7 +208,8 @@ impl Adapter for OpenClawAdapter {
             })?;
             for row in rows {
                 let (rowid, id, parent, status, meta) = row?;
-                last = rowid;
+                hw.subagent = rowid;
+                remaining = remaining.saturating_sub(1);
                 let payload =
                     json!({"id":id,"parent_session_id":parent,"status":status,"meta":meta});
                 let bytes = payload.to_string().into_bytes();
@@ -254,12 +260,48 @@ impl Adapter for OpenClawAdapter {
             raws,
             ems,
             SourceCursor {
-                position: last.to_string(),
+                position: hw.to_position(),
                 generation: cursor.generation,
                 content_fingerprint: cursor.content_fingerprint.clone(),
             },
         ))
     }
+}
+
+#[derive(Debug, Default)]
+struct OpenClawHw {
+    acp: i64,
+    subagent: i64,
+}
+
+impl OpenClawHw {
+    fn to_position(&self) -> String {
+        json!({"acp": self.acp, "subagent": self.subagent}).to_string()
+    }
+}
+
+fn parse_openclaw_hw(cursor: &SourceCursor, conn: &Connection) -> OpenClawHw {
+    let pos = cursor.position.as_str();
+    if pos.is_empty() || pos == "0" {
+        return OpenClawHw::default();
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(pos) {
+        if let Some(o) = v.as_object() {
+            return OpenClawHw {
+                acp: o.get("acp").and_then(|x| x.as_i64()).unwrap_or(0),
+                subagent: o.get("subagent").and_then(|x| x.as_i64()).unwrap_or(0),
+            };
+        }
+    }
+    // Legacy bare rowid was for acp only — keep acp high water, still scan subagents from 0
+    if let Ok(n) = pos.parse::<i64>() {
+        return OpenClawHw {
+            acp: n,
+            subagent: 0,
+        };
+    }
+    let _ = conn;
+    OpenClawHw::default()
 }
 
 fn open_ro(path: &std::path::Path) -> Result<Connection, AdapterError> {
