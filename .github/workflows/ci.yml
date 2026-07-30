@@ -5,11 +5,12 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -34,3 +35,20 @@ jobs:
           cargo run --locked -p tv-cli -- conformance
           cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault support-bundle --out /tmp/tv-support
           cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault rebuild
+      - name: sbom generate
+        run: python3 scripts/generate-sbom.py > /tmp/sbom.json && test -s /tmp/sbom.json
+
+  # Optional second OS for package matrix
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.0"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: test
+        run: cargo test --locked --workspace
+      - name: build release
+        run: cargo build --locked --release -p tv-cli

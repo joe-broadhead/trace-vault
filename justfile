@@ -34,3 +34,14 @@ smoke:
     cargo run --locked -p tv-cli -- conformance
 
 ci: fmt-check clippy test smoke
+
+
+# Private RC artifacts (never changes GitHub visibility)
+release-candidate:
+    ./scripts/release-candidate.sh
+
+sbom:
+    python3 scripts/generate-sbom.py > dist/sbom.spdx.json
+
+notices:
+    ./scripts/generate-third-party-notices.sh

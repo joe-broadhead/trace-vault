@@ -29,3 +29,6 @@ Generated from adapter capability manifests. Do not hand-edit provider lists wit
 ## Privacy notes
 
 Fixtures under `fixtures/providers/` are synthetic. Live ingest may contain secrets — never commit real sessions. Hermes FTS tables are never ingested as content. StarTrace evaluator receipts are evidence, not independent truth claims.
+
+## RC note
+Support claims for v0.1.0-rc.1 are fixture-backed. Live schema drift may report partial/unknown.
