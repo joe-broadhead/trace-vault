@@ -1,0 +1,34 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.93.0"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: test
+        run: cargo test --locked --workspace
+      - name: smoke
+        run: |
+          cargo build --locked -p tv-cli
+          rm -rf /tmp/tv-smoke-vault
+          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault init
+          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault status
+          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault ingest --root fixtures
+          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault verify
+          cargo run --locked -p tv-cli -- conformance

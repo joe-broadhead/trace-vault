@@ -1,0 +1,36 @@
+# Development commands (does not hide toolchain; rust-toolchain.toml pins the compiler)
+
+default:
+    @just --list
+
+build:
+    cargo build --locked
+
+release:
+    cargo build --locked --release
+
+test:
+    cargo test --locked --workspace
+
+fmt:
+    cargo fmt --all
+
+fmt-check:
+    cargo fmt --all -- --check
+
+clippy:
+    cargo clippy --locked --workspace --all-targets -- -D warnings
+
+conformance:
+    cargo run --locked -p tv-cli -- conformance
+
+smoke:
+    cargo build --locked -p tv-cli
+    rm -rf /tmp/tv-smoke-vault
+    cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault init
+    cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault status
+    cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault ingest --root fixtures
+    cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault verify
+    cargo run --locked -p tv-cli -- conformance
+
+ci: fmt-check clippy test smoke

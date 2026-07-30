@@ -1,0 +1,654 @@
+use crate::blob::BlobStore;
+use crate::migrate::{migrate, MigrateError};
+use crate::verify::{self, VerifyReport};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::fs;
+use std::path::{Path, PathBuf};
+use tv_domain::canonical::CanonicalEmission;
+use tv_domain::hash::ContentHash;
+use tv_domain::raw::{ParseState, RawPayload, RawRecordEnvelope};
+use tv_domain::source::{IngestStats, Installation, RunState, SourceCursor, SourceObject};
+use tv_domain::time::now_utc;
+use tv_domain::{CONTRACT_VERSION, SCHEMA_USER_VERSION};
+use uuid::Uuid;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("migrate: {0}")]
+    Migrate(#[from] MigrateError),
+    #[error("blob: {0}")]
+    Blob(#[from] crate::blob::BlobError),
+    #[error("lock: {0}")]
+    Lock(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("invalid: {0}")]
+    Invalid(String),
+}
+
+pub struct OpenOptions {
+    pub create: bool,
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self { create: true }
+    }
+}
+
+pub struct Vault {
+    pub root: PathBuf,
+    pub db_path: PathBuf,
+    conn: Connection,
+    blobs: BlobStore,
+    _lock_file: Option<fs::File>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VaultStatus {
+    pub root: PathBuf,
+    pub contract_version: String,
+    pub schema_user_version: i32,
+    pub installations: i64,
+    pub sources: i64,
+    pub raw_records: i64,
+    pub sessions: i64,
+    pub events: i64,
+    pub blobs: i64,
+    pub quarantine: i64,
+    pub last_run_id: Option<String>,
+    pub last_run_state: Option<String>,
+}
+
+impl Vault {
+    pub fn init(root: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let root = root.as_ref().to_path_buf();
+        fs::create_dir_all(&root)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+        }
+        let db_path = root.join("vault.sqlite3");
+        let lock_path = root.join("vault.lock");
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        fs2::FileExt::try_lock_exclusive(&lock_file)
+            .map_err(|e| StoreError::Lock(e.to_string()))?;
+
+        let conn = Connection::open(&db_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600));
+        }
+        migrate(&conn)?;
+        let blobs = BlobStore::open(&root)?;
+        Ok(Self {
+            root,
+            db_path,
+            conn,
+            blobs,
+            _lock_file: Some(lock_file),
+        })
+    }
+
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let root = root.as_ref().to_path_buf();
+        let db_path = root.join("vault.sqlite3");
+        if !db_path.exists() {
+            return Err(StoreError::NotFound(db_path.display().to_string()));
+        }
+        let lock_path = root.join("vault.lock");
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        fs2::FileExt::try_lock_exclusive(&lock_file)
+            .map_err(|e| StoreError::Lock(e.to_string()))?;
+        let conn = Connection::open(&db_path)?;
+        migrate(&conn)?;
+        let blobs = BlobStore::open(&root)?;
+        Ok(Self {
+            root,
+            db_path,
+            conn,
+            blobs,
+            _lock_file: Some(lock_file),
+        })
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn status(&self) -> Result<VaultStatus, StoreError> {
+        let count = |table: &str| -> Result<i64, StoreError> {
+            Ok(self
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?)
+        };
+        let last: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, state FROM ingest_runs ORDER BY started_at DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(VaultStatus {
+            root: self.root.clone(),
+            contract_version: CONTRACT_VERSION.into(),
+            schema_user_version: SCHEMA_USER_VERSION,
+            installations: count("installations")?,
+            sources: count("source_objects")?,
+            raw_records: count("raw_records")?,
+            sessions: count("sessions")?,
+            events: count("events")?,
+            blobs: count("blobs")?,
+            quarantine: count("quarantine")?,
+            last_run_id: last.as_ref().map(|x| x.0.clone()),
+            last_run_state: last.map(|x| x.1),
+        })
+    }
+
+    pub fn upsert_installation(&self, inst: &Installation) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO installations(id, fingerprint, hostname, username, roots_json, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint",
+            params![
+                inst.id,
+                inst.fingerprint,
+                inst.hostname,
+                inst.username,
+                serde_json::to_string(&inst.roots).unwrap(),
+                inst.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_source(&self, src: &SourceObject) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO source_objects(id, installation_id, provider, kind, path, portable_path,
+             schema_fingerprint, generation, size_bytes, mtime_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+             ON CONFLICT(id) DO UPDATE SET
+               schema_fingerprint=excluded.schema_fingerprint,
+               generation=excluded.generation,
+               size_bytes=excluded.size_bytes,
+               mtime_ms=excluded.mtime_ms,
+               path=excluded.path",
+            params![
+                src.id,
+                src.installation_id,
+                src.provider,
+                source_kind_str(&src.kind),
+                src.path.display().to_string(),
+                src.portable_path,
+                src.schema_fingerprint,
+                src.generation as i64,
+                src.size_bytes.map(|x| x as i64),
+                src.mtime_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_cursor(&self, source_id: &str) -> Result<SourceCursor, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT position, generation, content_fingerprint FROM source_cursors WHERE source_id=?1",
+                [source_id],
+                |r| {
+                    Ok(SourceCursor {
+                        position: r.get(0)?,
+                        generation: r.get::<_, i64>(1)? as u64,
+                        content_fingerprint: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row.unwrap_or_else(SourceCursor::start))
+    }
+
+    pub fn begin_run(&self, config_json: &str) -> Result<String, StoreError> {
+        let id = Uuid::new_v4().to_string();
+        let stats = serde_json::to_string(&IngestStats::default()).unwrap();
+        self.conn.execute(
+            "INSERT INTO ingest_runs(id, state, started_at, finished_at, stats_json, error, config_json)
+             VALUES (?1, ?2, ?3, NULL, ?4, NULL, ?5)",
+            params![
+                id,
+                format!("{:?}", RunState::Running).to_ascii_lowercase(),
+                now_utc().to_rfc3339(),
+                stats,
+                config_json
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn finish_run(
+        &self,
+        run_id: &str,
+        state: RunState,
+        stats: &IngestStats,
+        error: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE ingest_runs SET state=?1, finished_at=?2, stats_json=?3, error=?4 WHERE id=?5",
+            params![
+                format!("{state:?}").to_ascii_lowercase(),
+                now_utc().to_rfc3339(),
+                serde_json::to_string(stats).unwrap(),
+                error,
+                run_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Commit one batch atomically: raw records + optional emissions + cursor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_batch(
+        &mut self,
+        run_id: &str,
+        source_id: &str,
+        batch_index: u32,
+        cursor_before: &SourceCursor,
+        cursor_after: &SourceCursor,
+        records: &[RawRecordEnvelope],
+        emissions: &[CanonicalEmission],
+        inline_threshold: usize,
+    ) -> Result<IngestStats, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut stats = IngestStats::default();
+
+        for rec in records {
+            stats.observed += 1;
+            let raw_id = tv_domain::ids::raw_record_id(
+                &rec.coordinate.installation_id,
+                &rec.coordinate.source_id,
+                &rec.coordinate.coordinate,
+                &rec.content_hash,
+            )
+            .into_string();
+
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM raw_records WHERE source_id=?1 AND coordinate=?2 AND content_hash_hex=?3",
+                    params![source_id, rec.coordinate.coordinate, rec.content_hash.hex],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if existing.is_some() {
+                stats.previously_seen += 1;
+                continue;
+            }
+
+            let payload = match &rec.payload {
+                RawPayload::Inline { .. } => {
+                    let bytes = rec.payload.decode_inline().unwrap_or_default();
+                    if bytes.len() > inline_threshold {
+                        // promote to blob using outer connection after — within tx we use a side path
+                        // For simplicity store inline hex always under threshold; large go to blob store
+                        let hash = {
+                            // We need blob store; use path under vault
+                            drop(bytes);
+                            rec.content_hash.clone()
+                        };
+                        // re-read
+                        let bytes = rec.payload.decode_inline().unwrap_or_default();
+                        // write blob file directly
+                        let blob_hash = {
+                            let root = self.root.join("blobs");
+                            fs::create_dir_all(&root).ok();
+                            let rel = format!("{}/{}", &hash.hex[..2], &hash.hex);
+                            let path = root.join(&rel);
+                            if let Some(p) = path.parent() {
+                                fs::create_dir_all(p).ok();
+                            }
+                            if !path.exists() {
+                                fs::write(&path, &bytes).ok();
+                            }
+                            tx.execute(
+                                "INSERT OR IGNORE INTO blobs(hash_algo, hash_hex, size_bytes, compression, path, created_at)
+                                 VALUES ('sha256', ?1, ?2, NULL, ?3, ?4)",
+                                params![hash.hex, bytes.len() as i64, rel, now_utc().to_rfc3339()],
+                            )?;
+                            hash
+                        };
+                        serde_json::to_string(&RawPayload::Blob {
+                            hash: blob_hash,
+                            size_bytes: rec
+                                .payload
+                                .decode_inline()
+                                .map(|b| b.len() as u64)
+                                .unwrap_or(0),
+                            compression: None,
+                        })
+                        .unwrap()
+                    } else {
+                        serde_json::to_string(&rec.payload).unwrap()
+                    }
+                }
+                other => serde_json::to_string(other).unwrap(),
+            };
+
+            tx.execute(
+                "INSERT INTO raw_records(
+                    id, installation_id, source_id, coordinate, content_hash_algo, content_hash_hex,
+                    native_type, parse_state, parse_reason, snapshot_id, native_id, schema_fingerprint,
+                    parser_version, ingest_run_id, observed_at, payload_kind, payload_json, native_json
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                params![
+                    raw_id,
+                    rec.coordinate.installation_id,
+                    rec.coordinate.source_id,
+                    rec.coordinate.coordinate,
+                    "sha256",
+                    rec.content_hash.hex,
+                    rec.native_type,
+                    parse_state_str(&rec.parse_state),
+                    rec.parse_reason,
+                    rec.coordinate.snapshot_id,
+                    rec.coordinate.native_id,
+                    rec.coordinate.schema_fingerprint,
+                    rec.coordinate.parser_version,
+                    rec.coordinate.ingest_run_id,
+                    rec.observed_at,
+                    "payload",
+                    payload,
+                    rec.native_json
+                        .as_ref()
+                        .map(|v| serde_json::to_string(v).unwrap())
+                ],
+            )?;
+            stats.inserted += 1;
+            match rec.parse_state {
+                ParseState::Complete => stats.normalized += 1,
+                ParseState::Partial => stats.partial += 1,
+                ParseState::Unknown => stats.unknown += 1,
+                ParseState::Excluded => stats.excluded += 1,
+                ParseState::Quarantined => {
+                    stats.quarantined += 1;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO quarantine(raw_record_id, reason, details_json, created_at)
+                         VALUES (?1, ?2, '{}', ?3)",
+                        params![
+                            raw_id,
+                            rec.parse_reason.clone().unwrap_or_else(|| "quarantined".into()),
+                            now_utc().to_rfc3339()
+                        ],
+                    )?;
+                }
+                ParseState::Failed => stats.failed += 1,
+            }
+        }
+
+        for em in emissions {
+            match &em.entity {
+                tv_domain::canonical::CanonicalEntity::Session(s) => {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO sessions(id, provider, native_session_id, parent_session_id,
+                         started_at, ended_at, metadata_json, raw_record_id)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                        params![
+                            s.id,
+                            s.provider,
+                            s.native_session_id,
+                            s.parent_session_id,
+                            s.started_at,
+                            s.ended_at,
+                            serde_json::to_string(&s.metadata).unwrap(),
+                            em.raw_record_id
+                        ],
+                    )?;
+                }
+                tv_domain::canonical::CanonicalEntity::Event(e) => {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO events(id, session_id, sequence, event_type, native_type,
+                         occurred_at, content_hash_algo, content_hash_hex, payload_json, parent_event_id, raw_record_id)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                        params![
+                            e.id,
+                            e.session_id,
+                            e.sequence,
+                            e.event_type,
+                            e.native_type,
+                            e.occurred_at,
+                            "sha256",
+                            e.content_hash.hex,
+                            serde_json::to_string(&e.payload).unwrap(),
+                            e.parent_event_id,
+                            em.raw_record_id
+                        ],
+                    )?;
+                }
+                tv_domain::canonical::CanonicalEntity::Edge(edge) => {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO edges(id, from_id, to_id, edge_type, evidence_json, raw_record_id)
+                         VALUES (?1,?2,?3,?4,?5,?6)",
+                        params![
+                            edge.id,
+                            edge.from_id,
+                            edge.to_id,
+                            edge.edge_type,
+                            serde_json::to_string(&edge.evidence).unwrap(),
+                            em.raw_record_id
+                        ],
+                    )?;
+                }
+                tv_domain::canonical::CanonicalEntity::ToolExecution(t) => {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO tool_executions(id, session_id, call_event_id, result_event_id,
+                         tool_name, status, metadata_json, raw_record_id)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                        params![
+                            t.id,
+                            t.session_id,
+                            t.call_event_id,
+                            t.result_event_id,
+                            t.tool_name,
+                            t.status,
+                            serde_json::to_string(&t.metadata).unwrap(),
+                            em.raw_record_id
+                        ],
+                    )?;
+                }
+                tv_domain::canonical::CanonicalEntity::Occurrence(o) => {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO occurrences(id, canonical_event_id, raw_record_id, context, is_copied_ancestry)
+                         VALUES (?1,?2,?3,?4,?5)",
+                        params![
+                            o.id,
+                            o.canonical_event_id,
+                            o.raw_record_id,
+                            o.context,
+                            o.is_copied_ancestry as i64
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        // Cursor advancement only with committed output
+        tx.execute(
+            "INSERT INTO source_cursors(source_id, position, generation, content_fingerprint, updated_at)
+             VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(source_id) DO UPDATE SET
+               position=excluded.position,
+               generation=excluded.generation,
+               content_fingerprint=excluded.content_fingerprint,
+               updated_at=excluded.updated_at",
+            params![
+                source_id,
+                cursor_after.position,
+                cursor_after.generation as i64,
+                cursor_after.content_fingerprint,
+                now_utc().to_rfc3339()
+            ],
+        )?;
+
+        let batch_id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO ingest_batches(id, run_id, source_id, batch_index, cursor_before, cursor_after, stats_json, committed_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                batch_id,
+                run_id,
+                source_id,
+                batch_index as i64,
+                serde_json::to_string(cursor_before).unwrap(),
+                serde_json::to_string(cursor_after).unwrap(),
+                serde_json::to_string(&stats).unwrap(),
+                now_utc().to_rfc3339()
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(stats)
+    }
+
+    pub fn verify(&self) -> Result<VerifyReport, StoreError> {
+        verify::verify(&self.conn, &self.root).map_err(StoreError::Invalid)
+    }
+
+    pub fn record_schema_observation(
+        &self,
+        source_id: &str,
+        provider: &str,
+        fingerprint: &str,
+        details: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        let id = Uuid::new_v4().to_string();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO schema_observations(id, source_id, fingerprint, provider, details_json, observed_at)
+             VALUES (?1,?2,?3,?4,?5,?6)",
+            params![
+                id,
+                source_id,
+                fingerprint,
+                provider,
+                details.to_string(),
+                now_utc().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn put_blob(&self, bytes: &[u8], compress: bool) -> Result<ContentHash, StoreError> {
+        Ok(self.blobs.put(&self.conn, bytes, compress)?)
+    }
+}
+
+fn source_kind_str(k: &tv_domain::source::SourceKind) -> &'static str {
+    match k {
+        tv_domain::source::SourceKind::JsonlFile => "jsonl_file",
+        tv_domain::source::SourceKind::SqliteDb => "sqlite_db",
+        tv_domain::source::SourceKind::Directory => "directory",
+        tv_domain::source::SourceKind::Archive => "archive",
+        tv_domain::source::SourceKind::Other => "other",
+    }
+}
+
+fn parse_state_str(s: &ParseState) -> &'static str {
+    match s {
+        ParseState::Complete => "complete",
+        ParseState::Partial => "partial",
+        ParseState::Unknown => "unknown",
+        ParseState::Excluded => "excluded",
+        ParseState::Quarantined => "quarantined",
+        ParseState::Failed => "failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+    use tv_domain::hash::ContentHash;
+    use tv_domain::raw::{ParseState, ProvenanceCoordinate, RawPayload, RawRecordEnvelope};
+
+    #[test]
+    fn init_status_empty() {
+        let dir = tempdir().unwrap();
+        let v = Vault::init(dir.path()).unwrap();
+        let s = v.status().unwrap();
+        assert_eq!(s.raw_records, 0);
+        assert_eq!(s.schema_user_version, SCHEMA_USER_VERSION);
+    }
+
+    #[test]
+    fn batch_idempotent() {
+        let dir = tempdir().unwrap();
+        let mut v = Vault::init(dir.path()).unwrap();
+        let inst = tv_domain::source::make_installation(vec![dir.path().to_path_buf()]);
+        v.upsert_installation(&inst).unwrap();
+        let src = SourceObject {
+            id: "src1".into(),
+            installation_id: inst.id.clone(),
+            provider: "reference".into(),
+            kind: tv_domain::source::SourceKind::JsonlFile,
+            path: dir.path().join("a.jsonl"),
+            portable_path: "a.jsonl".into(),
+            schema_fingerprint: Some("fp1".into()),
+            generation: 1,
+            size_bytes: Some(10),
+            mtime_ms: None,
+        };
+        v.upsert_source(&src).unwrap();
+        let run = v.begin_run("{}").unwrap();
+        let bytes = br#"{"type":"message","id":"1"}"#;
+        let hash = ContentHash::sha256_bytes(bytes);
+        let rec = RawRecordEnvelope {
+            content_hash: hash.clone(),
+            payload: RawPayload::inline_utf8(bytes),
+            native_type: "message".into(),
+            observed_at: now_utc().to_rfc3339(),
+            coordinate: ProvenanceCoordinate {
+                installation_id: inst.id.clone(),
+                source_id: src.id.clone(),
+                coordinate: "byte:0-24".into(),
+                snapshot_id: None,
+                native_id: Some("1".into()),
+                schema_fingerprint: Some("fp1".into()),
+                parser_version: "0.1.0".into(),
+                ingest_run_id: run.clone(),
+            },
+            parse_state: ParseState::Complete,
+            parse_reason: None,
+            native_json: Some(serde_json::from_slice(bytes).unwrap()),
+        };
+        let before = SourceCursor::start();
+        let after = SourceCursor {
+            position: "24".into(),
+            generation: 1,
+            content_fingerprint: Some(hash.hex.clone()),
+        };
+        let s1 = v
+            .commit_batch(&run, &src.id, 0, &before, &after, std::slice::from_ref(&rec), &[], 1024)
+            .unwrap();
+        assert_eq!(s1.inserted, 1);
+        let s2 = v
+            .commit_batch(&run, &src.id, 1, &after, &after, &[rec], &[], 1024)
+            .unwrap();
+        assert_eq!(s2.previously_seen, 1);
+        assert_eq!(s2.inserted, 0);
+        let st = v.status().unwrap();
+        assert_eq!(st.raw_records, 1);
+    }
+}

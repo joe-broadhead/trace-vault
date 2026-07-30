@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+.DS_Store
+*.swp
+.vault-test/
+/.trace-vault/
+/tmp/

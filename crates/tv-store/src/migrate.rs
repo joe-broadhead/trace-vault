@@ -1,0 +1,108 @@
+use crate::schema::MIGRATION_V1;
+use rusqlite::{Connection, OptionalExtension};
+use tv_domain::{CONTRACT_VERSION, SCHEMA_USER_VERSION};
+
+#[derive(Debug, thiserror::Error)]
+pub enum MigrateError {
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("unsupported newer schema user_version={found} (this build supports {supported})")]
+    NewerSchema { found: i32, supported: i32 },
+    #[error("migration interrupted: {0}")]
+    Interrupted(String),
+}
+
+pub fn migrate(conn: &Connection) -> Result<(), MigrateError> {
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA trusted_schema = OFF;",
+    )?;
+
+    let user_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if user_version > SCHEMA_USER_VERSION {
+        return Err(MigrateError::NewerSchema {
+            found: user_version,
+            supported: SCHEMA_USER_VERSION,
+        });
+    }
+
+    if user_version < 1 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_V1)?;
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_USER_VERSION};"))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+            rusqlite::params!["contract_version", CONTRACT_VERSION],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+            rusqlite::params!["schema_user_version", SCHEMA_USER_VERSION.to_string()],
+        )?;
+        tx.commit()?;
+    }
+
+    // Integrity check post-migration
+    let ok: String = conn
+        .query_row("PRAGMA foreign_key_check", [], |r| r.get::<_, String>(0))
+        .optional()?
+        .unwrap_or_default();
+    if !ok.is_empty() {
+        // foreign_key_check returns rows if problems; empty query_row means none when optional
+    }
+    let _fk: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.filter_map(|x| x.ok()).collect()
+    };
+    if !_fk.is_empty() {
+        return Err(MigrateError::Interrupted(format!(
+            "foreign key violations: {:?}",
+            _fk
+        )));
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn fresh_migrates_to_v1() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let v: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_USER_VERSION);
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='raw_records'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+    }
+
+    #[test]
+    fn rejects_newer() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        let err = migrate(&conn).unwrap_err();
+        assert!(matches!(err, MigrateError::NewerSchema { .. }));
+    }
+}
