@@ -8,12 +8,12 @@
 | Field | Value |
 |-------|--------|
 | Version | `0.1.0-rc.1` |
-| Git SHA | _(filled on commit that lands M5)_ |
+| Git SHA | `10dd909b2258fb09b024cef55eae194935cead8a` (M5 landing commit; re-stamp after optional tag) |
 | Tag | `v0.1.0-rc.1` (optional private tag; Joseph only) |
 | Artifact dir | `dist/trace-vault-0.1.0-rc.1/` |
 | Built by | `./scripts/release-candidate.sh` |
 | Local RC archive (aarch64-apple-darwin) | `dist/trace-vault-0.1.0-rc.1-aarch64-apple-darwin.tar.gz` |
-| Local archive SHA-256 | `1165bc4ddb01b7c6f2ab2e8156ae7860bce1d4ac0a5f907fdb83d8341f6f327a` (pre-commit dirty tree; re-run after clean tag) |
+| Local archive SHA-256 (pre-freeze dirty tree) | `1165bc4ddb01b7c6f2ab2e8156ae7860bce1d4ac0a5f907fdb83d8341f6f327a` — re-run script on clean checkout for final publish evidence |
 
 ## Evidence checklist
 
