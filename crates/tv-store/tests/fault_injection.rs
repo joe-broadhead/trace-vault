@@ -179,11 +179,28 @@ fn backup_restore_roundtrip() {
     let restored = tempdir().unwrap();
     let v = Vault::init(dir.path()).unwrap();
     v.set_config("theme", "dark").unwrap();
+    // create a blob file and ensure restore brings it back
+    let blobs = dir.path().join("blobs").join("ab");
+    fs::create_dir_all(&blobs).unwrap();
+    fs::write(blobs.join("abblobhash"), b"blob-bytes").unwrap();
     let rep = v.backup_to(bak.path()).unwrap();
     assert!(rep.path.exists());
+    assert!(
+        bak.path().join(format!("blobs-{}", rep.backup_id)).exists(),
+        "backup must copy blobs sibling"
+    );
     let path = v.restore_from(&rep.path, restored.path()).unwrap();
     let v2 = Vault::open(&path).unwrap();
     assert_eq!(v2.get_config("theme").unwrap().as_deref(), Some("dark"));
+    assert!(
+        restored
+            .path()
+            .join("blobs")
+            .join("ab")
+            .join("abblobhash")
+            .exists(),
+        "restore must reattach blobs"
+    );
 }
 
 #[test]
@@ -213,6 +230,18 @@ fn encryption_roundtrip_and_permissions() {
     };
     let ct = encrypt_blob(&key, b"payload").unwrap();
     assert_eq!(decrypt_blob(&key, &ct).unwrap(), b"payload");
+    // Encryption must be on the blob write path when enabled (not only a free function).
+    let big = vec![b'x'; 4096];
+    let hash = v.put_blob(&big, false).unwrap();
+    let on_disk = dir
+        .path()
+        .join("blobs")
+        .join(&hash.hex[..2])
+        .join(&hash.hex);
+    let stored = fs::read(&on_disk).unwrap();
+    assert_ne!(stored, big, "encrypted blob must not equal plaintext");
+    assert!(stored.starts_with(b"TV01"), "encrypted blob magic");
+    assert_eq!(decrypt_blob(&key, &stored).unwrap(), big);
 }
 
 #[test]

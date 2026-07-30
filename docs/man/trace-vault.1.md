@@ -12,7 +12,7 @@
 
 ## Commands
 
-init, config, discover, ingest, status, verify, doctor, rebuild, search, sessions, session, lineage, repositories, files, usage, export, backup, restore, gc, retention, adapters, conformance, completions
+init, config, discover, ingest, status, verify, doctor, rebuild, search, sessions, session, lineage, repositories, files, usage, export, backup, restore, gc, retention, adapters, conformance, completions, support-bundle, encrypt-key, delete, tombstones
 
 ## Exit codes
 

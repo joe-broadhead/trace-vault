@@ -5,6 +5,7 @@ use tv_domain::source::{
     make_installation, path_portable, DiscoveryDecision, DiscoveryResult, Installation, SourceKind,
     SourceObject,
 };
+use tv_store::{confine_path, is_hostile_path};
 use walkdir::WalkDir;
 
 pub struct DiscoveryReport {
@@ -16,6 +17,7 @@ pub fn discover_sources(cfg: &IngestConfig) -> DiscoveryReport {
     let installation = make_installation(cfg.roots.clone());
     let mut results = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
+    let allowed_roots: Vec<PathBuf> = cfg.roots.clone();
 
     for root in &cfg.roots {
         if !root.exists() {
@@ -30,6 +32,24 @@ pub fn discover_sources(cfg: &IngestConfig) -> DiscoveryReport {
             let Ok(entry) = entry else { continue };
             let path = entry.path();
             if !path.is_file() {
+                continue;
+            }
+            let path_s = path.to_string_lossy();
+            if is_hostile_path(&path_s) {
+                results.push(DiscoveryResult {
+                    source: None,
+                    decision: DiscoveryDecision::Rejected,
+                    reason: format!("hostile path rejected: {}", path.display()),
+                });
+                continue;
+            }
+            // Confinement: discovered files must stay under configured roots.
+            if confine_path(path, &allowed_roots).is_err() {
+                results.push(DiscoveryResult {
+                    source: None,
+                    decision: DiscoveryDecision::Rejected,
+                    reason: format!("path escapes configured roots: {}", path.display()),
+                });
                 continue;
             }
             let canon = path.to_path_buf();

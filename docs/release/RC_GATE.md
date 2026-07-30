@@ -71,10 +71,16 @@
 ## Residual honesty (known before public)
 
 - Redaction is heuristic; not a perfect secret scanner.
+- Optional encryption covers **oversized blobs on disk** after `encrypt-key`; small inline SQLite rows/FTS stay plaintext.
 - Windows is secondary; primary qualification is macOS + Linux.
-- No multi-day soak evidence yet.
-- No signed release artifacts (cosign) for rc.1.
+- No multi-day soak / dogfood evidence yet (operator-owned).
+- No signed release artifacts (cosign/GPG) for rc.1 — checksums + SBOM only.
+- No cargo-fuzz / mutation CI gate; property identity tests only.
+- Branch protection / independent security review are human gates (JOE-1447, GitHub settings).
+- Per-provider docs are matrix + authoring guide (not full operator guide per provider).
+- Conformance suite is deep for pi/claude-code/startrace/reference; other providers are fixture-backed + registry-listed.
 - Repo must stay **private** until Joseph approves and flips visibility manually.
+- Audit correction commit (post M5 landing) wires blob encryption, blob restore, discovery path confinement, cargo-deny CI, and reopens overclaimed Linear issues.
 
 ## Joseph decision
 

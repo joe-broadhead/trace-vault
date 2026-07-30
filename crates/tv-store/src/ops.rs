@@ -61,6 +61,21 @@ impl Vault {
         fs::create_dir_all(dest_root)?;
         let dest_db = dest_root.join("vault.sqlite3");
         fs::copy(backup_sqlite, &dest_db)?;
+        // If this was produced by backup_to, also restore the sibling blobs-{id}/ tree.
+        // Naming: vault-backup-{id}.sqlite3 + blobs-{id}/
+        if let Some(name) = backup_sqlite.file_name().and_then(|s| s.to_str()) {
+            if let Some(id) = name
+                .strip_prefix("vault-backup-")
+                .and_then(|s| s.strip_suffix(".sqlite3"))
+            {
+                if let Some(parent) = backup_sqlite.parent() {
+                    let blobs_src = parent.join(format!("blobs-{id}"));
+                    if blobs_src.is_dir() {
+                        copy_dir(&blobs_src, &dest_root.join("blobs"))?;
+                    }
+                }
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

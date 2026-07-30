@@ -33,7 +33,10 @@ smoke:
     cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault verify
     cargo run --locked -p tv-cli -- conformance
 
-ci: fmt-check clippy test smoke
+deny:
+    cargo deny check licenses bans sources
+
+ci: fmt-check clippy test smoke deny
 
 
 # Private RC artifacts (never changes GitHub visibility)

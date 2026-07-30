@@ -37,6 +37,11 @@ jobs:
           cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault rebuild
       - name: sbom generate
         run: python3 scripts/generate-sbom.py > /tmp/sbom.json && test -s /tmp/sbom.json
+      - name: cargo-deny (licenses/advisories)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses bans sources
+          arguments: --all-features
 
   # Optional second OS for package matrix
   macos:

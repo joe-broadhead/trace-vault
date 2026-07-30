@@ -30,13 +30,18 @@
 - Redaction is best-effort, not perfect secret detection
 - Keys must not be committed; loss of key = loss of encrypted blobs
 - Native stores remain outside vault deletion scope
+- Optional encryption covers **blob files on disk** after `encrypt-key`; small inline `payload_json` / FTS / metadata in SQLite remain plaintext
+- No cosign/GPG signatures on RC artifacts yet; multi-day soak is operator-owned
+- Fuzz/mutation testing is not a release gate in v0.1.0-rc.1 (property identity tests only)
 
 ## Mapped controls
 | Claim | Implementation |
 |-------|----------------|
 | No source mutation | read-only open + SQLite backup API |
 | Private defaults | 0700 vault, 0600 DB |
+| Path confinement | discover rejects hostile paths and escapes of configured roots |
 | No raw in logs/FTS | redaction + audit policy |
-| Optional encryption | `encrypt-key`, AES-256-GCM |
+| Optional encryption | `encrypt-key` → AES-256-GCM for oversized blobs on write path |
 | Provenance deletion | `delete --raw-record-id` + tombstones |
-| Recovery | backup/restore/rebuild + verify |
+| Recovery | backup/restore (sqlite + sibling blobs-*) / rebuild + verify |
+| License allowlist | `deny.toml` + CI `cargo deny` |

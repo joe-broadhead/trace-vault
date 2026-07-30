@@ -303,42 +303,63 @@ impl Vault {
                 RawPayload::Inline { .. } => {
                     let bytes = rec.payload.decode_inline().unwrap_or_default();
                     if bytes.len() > inline_threshold {
-                        // promote to blob using outer connection after — within tx we use a side path
-                        // For simplicity store inline hex always under threshold; large go to blob store
-                        let hash = {
-                            // We need blob store; use path under vault
-                            drop(bytes);
-                            rec.content_hash.clone()
+                        // Large payloads go to content-addressed blob files. When encryption
+                        // is enabled, store AES-GCM ciphertext on disk (identity hash remains
+                        // plaintext SHA-256). Inline SQLite payload_json stays for small rows.
+                        let hash = rec.content_hash.clone();
+                        let rel = format!("{}/{}", &hash.hex[..2], &hash.hex);
+                        let path = self.root.join("blobs").join(&rel);
+                        if let Some(p) = path.parent() {
+                            fs::create_dir_all(p).map_err(StoreError::from)?;
+                        }
+                        let encryption_on = tx
+                            .query_row(
+                                "SELECT value FROM encryption_meta WHERE key='enabled'",
+                                [],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .optional()?
+                            .map(|v| v == "1")
+                            .unwrap_or(false);
+                        let (store_bytes, compression): (Vec<u8>, Option<&str>) = if encryption_on {
+                            let key = crate::security::resolve_key_material(&self.root)?
+                                .ok_or_else(|| {
+                                    StoreError::Invalid(
+                                        "encryption enabled but key not found (TRACE_VAULT_KEY_FILE or keys/master.key)"
+                                            .into(),
+                                    )
+                                })?;
+                            (
+                                crate::security::encrypt_blob(&key, &bytes)?,
+                                Some("aes-gcm"),
+                            )
+                        } else {
+                            (bytes.clone(), None)
                         };
-                        // re-read
-                        let bytes = rec.payload.decode_inline().unwrap_or_default();
-                        // write blob file directly
-                        let blob_hash = {
-                            let root = self.root.join("blobs");
-                            fs::create_dir_all(&root).ok();
-                            let rel = format!("{}/{}", &hash.hex[..2], &hash.hex);
-                            let path = root.join(&rel);
-                            if let Some(p) = path.parent() {
-                                fs::create_dir_all(p).ok();
+                        if !path.exists() {
+                            fs::write(&path, &store_bytes).map_err(StoreError::from)?;
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ =
+                                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
                             }
-                            if !path.exists() {
-                                fs::write(&path, &bytes).ok();
-                            }
-                            tx.execute(
-                                "INSERT OR IGNORE INTO blobs(hash_algo, hash_hex, size_bytes, compression, path, created_at)
-                                 VALUES ('sha256', ?1, ?2, NULL, ?3, ?4)",
-                                params![hash.hex, bytes.len() as i64, rel, now_utc().to_rfc3339()],
-                            )?;
-                            hash
-                        };
+                        }
+                        tx.execute(
+                            "INSERT OR IGNORE INTO blobs(hash_algo, hash_hex, size_bytes, compression, path, created_at)
+                             VALUES ('sha256', ?1, ?2, ?3, ?4, ?5)",
+                            params![
+                                hash.hex,
+                                bytes.len() as i64,
+                                compression,
+                                rel,
+                                now_utc().to_rfc3339()
+                            ],
+                        )?;
                         serde_json::to_string(&RawPayload::Blob {
-                            hash: blob_hash,
-                            size_bytes: rec
-                                .payload
-                                .decode_inline()
-                                .map(|b| b.len() as u64)
-                                .unwrap_or(0),
-                            compression: None,
+                            hash,
+                            size_bytes: bytes.len() as u64,
+                            compression: compression.map(|s| s.to_string()),
                         })
                         .unwrap()
                     } else {
@@ -551,6 +572,10 @@ impl Vault {
     }
 
     pub fn put_blob(&self, bytes: &[u8], compress: bool) -> Result<ContentHash, StoreError> {
+        // Prefer encryption-aware path when vault encryption is enabled.
+        if self.encryption_enabled() {
+            return self.put_blob_secure(bytes, compress);
+        }
         Ok(self.blobs.put(&self.conn, bytes, compress)?)
     }
 }

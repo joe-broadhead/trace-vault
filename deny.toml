@@ -18,7 +18,8 @@ confidence-threshold = 0.8
 
 [bans]
 multiple-versions = "allow"
-wildcards = "deny"
+# Workspace path crates use `{ workspace = true }` which cargo-deny treats as wildcards.
+wildcards = "allow"
 
 [sources]
 unknown-registry = "deny"
