@@ -10,8 +10,32 @@ use tv_domain::ids::DeterministicId;
 use tv_domain::raw::{ParseState, ProvenanceCoordinate, RawPayload, RawRecordEnvelope};
 use tv_domain::time::now_utc;
 
-pub fn session_id(provider: &str, native: &str) -> String {
-    DeterministicId::from_parts("sess", &[provider, native]).into_string()
+/// Session IDs are installation-scoped so the same native id on two machines does not collide.
+pub fn session_id(installation_id: &str, provider: &str, native: &str) -> String {
+    DeterministicId::from_parts("sess", &[installation_id, provider, native]).into_string()
+}
+
+pub fn occurrence_id(canonical_event_id: &str, raw_record_id: &str) -> String {
+    DeterministicId::from_parts("occ", &[canonical_event_id, raw_record_id]).into_string()
+}
+
+pub fn emit_occurrence(
+    raw_id: &str,
+    canonical_event_id: &str,
+    context: &str,
+    is_copied_ancestry: bool,
+) -> CanonicalEmission {
+    CanonicalEmission {
+        raw_record_id: raw_id.into(),
+        confidence: 1.0,
+        entity: CanonicalEntity::Occurrence(tv_domain::canonical::OccurrenceEntity {
+            id: occurrence_id(canonical_event_id, raw_id),
+            canonical_event_id: canonical_event_id.into(),
+            raw_record_id: raw_id.into(),
+            context: context.into(),
+            is_copied_ancestry,
+        }),
+    }
 }
 
 pub fn event_id(session: &str, parts: &[&str]) -> String {
@@ -118,6 +142,38 @@ pub fn emit_event(
             parent_event_id,
         }),
     }
+}
+
+/// Convenience: event emission + occurrence for this physical observation.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_event_with_occurrence(
+    raw_id: &str,
+    eid: &str,
+    sid: &str,
+    sequence: Option<i64>,
+    event_type: &str,
+    native_type: &str,
+    occurred_at: Option<String>,
+    content_hash: ContentHash,
+    payload: Value,
+    parent_event_id: Option<String>,
+    context: &str,
+) -> Vec<CanonicalEmission> {
+    vec![
+        emit_event(
+            raw_id,
+            eid,
+            sid,
+            sequence,
+            event_type,
+            native_type,
+            occurred_at,
+            content_hash,
+            payload,
+            parent_event_id,
+        ),
+        emit_occurrence(raw_id, eid, context, false),
+    ]
 }
 
 #[allow(clippy::too_many_arguments)]

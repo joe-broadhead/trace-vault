@@ -2,20 +2,21 @@
 
 All notable changes to this project are documented in this file.
 
-## [0.1.0-rc.1] — 2026-07-30
+## [0.1.0-alpha.2] — 2026-07-30
 
-### Added
-- M1: lossless core — SQLite store, raw evidence, cursors, adapter SDK, reference adapters
-- M2: eight provider adapters (Pi, Claude Code, Codex, Grok, OpenCode, Hermes, OpenClaw, StarTrace)
-- M3: turns, branches, correlations, FTS5 search, export/backup/restore, full operator CLI
-- M4: AES-GCM optional encryption, tombstones, support bundles, fault/scale tests, threat model
-- M5: release-candidate packaging, SBOM/checksum scripts, governance docs, RC gate evidence
-
-### Security
-- Private filesystem defaults (0700/0600)
-- Redacted search and support bundles
-- Provenance-scoped deletion with tombstones
+### Fixed (external audit remediation)
+- Ingest cursor no longer advances past a failed batch (silent-loss path)
+- StarTrace adapter rewritten for binary schema + domain-separated hash + per-session cursor
+- Deletion redacts vault content and blocks FTS resurrection after rebuild
+- Expanded `verify` (integrity_check, raw/blob checks, tombstone search leaks)
+- Installation-scoped session IDs; tool call/result merge; auto-occurrences
+- Version/docs demoted from false RC to **alpha**; release gates reopened
 
 ### Notes
-- Repository remains **private** until explicit human publication.
+- Repository remains **private**. Not public-release-ready.
 - Dual license Apache-2.0 OR MIT.
+
+## [0.1.0-rc.1] — 2026-07-30 (superseded / rejected)
+
+Prior candidate rejected by audit; kept for history only.
+

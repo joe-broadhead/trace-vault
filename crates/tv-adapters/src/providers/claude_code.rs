@@ -63,7 +63,7 @@ impl Adapter for ClaudeCodeAdapter {
                     .get("sessionId")
                     .and_then(|x| x.as_str())
                     .unwrap_or("default");
-                let sid = session_id(provider, sess);
+                let sid = session_id(&ctx.installation_id, provider, sess);
                 let mut emissions = vec![emit_session(
                     "",
                     provider,

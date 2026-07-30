@@ -76,7 +76,7 @@ impl Adapter for CodexAdapter {
                     // Keep per-file session via content hash seed when unknown
                     "default"
                 };
-                let sid = session_id(provider, sess);
+                let sid = session_id(&ctx.installation_id, provider, sess);
                 let mut emissions = vec![emit_session(
                     "",
                     provider,

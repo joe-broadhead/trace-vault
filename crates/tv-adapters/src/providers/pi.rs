@@ -60,7 +60,7 @@ impl Adapter for PiAdapter {
                     .or_else(|| v.get("id").filter(|_| ty == "session"))
                     .and_then(|x| x.as_str())
                     .unwrap_or("default");
-                let sid = session_id(provider, sess_native);
+                let sid = session_id(&ctx.installation_id, provider, sess_native);
                 let mut emissions = vec![emit_session(
                     "",
                     provider,

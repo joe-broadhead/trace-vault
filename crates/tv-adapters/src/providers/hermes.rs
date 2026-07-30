@@ -134,13 +134,13 @@ impl Adapter for HermesAdapter {
                     fp.clone(),
                     self.parser_version(),
                 );
-                let sid = session_id("hermes", &id);
+                let sid = session_id(&ctx.installation_id, "hermes", &id);
                 ems.push(emit_session(
                     &raw_id,
                     "hermes",
                     &sid,
                     Some(id),
-                    parent.map(|p| session_id("hermes", &p)),
+                    parent.map(|p| session_id(&ctx.installation_id, "hermes", &p)),
                     payload,
                 ));
                 raws.push(env);
@@ -206,7 +206,7 @@ impl Adapter for HermesAdapter {
                     fp.clone(),
                     self.parser_version(),
                 );
-                let sid = session_id("hermes", &sess);
+                let sid = session_id(&ctx.installation_id, "hermes", &sess);
                 ems.push(emit_session(
                     &raw_id,
                     "hermes",

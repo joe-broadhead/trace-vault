@@ -76,6 +76,8 @@ pub enum RunState {
     Pending,
     Running,
     Completed,
+    /// At least one source succeeded and at least one failed without silent skip.
+    CompletedWithErrors,
     Failed,
     Canceled,
 }

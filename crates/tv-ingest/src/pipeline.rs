@@ -46,6 +46,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
     let mut total = IngestStats::default();
     let mut errors = Vec::new();
     let mut sources_processed = 0usize;
+    let mut sources_failed = 0usize;
 
     let included: Vec<_> = report
         .results
@@ -54,9 +55,10 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         .filter_map(|r| r.source)
         .collect();
 
-    for mut src in included {
+    'sources: for mut src in included {
         if let Err(e) = vault.upsert_source(&src) {
             errors.push(e.to_string());
+            sources_failed += 1;
             if cfg.fail_fast {
                 break;
             }
@@ -72,11 +74,14 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                     registry::get("reference-sqlite").unwrap()
                 } else {
                     errors.push(format!("no adapter for provider {}", src.provider));
+                    sources_failed += 1;
                     continue;
                 }
             }
         };
 
+        // Always load last *committed* cursor from the vault. Never advance past
+        // a failed batch (silent-loss fix).
         let mut cursor = if cfg.force_rescan {
             SourceCursor::start()
         } else {
@@ -108,6 +113,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 }
                 Err(e) => {
                     errors.push(format!("fingerprint {}: {e}", src.path.display()));
+                    sources_failed += 1;
                     continue;
                 }
             }
@@ -119,6 +125,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 Ok(p) => Some(p),
                 Err(e) => {
                     errors.push(format!("snapshot {}: {e}", src.path.display()));
+                    sources_failed += 1;
                     if cfg.fail_fast {
                         break;
                     }
@@ -150,14 +157,18 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         }
 
         let mut batch_index = 0u32;
+        let mut source_error = false;
         match src.kind {
             SourceKind::JsonlFile => {
-                let mut reader = JsonlReader::open(read_path, &cursor, cfg.max_record_bytes)
-                    .map_err(|e| e.to_string())?;
+                // Re-open reader from committed cursor on every successful batch.
+                // On failure: stop this source (do not skip ahead).
                 loop {
+                    let mut reader = JsonlReader::open(read_path, &cursor, cfg.max_record_bytes)
+                        .map_err(|e| e.to_string())?;
                     let mut records = Vec::new();
                     let mut emissions = Vec::new();
                     let before = cursor.clone();
+                    let mut proposed = before.clone();
                     for _ in 0..cfg.batch_size {
                         match reader.next_record() {
                             Ok(Some(rec)) => {
@@ -182,10 +193,12 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                                         records.push(raw);
                                     }
                                 }
+                                proposed.position = reader.position().to_string();
                             }
                             Ok(None) => break,
                             Err(e) => {
                                 errors.push(e.to_string());
+                                source_error = true;
                                 break;
                             }
                         }
@@ -193,26 +206,32 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                     if records.is_empty() {
                         break;
                     }
-                    cursor.position = reader.position().to_string();
                     match vault.commit_batch(
                         &run_id,
                         &src.id,
                         batch_index,
                         &before,
-                        &cursor,
+                        &proposed,
                         &records,
                         &emissions,
                         cfg.inline_threshold,
                     ) {
-                        Ok(s) => total.merge(&s),
+                        Ok(s) => {
+                            total.merge(&s);
+                            // Only advance after successful commit.
+                            cursor = proposed;
+                            batch_index += 1;
+                        }
                         Err(e) => {
-                            errors.push(e.to_string());
-                            if cfg.fail_fast {
-                                break;
-                            }
+                            errors.push(format!(
+                                "source {} batch {} failed (cursor stays at {}): {e}",
+                                src.id, batch_index, before.position
+                            ));
+                            source_error = true;
+                            // Do NOT advance cursor; stop this source so range is replayable.
+                            break;
                         }
                     }
-                    batch_index += 1;
                 }
             }
             SourceKind::SqliteDb => {
@@ -220,7 +239,8 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                     match adapter.read_sqlite_batch(&ctx, &cursor, cfg.batch_size) {
                         Ok((raws, ems, new_cursor)) => {
                             if raws.is_empty() {
-                                cursor = new_cursor;
+                                // EOF — only adopt cursor if adapter reports same or advanced
+                                // committed position with no unpaid work.
                                 break;
                             }
                             match vault.commit_batch(
@@ -233,24 +253,30 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                                 &ems,
                                 cfg.inline_threshold,
                             ) {
-                                Ok(s) => total.merge(&s),
+                                Ok(s) => {
+                                    total.merge(&s);
+                                    cursor = new_cursor;
+                                    batch_index += 1;
+                                }
                                 Err(e) => {
-                                    errors.push(e.to_string());
-                                    if cfg.fail_fast {
-                                        break;
-                                    }
+                                    errors.push(format!(
+                                        "source {} batch {} failed (cursor stays at {}): {e}",
+                                        src.id, batch_index, cursor.position
+                                    ));
+                                    source_error = true;
+                                    // Do NOT assign cursor = new_cursor on failure.
+                                    break;
                                 }
                             }
-                            cursor = new_cursor;
-                            batch_index += 1;
-                            // safety cap
                             if batch_index > 10_000 {
                                 errors.push("sqlite batch safety cap reached".into());
+                                source_error = true;
                                 break;
                             }
                         }
                         Err(e) => {
                             errors.push(e.to_string());
+                            source_error = true;
                             break;
                         }
                     }
@@ -258,14 +284,25 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             }
             _ => {
                 errors.push(format!("unsupported kind {:?}", src.kind));
+                source_error = true;
             }
         }
 
+        if source_error {
+            sources_failed += 1;
+            if cfg.fail_fast {
+                break 'sources;
+            }
+            // Continue with other sources only — not later ranges of this source.
+            continue;
+        }
         sources_processed += 1;
     }
 
-    let state = if sources_processed == 0 && !errors.is_empty() {
+    let state = if sources_processed == 0 && (!errors.is_empty() || sources_failed > 0) {
         RunState::Failed
+    } else if sources_failed > 0 || !errors.is_empty() {
+        RunState::CompletedWithErrors
     } else {
         RunState::Completed
     };

@@ -82,7 +82,7 @@ impl Adapter for OpenClawAdapter {
                 } else {
                     "default"
                 };
-                let sid = session_id(provider, sess);
+                let sid = session_id(&ctx.installation_id, provider, sess);
                 let mut emissions = vec![emit_session(
                     "",
                     provider,
@@ -164,7 +164,7 @@ impl Adapter for OpenClawAdapter {
                     fp.clone(),
                     self.parser_version(),
                 );
-                let sid = session_id("openclaw", &sess);
+                let sid = session_id(&ctx.installation_id, "openclaw", &sess);
                 ems.push(emit_session(
                     &raw_id,
                     "openclaw",
@@ -221,7 +221,11 @@ impl Adapter for OpenClawAdapter {
                     fp.clone(),
                     self.parser_version(),
                 );
-                let sid = session_id("openclaw", parent.as_deref().unwrap_or(&id));
+                let sid = session_id(
+                    &ctx.installation_id,
+                    "openclaw",
+                    parent.as_deref().unwrap_or(&id),
+                );
                 ems.push(emit_session(
                     &raw_id,
                     "openclaw",

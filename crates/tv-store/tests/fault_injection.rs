@@ -100,6 +100,110 @@ fn crash_boundary_batch_idempotent() {
 }
 
 #[test]
+fn delete_by_provenance_redacts_and_blocks_search_resurrection() {
+    let dir = tempdir().unwrap();
+    let mut v = Vault::init(dir.path()).unwrap();
+    let inst = tv_domain::source::make_installation(vec![dir.path().to_path_buf()]);
+    v.upsert_installation(&inst).unwrap();
+    let src = SourceObject {
+        id: "src_del".into(),
+        installation_id: inst.id.clone(),
+        provider: "reference".into(),
+        kind: SourceKind::JsonlFile,
+        path: dir.path().join("b.jsonl"),
+        portable_path: "b.jsonl".into(),
+        schema_fingerprint: None,
+        generation: 1,
+        size_bytes: None,
+        mtime_ms: None,
+    };
+    v.upsert_source(&src).unwrap();
+    let run = v.begin_run("{}").unwrap();
+    let secret = br#"{"type":"x","api_key":"SUPERSECRET_DELETE_ME"}"#;
+    let hash = ContentHash::sha256_bytes(secret);
+    let rec = RawRecordEnvelope {
+        content_hash: hash.clone(),
+        payload: RawPayload::inline_utf8(secret),
+        native_type: "x".into(),
+        observed_at: now_utc().to_rfc3339(),
+        coordinate: ProvenanceCoordinate {
+            installation_id: inst.id.clone(),
+            source_id: src.id.clone(),
+            coordinate: "byte:0-40".into(),
+            snapshot_id: None,
+            native_id: None,
+            schema_fingerprint: None,
+            parser_version: "0.1.0".into(),
+            ingest_run_id: run.clone(),
+        },
+        parse_state: ParseState::Complete,
+        parse_reason: None,
+        native_json: Some(serde_json::json!({"api_key":"SUPERSECRET_DELETE_ME"})),
+    };
+    let after = SourceCursor {
+        position: "40".into(),
+        generation: 1,
+        content_fingerprint: None,
+    };
+    v.commit_batch(
+        &run,
+        &src.id,
+        0,
+        &SourceCursor::start(),
+        &after,
+        std::slice::from_ref(&rec),
+        &[],
+        1024,
+    )
+    .unwrap();
+    let raw_id: String = v
+        .conn()
+        .query_row("SELECT id FROM raw_records LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    v.conn()
+        .execute(
+            "INSERT INTO sessions(id, provider, native_session_id, parent_session_id, started_at, ended_at, metadata_json, raw_record_id)
+             VALUES ('s_del','ref',NULL,NULL,NULL,NULL,'{}',?1)",
+            [&raw_id],
+        )
+        .unwrap();
+    v.conn()
+        .execute(
+            "INSERT INTO events(id, session_id, sequence, event_type, native_type, occurred_at,
+             content_hash_algo, content_hash_hex, payload_json, parent_event_id, raw_record_id)
+             VALUES ('e_del','s_del',0,'message','x',NULL,'sha256',?1,?2,NULL,?3)",
+            rusqlite::params![hash.hex, String::from_utf8_lossy(secret), raw_id],
+        )
+        .unwrap();
+    v.rebuild_derived().unwrap();
+    v.delete_by_provenance(&raw_id, false).unwrap();
+    let payload: String = v
+        .conn()
+        .query_row(
+            "SELECT payload_json FROM raw_records WHERE id=?1",
+            [&raw_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        payload.contains("redacted") || payload.contains("tombstoned"),
+        "payload should be redacted: {payload}"
+    );
+    assert!(!payload.contains("SUPERSECRET_DELETE_ME"));
+    v.rebuild_derived().unwrap();
+    let leaks: i64 = v
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM search_docs WHERE body_redacted LIKE '%SUPERSECRET%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(leaks, 0, "rebuild must not resurrect deleted secrets");
+    assert!(!v.list_tombstones().unwrap().is_empty());
+}
+
+#[test]
 fn delete_by_provenance_tombstones() {
     let dir = tempdir().unwrap();
     let mut v = Vault::init(dir.path()).unwrap();

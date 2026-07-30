@@ -1,8 +1,9 @@
 # trace-vault
 
-**v0.1.0-rc.1** — local-first, lossless master database of agent work traces.
+**v0.1.0-alpha.2** — local-first vault for agent work traces (private **alpha**).
 
-> **Release candidate (private).** Repository visibility stays private until Joseph manually publishes. No network listeners, telemetry, or cloud services.
+> **Not a public release candidate.** See [`docs/release/STATUS.md`](docs/release/STATUS.md).  
+> Repository visibility stays private. No network listeners, telemetry, or cloud services.
 
 ## One-sentence promise
 

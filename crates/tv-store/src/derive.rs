@@ -535,9 +535,18 @@ impl Vault {
         let c = self.conn();
         c.execute("DELETE FROM search_docs", [])?;
         c.execute("DELETE FROM search_fts", []).ok();
+        // Never index tombstoned / excluded raw evidence (anti-resurrection).
         let mut stmt = c.prepare(
             "SELECT e.id, e.session_id, e.event_type, e.native_type, e.payload_json
-             FROM events e",
+             FROM events e
+             JOIN raw_records r ON r.id = e.raw_record_id
+             WHERE r.parse_state NOT IN ('excluded')
+               AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
+               AND NOT EXISTS (
+                 SELECT 1 FROM tombstones t
+                 WHERE (t.entity_kind='raw_record' AND t.entity_id=r.id)
+                    OR (t.entity_kind='content_hash' AND t.entity_id=r.content_hash_hex)
+               )",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((

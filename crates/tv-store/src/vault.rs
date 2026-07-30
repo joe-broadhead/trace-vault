@@ -474,10 +474,21 @@ impl Vault {
                     )?;
                 }
                 tv_domain::canonical::CanonicalEntity::ToolExecution(t) => {
+                    // Merge call/result halves instead of discarding the second INSERT.
                     tx.execute(
-                        "INSERT OR IGNORE INTO tool_executions(id, session_id, call_event_id, result_event_id,
+                        "INSERT INTO tool_executions(id, session_id, call_event_id, result_event_id,
                          tool_name, status, metadata_json, raw_record_id)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                         ON CONFLICT(id) DO UPDATE SET
+                           call_event_id=COALESCE(excluded.call_event_id, tool_executions.call_event_id),
+                           result_event_id=COALESCE(excluded.result_event_id, tool_executions.result_event_id),
+                           tool_name=COALESCE(excluded.tool_name, tool_executions.tool_name),
+                           status=CASE
+                             WHEN excluded.status != '' AND excluded.status != 'unknown'
+                               THEN excluded.status ELSE tool_executions.status END,
+                           metadata_json=CASE
+                             WHEN length(excluded.metadata_json) > length(tool_executions.metadata_json)
+                               THEN excluded.metadata_json ELSE tool_executions.metadata_json END",
                         params![
                             t.id,
                             t.session_id,
@@ -503,6 +514,73 @@ impl Vault {
                         ],
                     )?;
                 }
+            }
+            // Auto-occurrence for every event emission (physical observation of identity).
+            if let tv_domain::canonical::CanonicalEntity::Event(e) = &em.entity {
+                let occ_id =
+                    tv_domain::ids::DeterministicId::from_parts("occ", &[&e.id, &em.raw_record_id])
+                        .into_string();
+                // Detect copied ancestry: same event id already has another occurrence.
+                let prior: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM occurrences WHERE canonical_event_id=?1",
+                        [&e.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                tx.execute(
+                    "INSERT OR IGNORE INTO occurrences(id, canonical_event_id, raw_record_id, context, is_copied_ancestry)
+                     VALUES (?1,?2,?3,?4,?5)",
+                    params![
+                        occ_id,
+                        e.id,
+                        em.raw_record_id,
+                        "auto_event_observation",
+                        (prior > 0) as i64
+                    ],
+                )?;
+            }
+        }
+
+        // Enforce tombstones: never re-activate content that was provenance-deleted.
+        for rec in records {
+            let raw_id = tv_domain::ids::raw_record_id(
+                &rec.coordinate.installation_id,
+                &rec.coordinate.source_id,
+                &rec.coordinate.coordinate,
+                &rec.content_hash,
+            )
+            .into_string();
+            let tomb: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM tombstones WHERE
+                       (entity_kind='raw_record' AND entity_id=?1)
+                       OR (entity_kind='content_hash' AND entity_id=?2)",
+                    params![raw_id, rec.content_hash.hex],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if tomb > 0 {
+                tx.execute(
+                    "UPDATE raw_records SET parse_state='excluded', parse_reason='tombstone_anti_resurrection',
+                     payload_json='{\"redacted\":true}', native_json=NULL
+                     WHERE id=?1",
+                    params![raw_id],
+                )?;
+                // Remove any events/search that may have been just inserted for this raw.
+                tx.execute(
+                    "DELETE FROM search_fts WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
+                    params![raw_id],
+                )
+                .ok();
+                tx.execute(
+                    "DELETE FROM search_docs WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
+                    params![raw_id],
+                )?;
+                tx.execute(
+                    "UPDATE events SET payload_json='{\"redacted\":true,\"tombstoned\":true}' WHERE raw_record_id=?1",
+                    params![raw_id],
+                )?;
             }
         }
 

@@ -218,7 +218,7 @@ fn run_startrace_suite() -> ConformanceReport {
     cases.push(CaseResult {
         name: "schema_fingerprint".into(),
         ok: adapter.schema_fingerprint(&ctx).ok().as_deref()
-            == Some("startrace-journal-v1-event-v3"),
+            == Some("startrace-journal-v1-event-v3-binary"),
         detail: format!("{:?}", adapter.schema_fingerprint(&ctx)),
     });
     match adapter.read_sqlite_batch(&ctx, &SourceCursor::start(), 100) {
@@ -239,6 +239,13 @@ fn run_startrace_suite() -> ConformanceReport {
                 name: "abandoned_not_only_committed".into(),
                 ok: raws.iter().any(|r| r.native_type.contains("Abandoned")),
                 detail: "has abandoned attempt".into(),
+            });
+            cases.push(CaseResult {
+                name: "sequence_zero_retained".into(),
+                ok: raws
+                    .iter()
+                    .any(|r| r.coordinate.coordinate.contains(":seq:0")),
+                detail: "seq 0 present".into(),
             });
         }
         Err(e) => cases.push(CaseResult {

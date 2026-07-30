@@ -11,7 +11,7 @@ Generated from adapter capability manifests. Do not hand-edit provider lists wit
 | OpenCode | `opencode` | sqlite_db | opencode-sqlite-v1:* | 0.2.0 |
 | Hermes | `hermes` | sqlite_db | hermes-state-v1:schema=* | 0.2.0 |
 | OpenClaw | `openclaw` | sqlite_db, jsonl_file | openclaw-sqlite-v1, openclaw-jsonl-v3 | 0.2.0 |
-| StarTrace | `startrace` | sqlite_db | startrace-journal-v1-event-v3 | 0.2.0 |
+| StarTrace | `startrace` | sqlite_db | startrace-journal-v1-event-v3-binary | 0.3.0 |
 
 ## Conventional discovery roots
 

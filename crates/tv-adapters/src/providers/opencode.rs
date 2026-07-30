@@ -108,13 +108,13 @@ impl Adapter for OpenCodeAdapter {
                         fp.clone(),
                         self.parser_version(),
                     );
-                    let sid = session_id("opencode", &id);
+                    let sid = session_id(&ctx.installation_id, "opencode", &id);
                     ems.push(emit_session(
                         &raw_id,
                         "opencode",
                         &sid,
                         Some(id),
-                        parent.map(|p| session_id("opencode", &p)),
+                        parent.map(|p| session_id(&ctx.installation_id, "opencode", &p)),
                         payload,
                     ));
                     raws.push(env);
@@ -158,7 +158,7 @@ impl Adapter for OpenCodeAdapter {
                         fp.clone(),
                         self.parser_version(),
                     );
-                    let sid = session_id("opencode", &sess);
+                    let sid = session_id(&ctx.installation_id, "opencode", &sess);
                     ems.push(emit_session(
                         &raw_id,
                         "opencode",
@@ -227,7 +227,7 @@ impl Adapter for OpenCodeAdapter {
                         fp.clone(),
                         self.parser_version(),
                     );
-                    let sid = session_id("opencode", &agg);
+                    let sid = session_id(&ctx.installation_id, "opencode", &agg);
                     ems.push(emit_session(
                         &raw_id,
                         "opencode",

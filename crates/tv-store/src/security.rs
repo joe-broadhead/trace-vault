@@ -266,47 +266,62 @@ impl Vault {
         Ok(hash)
     }
 
-    /// Delete by provenance: tombstone raw + cascade soft-mark dependent canonical rows.
+    /// Delete by provenance: tombstone + redact content + strip search/derived surfaces.
+    /// Native source stores are never modified. Content cannot reappear after rebuild.
     pub fn delete_by_provenance(
         &self,
         raw_record_id: &str,
         dry_run: bool,
     ) -> Result<serde_json::Value, StoreError> {
-        let exists: Option<String> = self
+        let row: Option<(String, Option<String>)> = self
             .conn()
             .query_row(
-                "SELECT id FROM raw_records WHERE id=?1",
+                "SELECT id, content_hash_hex FROM raw_records WHERE id=?1",
                 [raw_record_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(StoreError::from)?;
-        if exists.is_none() {
+        let Some((_id, content_hash)) = row else {
             return Err(StoreError::NotFound(raw_record_id.into()));
-        }
+        };
         let events: i64 = self.conn().query_row(
             "SELECT COUNT(*) FROM events WHERE raw_record_id=?1",
             [raw_record_id],
             |r| r.get(0),
         )?;
-        let sessions: i64 = self.conn().query_row(
-            "SELECT COUNT(*) FROM sessions WHERE raw_record_id=?1",
+        let tools: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM tool_executions WHERE raw_record_id=?1",
+            [raw_record_id],
+            |r| r.get(0),
+        )?;
+        let edges: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM edges WHERE raw_record_id=?1",
+            [raw_record_id],
+            |r| r.get(0),
+        )?;
+        let occs: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM occurrences WHERE raw_record_id=?1",
             [raw_record_id],
             |r| r.get(0),
         )?;
         let plan = serde_json::json!({
             "raw_record_id": raw_record_id,
+            "content_hash": content_hash,
             "events_affected": events,
-            "sessions_affected": sessions,
+            "tools_affected": tools,
+            "edges_affected": edges,
+            "occurrences_affected": occs,
             "dry_run": dry_run,
-            "action": "tombstone_raw_and_exclude",
-            "note": "native source stores are never modified",
+            "action": "tombstone_redact_strip_search_anti_resurrection",
+            "note": "native source stores are never modified; vault content redacted",
         });
         if dry_run {
             return Ok(plan);
         }
+        let tx = self.conn().unchecked_transaction()?;
         let tid = DeterministicId::from_parts("tomb", &["raw", raw_record_id]).into_string();
-        self.conn().execute(
+        tx.execute(
             "INSERT OR REPLACE INTO tombstones(id, entity_kind, entity_id, reason, deleted_at, provenance_json)
              VALUES (?1,'raw_record',?2,'delete_by_provenance',?3,?4)",
             params![
@@ -316,22 +331,54 @@ impl Vault {
                 plan.to_string()
             ],
         )?;
-        self.conn().execute(
-            "UPDATE raw_records SET parse_state='excluded', parse_reason='tombstoned:delete_by_provenance' WHERE id=?1",
+        if let Some(ch) = &content_hash {
+            let th = DeterministicId::from_parts("tomb", &["hash", ch]).into_string();
+            tx.execute(
+                "INSERT OR REPLACE INTO tombstones(id, entity_kind, entity_id, reason, deleted_at, provenance_json)
+                 VALUES (?1,'content_hash',?2,'delete_by_provenance',?3,?4)",
+                params![th, ch, now_utc().to_rfc3339(), plan.to_string()],
+            )?;
+        }
+        // Redact sealed raw content (do not leave recoverable payload in vault).
+        tx.execute(
+            "UPDATE raw_records SET parse_state='excluded', parse_reason='tombstoned:delete_by_provenance',
+             payload_json='{\"redacted\":true,\"tombstoned\":true}', native_json=NULL WHERE id=?1",
             [raw_record_id],
         )?;
-        // remove from FTS if any events
-        self.conn().execute(
+        // Redact canonical event payloads tied to this raw.
+        tx.execute(
+            "UPDATE events SET payload_json='{\"redacted\":true,\"tombstoned\":true}' WHERE raw_record_id=?1",
+            [raw_record_id],
+        )?;
+        // Strip search surfaces.
+        tx.execute(
             "DELETE FROM search_fts WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
             [raw_record_id],
-        ).ok();
-        self.conn().execute(
+        )
+        .ok();
+        tx.execute(
             "DELETE FROM search_docs WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
             [raw_record_id],
         )?;
+        // Soft-drop derived rows that only exist for this raw.
+        tx.execute(
+            "DELETE FROM tool_executions WHERE raw_record_id=?1",
+            [raw_record_id],
+        )?;
+        tx.execute("DELETE FROM edges WHERE raw_record_id=?1", [raw_record_id])?;
+        tx.execute(
+            "DELETE FROM occurrences WHERE raw_record_id=?1",
+            [raw_record_id],
+        )?;
+        // Sessions keep structural shell but clear metadata if only this raw.
+        tx.execute(
+            "UPDATE sessions SET metadata_json='{\"tombstoned\":true}' WHERE raw_record_id=?1",
+            [raw_record_id],
+        )?;
+        tx.commit()?;
         self.audit(
             "delete_by_provenance",
-            serde_json::json!({"raw_record_id": raw_record_id, "events": events}),
+            serde_json::json!({"raw_record_id": raw_record_id, "events": events, "redacted": true}),
         )?;
         Ok(plan)
     }
