@@ -64,6 +64,15 @@ impl JsonlReader {
         if buf.len() > self.max_record_bytes {
             return Err(JsonlError::TooLarge(buf.len()));
         }
+        // Incomplete final line at EOF (no trailing newline): do NOT advance the
+        // cursor. Live writers commonly leave a partial JSON object mid-line; if we
+        // committed past it, the completed record would be permanently lost.
+        if !buf.ends_with(b"\n") {
+            // Seeking BufReader discards its internal buffer and rewinds the file.
+            self.reader.seek(SeekFrom::Start(start))?;
+            self.pos = start;
+            return Ok(None);
+        }
         self.pos += n as u64;
         // strip trailing newline
         if buf.ends_with(b"\n") {
@@ -135,5 +144,24 @@ mod tests {
         let b = r2.next_record().unwrap().unwrap();
         assert_eq!(b.json.unwrap()["id"], 2);
         assert!(r2.next_record().unwrap().is_none());
+    }
+
+    #[test]
+    fn partial_final_line_does_not_advance() {
+        let mut f = NamedTempFile::new().unwrap();
+        write!(f, r#"{{"id":1}}"#).unwrap(); // no trailing newline
+        write!(f, "\n").unwrap();
+        write!(f, r#"{{"id":2,"partial":"#).unwrap(); // incomplete at EOF
+        f.flush().unwrap();
+        let mut r = JsonlReader::open(f.path(), &SourceCursor::start(), 1024 * 1024).unwrap();
+        let a = r.next_record().unwrap().unwrap();
+        assert_eq!(a.json.unwrap()["id"], 1);
+        let pos_after = r.position();
+        assert!(r.next_record().unwrap().is_none());
+        assert_eq!(
+            r.position(),
+            pos_after,
+            "partial tail must not advance cursor"
+        );
     }
 }

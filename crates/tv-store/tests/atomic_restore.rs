@@ -115,6 +115,24 @@ fn open_tool_half_is_incompleteness_not_verify_or_restore_failure() {
         .conn()
         .query_row("SELECT id FROM raw_records LIMIT 1", [], |r| r.get(0))
         .unwrap();
+    // Real session + call event so incompleteness is only the missing result.
+    v.conn()
+        .execute(
+            "INSERT INTO sessions(id, provider, native_session_id, parent_session_id,
+             started_at, ended_at, metadata_json, raw_record_id)
+             VALUES ('sess_x', 'claude-code', 'native-x', NULL, NULL, NULL, '{}', ?1)",
+            [&raw_id],
+        )
+        .unwrap();
+    v.conn()
+        .execute(
+            "INSERT INTO events(id, session_id, sequence, event_type, native_type, occurred_at,
+             content_hash_algo, content_hash_hex, payload_json, parent_event_id, raw_record_id)
+             VALUES ('evt_call1', 'sess_x', 0, 'tool_call', 'tool_use', NULL,
+             'sha256', 'deadbeef', '{}', NULL, ?1)",
+            [&raw_id],
+        )
+        .unwrap();
     // Half-open tool: call present, result NULL (matches live Claude Agent rows).
     v.conn()
         .execute(
@@ -131,6 +149,7 @@ fn open_tool_half_is_incompleteness_not_verify_or_restore_failure() {
         "open tool must not fail hard integrity: {:?}",
         rep
     );
+    assert_eq!(rep.tool_ref_orphans, 0);
     assert_eq!(rep.tool_half_orphans, 1);
     assert!(
         rep.notes.iter().any(|n| n.starts_with("incompleteness:")),
@@ -146,4 +165,89 @@ fn open_tool_half_is_incompleteness_not_verify_or_restore_failure() {
     let rep2 = v2.verify().unwrap();
     assert!(rep2.ok);
     assert_eq!(rep2.tool_half_orphans, 1);
+}
+
+#[test]
+fn dangling_tool_refs_fail_verify_and_block_restore() {
+    let src = tempdir().unwrap();
+    let bak = tempdir().unwrap();
+    let dest = tempdir().unwrap();
+    let dest_path = dest.path().join("should-not-adopt");
+
+    let mut v = Vault::init(src.path()).unwrap();
+    let inst = tv_domain::source::make_installation(vec![src.path().to_path_buf()]);
+    v.upsert_installation(&inst).unwrap();
+    let src_obj = SourceObject {
+        id: "src_dangle".into(),
+        installation_id: inst.id.clone(),
+        provider: "claude-code".into(),
+        kind: SourceKind::JsonlFile,
+        path: src.path().join("s.jsonl"),
+        portable_path: "s.jsonl".into(),
+        schema_fingerprint: None,
+        generation: 1,
+        size_bytes: Some(1),
+        mtime_ms: None,
+    };
+    v.upsert_source(&src_obj).unwrap();
+    let run = v.begin_run("{}").unwrap();
+    let bytes = br#"{"x":1}"#;
+    let hash = ContentHash::sha256_bytes(bytes);
+    let rec = RawRecordEnvelope {
+        content_hash: hash.clone(),
+        payload: RawPayload::inline_utf8(bytes),
+        native_type: "x".into(),
+        observed_at: now_utc().to_rfc3339(),
+        coordinate: ProvenanceCoordinate {
+            installation_id: inst.id.clone(),
+            source_id: src_obj.id.clone(),
+            coordinate: "byte:0-7".into(),
+            snapshot_id: None,
+            native_id: None,
+            schema_fingerprint: None,
+            parser_version: "0.1.0".into(),
+            ingest_run_id: run.clone(),
+        },
+        parse_state: ParseState::Complete,
+        parse_reason: None,
+        native_json: None,
+    };
+    v.commit_batch(
+        &run,
+        &src_obj.id,
+        0,
+        &SourceCursor::start(),
+        &SourceCursor {
+            position: "7".into(),
+            generation: 1,
+            content_fingerprint: None,
+        },
+        std::slice::from_ref(&rec),
+        &[],
+        1024,
+    )
+    .unwrap();
+    let raw_id: String = v
+        .conn()
+        .query_row("SELECT id FROM raw_records LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    // Dangling session + call event — must hard-fail, not incompleteness.
+    v.conn()
+        .execute(
+            "INSERT INTO tool_executions(id, session_id, call_event_id, result_event_id,
+             tool_name, status, metadata_json, raw_record_id)
+             VALUES ('tool_bad', 'sess_missing', 'evt_missing', NULL, 'Agent', 'called', '{}', ?1)",
+            [&raw_id],
+        )
+        .unwrap();
+    let rep = v.verify().unwrap();
+    assert!(!rep.ok, "dangling tool refs must hard-fail: {:?}", rep);
+    assert!(rep.tool_ref_orphans >= 1);
+    let bak_rep = v.backup_to(bak.path()).unwrap();
+    let err = v.restore_from(&bak_rep.path, &dest_path);
+    assert!(err.is_err(), "restore must reject dangling tool refs");
+    assert!(
+        !dest_path.join("vault.sqlite3").exists() || Vault::open(&dest_path).is_err(),
+        "failed restore must not adopt"
+    );
 }

@@ -238,7 +238,10 @@ pub fn jsonl_base(
         Vec<CanonicalEmission>,
     ),
 ) -> Result<(RawRecordEnvelope, Vec<CanonicalEmission>), crate::sdk::AdapterError> {
-    let coord = format!("byte:{}-{}", line.byte_start, line.byte_end);
+    // Include source generation so same byte range after file rotation/replace
+    // is a distinct physical observation (audit P0-3).
+    let gen = ctx.source.generation.max(1);
+    let coord = format!("byte:{}-{}:g{}", line.byte_start, line.byte_end, gen);
     match parse_jsonl_value(line) {
         Ok(v) => {
             let (native_type, state, reason, native_id, emissions) =

@@ -105,10 +105,23 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                         if prev != &fp {
                             let pos: u64 = cursor.position.parse().unwrap_or(0);
                             let len = std::fs::metadata(&src.path).map(|m| m.len()).unwrap_or(0);
-                            if pos > len || prev.split(':').next() != fp.split(':').next() {
+                            // Fingerprint = size:mtime:head64hash. Keep cursor only for pure
+                            // append (size grew, head sample unchanged, pos still in range).
+                            // Same-size rewrite/replace must reset even if size matches.
+                            let prev_parts: Vec<&str> = prev.split(':').collect();
+                            let new_parts: Vec<&str> = fp.split(':').collect();
+                            let prev_size: u64 =
+                                prev_parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
+                            let new_size: u64 =
+                                new_parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
+                            let prev_head = prev_parts.get(2).copied().unwrap_or("");
+                            let new_head = new_parts.get(2).copied().unwrap_or("");
+                            let append_only =
+                                new_size > prev_size && prev_head == new_head && pos <= len;
+                            if !append_only {
                                 cursor = SourceCursor {
                                     position: "0".into(),
-                                    generation: cursor.generation + 1,
+                                    generation: cursor.generation.saturating_add(1),
                                     content_fingerprint: Some(fp.clone()),
                                 };
                                 src.generation = cursor.generation;
@@ -147,6 +160,8 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         };
 
         let read_path = snap_path.as_ref().unwrap_or(&src.path);
+        // Keep generation on the source object so raw coordinates include :gN.
+        src.generation = cursor.generation.max(1);
         let ctx = AdapterContext {
             installation_id: report.installation.id.clone(),
             source: src.clone(),

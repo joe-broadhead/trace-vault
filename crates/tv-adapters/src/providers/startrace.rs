@@ -152,12 +152,14 @@ fn read_binary_batch(
         if remaining == 0 {
             break;
         }
-        // Session-level integrity (fail closed into quarantine for whole session head mismatch).
-        if let Err(note) = validate_session_head(conn, sid) {
-            // One quarantine raw for the session contract violation.
+        // Session-level integrity: note failures, but NEVER skip native event rows.
+        // Suppressing events on head mismatch caused silent loss + re-ingest loops
+        // (cursor never advanced while quarantine re-emitted). Audit P0-4.
+        let head_err = validate_session_head(conn, sid).err();
+        if let Some(ref note) = head_err {
             let bytes = note.clone().into_bytes();
             let hash = ContentHash::sha256_bytes(&bytes);
-            let (raw_id, env) = raw_envelope(
+            let (_raw_id, env) = raw_envelope(
                 ctx,
                 hash,
                 &bytes,
@@ -165,15 +167,17 @@ fn read_binary_batch(
                 "session_integrity",
                 Some(sid.clone()),
                 ParseState::Quarantined,
-                Some(note),
+                Some(note.clone()),
                 None,
                 Some(FINGERPRINT.into()),
                 this.parser_version(),
             );
-            let _ = raw_id;
             raws.push(env);
             remaining = remaining.saturating_sub(1);
-            continue;
+            if remaining == 0 {
+                // Still fall through if no room — events wait for next batch.
+                // Cursor for this session advances only when event rows are read.
+            }
         }
 
         let start = curs.get(sid).copied().unwrap_or(-1);
@@ -251,6 +255,9 @@ fn read_binary_batch(
             let project_canonical = this.include_evaluator || !native_type.contains("Evaluator");
 
             let mut reasons = Vec::new();
+            if let Some(ref note) = head_err {
+                reasons.push(format!("session_head: {note}"));
+            }
             if !hash_ok {
                 reasons.push("event_hash verification failed".into());
             }
@@ -267,7 +274,7 @@ fn read_binary_batch(
                 reasons.push(format!("schema_version {}", row.schema_version));
             }
 
-            let parse_state = if !hash_ok || !chain_ok || !seq_ok {
+            let parse_state = if head_err.is_some() || !hash_ok || !chain_ok || !seq_ok {
                 ParseState::Quarantined
             } else if row.schema_version != 3 {
                 ParseState::Partial

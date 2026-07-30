@@ -11,6 +11,47 @@ use tv_domain::source::SourceCursor;
 
 pub struct GrokAdapter;
 
+/// Resolve native session id for a Grok JSONL line.
+/// Live events often put the id under `params.sessionId` / `params._meta.sessionId`
+/// rather than top-level `session_id`. Falling back to `"default"` collapsed every
+/// session on an installation into one cumulative usage row (audit P0-5).
+fn grok_native_session_id(v: &serde_json::Value, ctx: &AdapterContext) -> String {
+    for path in [
+        "/session_id",
+        "/sessionId",
+        "/params/sessionId",
+        "/params/session_id",
+        "/params/_meta/sessionId",
+        "/params/_meta/session_id",
+    ] {
+        if let Some(s) = v.pointer(path).and_then(|x| x.as_str()) {
+            if !s.is_empty() && s != "default" {
+                return s.to_string();
+            }
+        }
+    }
+    // Path layout: .../sessions/<cwd-enc>/<session-uuid>/events.jsonl
+    if let Some(name) = ctx
+        .read_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+    {
+        // UUID-like or non-empty session folder names
+        if name.len() >= 8 && !name.ends_with(".jsonl") {
+            return name.to_string();
+        }
+    }
+    // Last resort: stable per-file identity, never a global "default".
+    format!(
+        "file:{}",
+        ctx.read_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+    )
+}
+
 impl Adapter for GrokAdapter {
     fn name(&self) -> &str {
         "grok"
@@ -59,16 +100,15 @@ impl Adapter for GrokAdapter {
                 .and_then(|x| x.as_str())
                 .unwrap_or("unknown")
                 .to_string();
-            let sess = v
-                .get("session_id")
-                .and_then(|x| x.as_str())
-                .unwrap_or("default");
-            let sid = session_id(&ctx.installation_id, provider, sess);
+            // Never collapse all files onto synthetic "default" (audit P0-5).
+            // Prefer explicit ids, then session dir name under ~/.grok/sessions/.
+            let sess = grok_native_session_id(v, ctx);
+            let sid = session_id(&ctx.installation_id, provider, &sess);
             let mut emissions = vec![emit_session(
                 "",
                 provider,
                 &sid,
-                Some(sess.into()),
+                Some(sess.clone()),
                 None,
                 json!({"source":"grok","schema": fp}),
             )];
