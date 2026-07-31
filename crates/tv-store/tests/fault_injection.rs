@@ -549,6 +549,9 @@ fn post_commit_interrupt_leaves_consistent_counts() {
     for i in 0..5 {
         let bytes = format!(r#"{{"type":"m","id":"{i}"}}"#);
         let hash = ContentHash::sha256_bytes(bytes.as_bytes());
+        // Contiguous production-style byte ranges ending at cursor.
+        let start = i * 10;
+        let end = (i + 1) * 10;
         let rec = RawRecordEnvelope {
             content_hash: hash.clone(),
             payload: RawPayload::inline_utf8(bytes.as_bytes()),
@@ -557,7 +560,7 @@ fn post_commit_interrupt_leaves_consistent_counts() {
             coordinate: ProvenanceCoordinate {
                 installation_id: inst.id.clone(),
                 source_id: src.id.clone(),
-                coordinate: format!("byte:{i}"),
+                coordinate: format!("byte:{start}-{end}:g1"),
                 snapshot_id: None,
                 native_id: Some(i.to_string()),
                 schema_fingerprint: None,
@@ -569,7 +572,7 @@ fn post_commit_interrupt_leaves_consistent_counts() {
             native_json: None,
         };
         let after = SourceCursor {
-            position: i.to_string(),
+            position: end.to_string(),
             generation: 1,
             content_fingerprint: None,
         };

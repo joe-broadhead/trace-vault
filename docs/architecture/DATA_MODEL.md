@@ -14,8 +14,13 @@
   - CLI: `trace-vault usage` → totals + per-session rollup.
 
 ### Verify vs incompleteness
-- **Hard fail (`ok=false`):** FK/integrity, raw/blob hash issues (inline payload is serde `inline` snake_case), dangling tool **references** (`tool_ref_orphans`), edge orphans, tombstone search leaks.
+- **Hard fail (`ok=false`):** FK/integrity, raw/blob hash issues (inline payload is serde `inline` snake_case), dangling tool **references** (`tool_ref_orphans`), edge orphans, tombstone search leaks, FTS/docs drift, cursor≠last batch, **JSONL byte-range gaps/overlaps/cursor mismatch**, **SQLite HWM vs max raw `:rowid:`**, StarTrace session seq vs cursor.
 - **Incompleteness (note + CLI exit 2 only):** open tool call without result when session/event refs are valid (`tool_half_orphans`).
+
+### Source coordinate conventions (for reconciliation)
+- JSONL: `byte:{start}-{end}:g{generation}` — ranges must be non-overlapping and contiguous per generation; cursor byte position must equal max end for that generation.
+- SQLite table HWM: `session|message|part|event|sessions|messages|acp_replay|subagent:rowid:{n}` — cursor JSON high-water marks must equal max observed rowid per table.
+- StarTrace: `sess:{id}:seq:{n}` — per-session cursor sequence must equal max raw sequence.
 - repositories, repository_locations, file_effects
 - search_docs, search_fts
 - tombstones, audit_log, encryption_meta, vault_config, derivation_runs, meta

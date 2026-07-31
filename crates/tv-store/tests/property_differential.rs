@@ -37,7 +37,7 @@ fn insert_n(v: &mut Vault, n: usize, prefix: &str) {
             coordinate: ProvenanceCoordinate {
                 installation_id: inst.id.clone(),
                 source_id: src.id.clone(),
-                coordinate: format!("byte:{i}"),
+                coordinate: format!("byte:{}-{}:g1", i * 10, (i + 1) * 10),
                 snapshot_id: None,
                 native_id: Some(format!("{prefix}-{i}")),
                 schema_fingerprint: None,
@@ -49,7 +49,7 @@ fn insert_n(v: &mut Vault, n: usize, prefix: &str) {
             native_json: None,
         };
         let after = SourceCursor {
-            position: i.to_string(),
+            position: ((i + 1) * 10).to_string(),
             generation: 1,
             content_fingerprint: None,
         };
