@@ -279,6 +279,152 @@ fn delete_by_provenance_tombstones() {
     assert!(!v.list_tombstones().unwrap().is_empty());
 }
 
+/// Tombstoned raw must not resurrect tools/edges on re-commit of same emissions.
+#[test]
+fn tombstone_blocks_tool_resurrection_on_reingest() {
+    use tv_domain::canonical::{
+        CanonicalEmission, CanonicalEntity, ToolExecutionEntity,
+    };
+    let dir = tempdir().unwrap();
+    let mut v = Vault::init(dir.path()).unwrap();
+    let inst = tv_domain::source::make_installation(vec![dir.path().to_path_buf()]);
+    v.upsert_installation(&inst).unwrap();
+    let src = SourceObject {
+        id: "src_tomb".into(),
+        installation_id: inst.id.clone(),
+        provider: "reference".into(),
+        kind: SourceKind::JsonlFile,
+        path: dir.path().join("t.jsonl"),
+        portable_path: "t.jsonl".into(),
+        schema_fingerprint: None,
+        generation: 1,
+        size_bytes: Some(10),
+        mtime_ms: None,
+    };
+    v.upsert_source(&src).unwrap();
+    let run = v.begin_run("{}").unwrap();
+    let bytes = br#"{"type":"tool","id":"c1"}"#;
+    let hash = ContentHash::sha256_bytes(bytes);
+    let rec = RawRecordEnvelope {
+        content_hash: hash.clone(),
+        payload: RawPayload::inline_utf8(bytes),
+        native_type: "tool".into(),
+        observed_at: now_utc().to_rfc3339(),
+        coordinate: ProvenanceCoordinate {
+            installation_id: inst.id.clone(),
+            source_id: src.id.clone(),
+            coordinate: "byte:0-20:g1".into(),
+            snapshot_id: None,
+            native_id: Some("c1".into()),
+            schema_fingerprint: None,
+            parser_version: "0.1.0".into(),
+            ingest_run_id: run.clone(),
+        },
+        parse_state: ParseState::Complete,
+        parse_reason: None,
+        native_json: Some(serde_json::from_slice(bytes).unwrap()),
+    };
+    let raw_id = tv_domain::ids::raw_record_id(
+        &inst.id,
+        &src.id,
+        "byte:0-20:g1",
+        &hash,
+    )
+    .into_string();
+    // Need session for tool FK soft checks on verify
+    let sess_em = CanonicalEmission {
+        raw_record_id: raw_id.clone(),
+        confidence: 1.0,
+        entity: CanonicalEntity::Session(tv_domain::canonical::SessionEntity {
+            id: "sess_t".into(),
+            provider: "reference".into(),
+            native_session_id: Some("n1".into()),
+            parent_session_id: None,
+            started_at: None,
+            ended_at: None,
+            metadata: serde_json::json!({}),
+        }),
+    };
+    let evt_em = CanonicalEmission {
+        raw_record_id: raw_id.clone(),
+        confidence: 1.0,
+        entity: CanonicalEntity::Event(tv_domain::canonical::EventEntity {
+            id: "evt_t".into(),
+            session_id: "sess_t".into(),
+            sequence: Some(0),
+            event_type: "tool_call".into(),
+            native_type: "tool".into(),
+            occurred_at: None,
+            content_hash: hash.clone(),
+            payload: serde_json::json!({}),
+            parent_event_id: None,
+        }),
+    };
+    let tool_em = CanonicalEmission {
+        raw_record_id: raw_id.clone(),
+        confidence: 1.0,
+        entity: CanonicalEntity::ToolExecution(ToolExecutionEntity {
+            id: "tool_t".into(),
+            session_id: "sess_t".into(),
+            call_event_id: Some("evt_t".into()),
+            result_event_id: None,
+            tool_name: Some("Agent".into()),
+            status: "called".into(),
+            metadata: serde_json::json!({}),
+        }),
+    };
+    let after = SourceCursor {
+        position: "20".into(),
+        generation: 1,
+        content_fingerprint: None,
+    };
+    v.commit_batch(
+        &run,
+        &src.id,
+        0,
+        &SourceCursor::start(),
+        &after,
+        std::slice::from_ref(&rec),
+        &[sess_em.clone(), evt_em.clone(), tool_em.clone()],
+        1024,
+    )
+    .unwrap();
+    let tools_before: i64 = v
+        .conn()
+        .query_row("SELECT COUNT(*) FROM tool_executions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tools_before, 1);
+    v.delete_by_provenance(&raw_id, false).unwrap();
+    let tools_after_del: i64 = v
+        .conn()
+        .query_row("SELECT COUNT(*) FROM tool_executions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tools_after_del, 0);
+    // Re-commit same raw+emissions — must not resurrect tools.
+    v.commit_batch(
+        &run,
+        &src.id,
+        1,
+        &after,
+        &after,
+        std::slice::from_ref(&rec),
+        &[sess_em, evt_em, tool_em],
+        1024,
+    )
+    .unwrap();
+    let tools_after_re: i64 = v
+        .conn()
+        .query_row("SELECT COUNT(*) FROM tool_executions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        tools_after_re, 0,
+        "tombstoned raw must not resurrect tool_executions"
+    );
+    let rep = v.verify().unwrap();
+    assert_eq!(rep.tombstoned_graph_leaks, 0);
+    assert!(rep.ok, "verify after tombstone reingest: {:?}", rep.notes);
+}
+
 #[test]
 fn backup_restore_roundtrip() {
     let dir = tempdir().unwrap();

@@ -169,8 +169,13 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         };
 
         let read_path = snap_path.as_ref().unwrap_or(&src.path);
-        // Keep generation on the source object so raw coordinates include :gN.
-        src.generation = cursor.generation.max(1);
+        // Keep generation on the source object so raw coordinates include :gN,
+        // and persist so verify can reconcile cursor.generation == source.generation.
+        let gen = cursor.generation.max(1);
+        if src.generation != gen {
+            src.generation = gen;
+            let _ = vault.upsert_source(&src);
+        }
         let ctx = AdapterContext {
             installation_id: report.installation.id.clone(),
             source: src.clone(),

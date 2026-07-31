@@ -10,7 +10,7 @@ use crate::providers::common::{
     emit_event, emit_session, event_id, not_jsonl, raw_envelope, session_id,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -127,11 +127,6 @@ fn read_binary_batch(
     let mut ems = Vec::new();
     let mut remaining = limit;
 
-    // Emit session rows as raw evidence once per source open when cursor empty.
-    if cursor.position.is_empty() || cursor.position == "0" || cursor.position == "{}" {
-        emit_session_rows(ctx, conn, this.parser_version(), &mut raws, &mut ems)?;
-    }
-
     let mut sessions: Vec<String> = {
         let mut stmt = conn.prepare("SELECT session_id FROM sessions ORDER BY session_id")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -152,6 +147,24 @@ fn read_binary_batch(
         if remaining == 0 {
             break;
         }
+
+        // Incremental session-row observation (audit): not only on empty cursor.
+        // Cursor key `sid#meta` stores last observed updated_ts_ms; re-emit when it changes.
+        let meta_key = format!("{sid}#meta");
+        if remaining > 0 {
+            if let Some((updated_ts, env, session_em)) =
+                load_session_meta_if_new(ctx, conn, this.parser_version(), sid, &curs)?
+            {
+                raws.push(env);
+                ems.push(session_em);
+                remaining = remaining.saturating_sub(1);
+                curs.insert(meta_key, updated_ts);
+            }
+        }
+        if remaining == 0 {
+            break;
+        }
+
         // Session-level integrity: note failures, but NEVER skip native event rows.
         // Emit the integrity marker at most once per session (cursor key `sid#head`).
         let head_key = format!("{sid}#head");
@@ -178,6 +191,9 @@ fn read_binary_batch(
                 // Mark marker as emitted so subsequent batches converge (re-P1-1).
                 curs.insert(head_key, 1);
             }
+        }
+        if remaining == 0 {
+            break;
         }
 
         let start = curs.get(sid).copied().unwrap_or(-1);
@@ -362,71 +378,79 @@ fn read_binary_batch(
     Ok((raws, ems, write_cursor(cursor, curs)))
 }
 
-fn emit_session_rows(
+/// Load one session meta row if not yet observed at this `updated_ts_ms`.
+fn load_session_meta_if_new(
     ctx: &AdapterContext,
     conn: &Connection,
     parser_version: &str,
-    raws: &mut Vec<RawRecordEnvelope>,
-    ems: &mut Vec<CanonicalEmission>,
-) -> Result<(), AdapterError> {
-    let mut stmt = conn.prepare(
-        "SELECT session_id, created_ts_ms, updated_ts_ms, head_entry_id, head_hash,
-                event_count, byte_count, parent_session_id, has_plan
-         FROM sessions ORDER BY session_id",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            r.get::<_, Option<Vec<u8>>>(4)?,
-            r.get::<_, i64>(5)?,
-            r.get::<_, i64>(6)?,
-            r.get::<_, Option<String>>(7)?,
-            r.get::<_, i64>(8)?,
-        ))
-    })?;
-    for row in rows {
-        let (sid, created, updated, head_e, head_h, ec, bc, parent, has_plan) = row?;
-        let payload = json!({
-            "session_id": sid,
-            "created_ts_ms": created,
-            "updated_ts_ms": updated,
-            "head_entry_id": head_e,
-            "head_hash_hex": head_h.as_ref().map(hex::encode),
-            "event_count": ec,
-            "byte_count": bc,
-            "parent_session_id": parent,
-            "has_plan": has_plan,
-        });
-        let bytes = payload.to_string().into_bytes();
-        let hash = ContentHash::sha256_bytes(&bytes);
-        let (raw_id, env) = raw_envelope(
-            ctx,
-            hash,
-            &bytes,
-            format!("sess:{sid}:meta"),
-            "session",
-            Some(sid.clone()),
-            ParseState::Complete,
-            None,
-            Some(payload.clone()),
-            Some(FINGERPRINT.into()),
-            parser_version,
-        );
-        let csid = session_id(&ctx.installation_id, "startrace", &sid);
-        ems.push(emit_session(
-            &raw_id,
-            "startrace",
-            &csid,
-            Some(sid),
-            parent.map(|p| session_id(&ctx.installation_id, "startrace", &p)),
-            payload,
-        ));
-        raws.push(env);
+    sid: &str,
+    curs: &BTreeMap<String, i64>,
+) -> Result<Option<(i64, RawRecordEnvelope, CanonicalEmission)>, AdapterError> {
+    let meta_key = format!("{sid}#meta");
+    let row: Option<(i64, i64, Option<String>, Option<Vec<u8>>, i64, i64, Option<String>, i64)> =
+        conn.query_row(
+            "SELECT created_ts_ms, updated_ts_ms, head_entry_id, head_hash,
+                    event_count, byte_count, parent_session_id, has_plan
+             FROM sessions WHERE session_id=?1",
+            [sid],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((created, updated, head_e, head_h, ec, bc, parent, has_plan)) = row else {
+        // Session only exists via events — no meta row.
+        return Ok(None);
+    };
+    if curs.get(&meta_key).copied() == Some(updated) {
+        return Ok(None);
     }
-    Ok(())
+    let payload = json!({
+        "session_id": sid,
+        "created_ts_ms": created,
+        "updated_ts_ms": updated,
+        "head_entry_id": head_e,
+        "head_hash_hex": head_h.as_ref().map(hex::encode),
+        "event_count": ec,
+        "byte_count": bc,
+        "parent_session_id": parent,
+        "has_plan": has_plan,
+    });
+    let bytes = payload.to_string().into_bytes();
+    let hash = ContentHash::sha256_bytes(&bytes);
+    // Include updated_ts so session renames/updates are distinct physical observations.
+    let (raw_id, env) = raw_envelope(
+        ctx,
+        hash,
+        &bytes,
+        format!("sess:{sid}:meta:{updated}"),
+        "session",
+        Some(sid.to_string()),
+        ParseState::Complete,
+        None,
+        Some(payload.clone()),
+        Some(FINGERPRINT.into()),
+        parser_version,
+    );
+    let csid = session_id(&ctx.installation_id, "startrace", sid);
+    let em = emit_session(
+        &raw_id,
+        "startrace",
+        &csid,
+        Some(sid.to_string()),
+        parent.map(|p| session_id(&ctx.installation_id, "startrace", &p)),
+        payload,
+    );
+    Ok(Some((updated, env, em)))
 }
 
 /// Domain-separated, length-prefixed StarTrace event hash (upstream domain).

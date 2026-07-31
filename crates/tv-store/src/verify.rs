@@ -41,6 +41,8 @@ pub struct VerifyReport {
     pub search_docs_missing_fts: i64,
     pub fts_tombstone_leaks: i64,
     pub cursor_batch_mismatches: i64,
+    pub tombstoned_graph_leaks: i64,
+    pub cursor_generation_mismatches: i64,
     pub notes: Vec<String>,
 }
 
@@ -521,6 +523,43 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         ));
     }
 
+    // Tombstoned raw must not retain live graph children (anti-resurrection).
+    let tombstoned_graph_leaks = count(
+        "SELECT (
+           SELECT COUNT(*) FROM tool_executions t
+           JOIN raw_records r ON r.id = t.raw_record_id
+           WHERE r.parse_state='excluded'
+              OR EXISTS (SELECT 1 FROM tombstones x WHERE x.entity_kind='raw_record' AND x.entity_id=r.id)
+         ) + (
+           SELECT COUNT(*) FROM edges e
+           JOIN raw_records r ON r.id = e.raw_record_id
+           WHERE r.parse_state='excluded'
+              OR EXISTS (SELECT 1 FROM tombstones x WHERE x.entity_kind='raw_record' AND x.entity_id=r.id)
+         ) + (
+           SELECT COUNT(*) FROM occurrences o
+           JOIN raw_records r ON r.id = o.raw_record_id
+           WHERE r.parse_state='excluded'
+              OR EXISTS (SELECT 1 FROM tombstones x WHERE x.entity_kind='raw_record' AND x.entity_id=r.id)
+         )",
+    )?;
+    if tombstoned_graph_leaks > 0 {
+        notes.push(format!(
+            "tombstoned_graph_leaks={tombstoned_graph_leaks} (tools/edges/occurrences on tombstoned raw)"
+        ));
+    }
+
+    // Source cursor generation should be >= 1 and match source_objects.generation when set.
+    let cursor_generation_mismatches = count(
+        "SELECT COUNT(*) FROM source_cursors sc
+         JOIN source_objects so ON so.id = sc.source_id
+         WHERE sc.generation > 0 AND so.generation > 0 AND sc.generation != so.generation",
+    )?;
+    if cursor_generation_mismatches > 0 {
+        notes.push(format!(
+            "cursor_generation_mismatches={cursor_generation_mismatches}"
+        ));
+    }
+
     if blob_hash_mismatches > 0 {
         notes.push(format!("blob_hash_mismatches={blob_hash_mismatches}"));
     }
@@ -587,7 +626,9 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         && fts_orphan_rows == 0
         && search_docs_missing_fts == 0
         && fts_tombstone_leaks == 0
-        && cursor_batch_mismatches == 0;
+        && cursor_batch_mismatches == 0
+        && tombstoned_graph_leaks == 0
+        && cursor_generation_mismatches == 0;
 
     Ok(VerifyReport {
         ok,
@@ -618,6 +659,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         search_docs_missing_fts,
         fts_tombstone_leaks,
         cursor_batch_mismatches,
+        tombstoned_graph_leaks,
+        cursor_generation_mismatches,
         notes,
     })
 }

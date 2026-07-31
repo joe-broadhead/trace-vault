@@ -55,12 +55,15 @@ External audit of `89470de` found release-blocking defects. Remediation train st
 | Raw blob hash/size/compression identity vs catalog | Done |
 | Cursor position vs last batch cursor_after.position | Done |
 | Multi-model Grok: no aggregate inherit; session aggregate row | Done |
+| StarTrace session meta incremental (`sid#meta` + updated_ts) | Done |
+| Verify: tombstoned_graph_leaks + cursor/source generation match | Done |
+| Test: tombstone blocks tool resurrection on reingest | Done |
 
 ## Remaining before any RC claim
 
 - Dual-table projection generations (transaction is current atomicity model)
-- StarTrace session-row incremental observation + upstream fixtures
-- Full JSONL/SQLite range contiguity accounting
+- StarTrace fixtures from **pinned upstream binary**
+- Full JSONL byte-range contiguity / SQLite HWM vs raw coord reconciliation
 - Sustained multi-day **live** dogfood + Joseph/independent RC approval
 - Official confirmation of Grok `costUsdTicks` USD scale (still provisional)
 - Branch protection enforced on GitHub
