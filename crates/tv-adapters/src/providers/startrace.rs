@@ -177,7 +177,7 @@ fn read_binary_batch(
                     ctx,
                     hash,
                     &bytes,
-                    format!("sess:{sid}:head"),
+                    format!("sess:{sid}:head:g{}", ctx.source.generation.max(1)),
                     "session_integrity",
                     Some(sid.clone()),
                     ParseState::Quarantined,
@@ -318,7 +318,12 @@ fn read_binary_batch(
                 ctx,
                 content_hash.clone(),
                 &row.payload, // exact BLOB
-                format!("sess:{}:seq:{}", row.session_id, row.sequence),
+                format!(
+                    "sess:{}:seq:{}:g{}",
+                    row.session_id,
+                    row.sequence,
+                    ctx.source.generation.max(1)
+                ),
                 &native_type,
                 Some(row.entry_id.clone()),
                 parse_state.clone(),
@@ -432,7 +437,10 @@ fn load_session_meta_if_new(
         ctx,
         hash,
         &bytes,
-        format!("sess:{sid}:meta:{updated}"),
+        format!(
+            "sess:{sid}:meta:{updated}:g{}",
+            ctx.source.generation.max(1)
+        ),
         "session",
         Some(sid.to_string()),
         ParseState::Complete,

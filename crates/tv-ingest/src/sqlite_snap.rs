@@ -155,9 +155,10 @@ pub fn scavenge_stale_snapshots(snap_dir: &Path) {
 
 /// How many trailing rowids (including HWM) to content-sample per table.
 /// Covers in-place updates below the tip, not only the max row (audit re-P0-1).
-/// Trailing window plus first rows (see sample loop). Larger than prior 32 to
-/// catch mid-table mutations under common HWM sizes (audit re-P0-1).
+/// Trailing window when a full 1..=HWM sample would be too large.
 pub const HWM_SAMPLE_WINDOW: i64 = 256;
+/// Full dense sample for tables with HWM at or below this (audit re-P0-1).
+pub const HWM_FULL_SAMPLE_MAX: i64 = 8192;
 
 fn hash_sqlite_row(conn: &Connection, table: &str, rowid: i64) -> Option<String> {
     let sql = format!("SELECT * FROM \"{table}\" WHERE rowid=?1");
@@ -232,15 +233,28 @@ pub fn sqlite_hwm_content_parts(path: &Path, position: &str) -> Result<String, S
         if exists == 0 {
             continue;
         }
-        // Always sample first min(8, hwm) and trailing window (audit re-P0-1).
+        // Full 1..=HWM when small enough; else first 16 + stride + trailing window.
         let mut rids: Vec<i64> = Vec::new();
-        let first_n = 8i64.min(hwm);
-        for rid in 1..=first_n {
-            rids.push(rid);
-        }
-        let start = (hwm - HWM_SAMPLE_WINDOW + 1).max(1);
-        for rid in start..=hwm {
-            rids.push(rid);
+        if hwm <= HWM_FULL_SAMPLE_MAX {
+            for rid in 1..=hwm {
+                rids.push(rid);
+            }
+        } else {
+            let first_n = 16i64.min(hwm);
+            for rid in 1..=first_n {
+                rids.push(rid);
+            }
+            // Stride so mid-table mutations are still likely caught.
+            let stride = ((hwm / 512).max(1)).min(1024);
+            let mut rid = first_n + stride;
+            while rid < hwm - HWM_SAMPLE_WINDOW {
+                rids.push(rid);
+                rid += stride;
+            }
+            let start = (hwm - HWM_SAMPLE_WINDOW + 1).max(1);
+            for rid in start..=hwm {
+                rids.push(rid);
+            }
         }
         rids.sort_unstable();
         rids.dedup();

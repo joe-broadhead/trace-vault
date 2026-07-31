@@ -1407,6 +1407,43 @@ fn parse_duration_ms(start: &str, end: &str) -> Option<i64> {
     Some((e - s).num_milliseconds())
 }
 
+fn free_text_redact_res() -> &'static [(regex::Regex, &'static str)] {
+    use std::sync::OnceLock;
+    static RES: OnceLock<Vec<(regex::Regex, &'static str)>> = OnceLock::new();
+    RES.get_or_init(|| {
+        [
+            (
+                r#"(?i)(api[_-]?key|token|secret|password|authorization|passwd|access[_-]?key|private[_-]?key|client[_-]?secret)\s*[:=]\s*\S+"#,
+                "$1=[REDACTED]",
+            ),
+            (
+                r"(?i)authorization\s*:\s*bearer\s+\S+",
+                "Authorization: Bearer [REDACTED]",
+            ),
+            (r"(?i)bearer\s+[A-Za-z0-9\-\._~\+/=]+", "Bearer [REDACTED]"),
+            (r"sk-[A-Za-z0-9]{10,}", "[REDACTED_KEY]"),
+            (r"ghp_[A-Za-z0-9]{20,}", "[REDACTED_GH]"),
+            (r"gho_[A-Za-z0-9]{20,}", "[REDACTED_GH]"),
+            (r"xox[baprs]-[A-Za-z0-9-]{10,}", "[REDACTED_SLACK]"),
+            (r"(?i)SECRETTOKEN[A-Za-z0-9]*", "[REDACTED]"),
+        ]
+        .into_iter()
+        .filter_map(|(pat, rep)| regex::Regex::new(pat).ok().map(|re| (re, rep)))
+        .collect()
+    })
+}
+
+fn embedded_json_secret_re() -> &'static regex::Regex {
+    use std::sync::OnceLock;
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)("(?:api[_-]?key|token|secret|password|passwd|authorization|access[_-]?key|private[_-]?key|client[_-]?secret|refresh[_-]?token|session[_-]?token|auth[_-]?token)"\s*:\s*)(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'|null|[^\s,}\]]+)"#,
+        )
+        .expect("embedded json secret regex")
+    })
+}
+
 /// Lightweight redaction for search documents — never index secrets-looking material.
 ///
 /// Handles both free-text `key: value` / `key=value` forms and ordinary JSON
@@ -1425,27 +1462,8 @@ pub fn redact_text(input: &str) -> String {
     }
     // Structural JSON redaction when input is (or embeds) JSON objects.
     out = redact_json_secrets(&out);
-    // Free-text / header / token-shape patterns.
-    let patterns = [
-        (
-            r#"(?i)(api[_-]?key|token|secret|password|authorization|passwd|access[_-]?key|private[_-]?key|client[_-]?secret)\s*[:=]\s*\S+"#,
-            "$1=[REDACTED]",
-        ),
-        (
-            r"(?i)authorization\s*:\s*bearer\s+\S+",
-            "Authorization: Bearer [REDACTED]",
-        ),
-        (r"(?i)bearer\s+[A-Za-z0-9\-\._~\+/=]+", "Bearer [REDACTED]"),
-        (r"sk-[A-Za-z0-9]{10,}", "[REDACTED_KEY]"),
-        (r"ghp_[A-Za-z0-9]{20,}", "[REDACTED_GH]"),
-        (r"gho_[A-Za-z0-9]{20,}", "[REDACTED_GH]"),
-        (r"xox[baprs]-[A-Za-z0-9-]{10,}", "[REDACTED_SLACK]"),
-        (r"(?i)SECRETTOKEN[A-Za-z0-9]*", "[REDACTED]"),
-    ];
-    for (pat, rep) in patterns {
-        if let Ok(re) = regex::Regex::new(pat) {
-            out = re.replace_all(&out, rep).to_string();
-        }
+    for (re, rep) in free_text_redact_res() {
+        out = re.replace_all(&out, *rep).to_string();
     }
     out
 }
@@ -1515,17 +1533,9 @@ fn redact_json_secrets(input: &str) -> String {
         return v.to_string();
     }
     // Embedded / partial JSON: `"password":"…"` or `"api_key": "…"`
-    // Quote after the key is what defeated the free-text key:= regex.
-    let re = regex::Regex::new(
-        r#"(?i)("(?:api[_-]?key|token|secret|password|passwd|authorization|access[_-]?key|private[_-]?key|client[_-]?secret|refresh[_-]?token|session[_-]?token|auth[_-]?token)"\s*:\s*)(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'|null|[^\s,}\]]+)"#,
-    )
-    .ok();
-    if let Some(re) = re {
-        return re
-            .replace_all(input, r#"$1"[REDACTED]""#)
-            .to_string();
-    }
-    input.to_string()
+    embedded_json_secret_re()
+        .replace_all(input, r#"$1"[REDACTED]""#)
+        .to_string()
 }
 
 #[cfg(test)]

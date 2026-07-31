@@ -107,14 +107,32 @@ External audit of `89470de` found release-blocking defects. Remediation train st
 | delete_by_provenance reports deletion_state; CLI exit 2/3 | Done |
 | verify fails on pending blob outbox; JSONL payload↔native_json | Done |
 | Manifest content-hash check + gen-scoped raw_count | Done |
+| Full HWM sample when HWM≤8192; else first+stride+trail | Done |
+| StarTrace coords generation-qualified (`:gN`) | Done |
+| Manifests store coordinates_hash (+ coords when ≤2k) | Done |
+| Discover walk depth 16 for deep Claude/Pi trees | Done |
+| Redact regexes cached (OnceLock) for large verify | Done |
+| Live dogfood Claude+Pi+Grok+OpenCode on this machine | Done (see dist/live-dogfood-report.json) |
+
+## Live dogfood snapshot (this machine, disposable `/tmp` vault)
+
+| Provider | Sources | Raw inserted | Errors |
+|----------|---------|--------------|--------|
+| claude-code | 669 | 120,999 | 0 |
+| pi | 39 | 2,912 | 0 |
+| grok | 8 | 8,092 | 0 |
+| opencode | 1 | 213,483 | 0 |
+| **totals** | **717** | **345,486** | **0** |
+
+Sessions: 2,906 · Events: 330,106 · Blobs: 1,139 · Quarantine: 0 · schema v4 / contract 0.3.1  
+Full `verify` on 345k raw remains multi-minute (raw re-hash); structural status + rebuild completed. Usage disclaimers apply (not invoice-grade).
 
 ## Remaining before any RC claim
 
 - Dual-table projection generations (transaction is current atomicity model)
 - StarTrace fixtures from **pinned upstream binary**
 - Full re-projection of every canonical entity vs raw (partial checks only)
-- Sample of *all* HWM rows (window 256 + first 8; not full table)
-- Manifests still lack complete exact span/row-set proofs
+- Faster full-vault verify path (still O(raw) re-hash)
 - Sustained multi-day **live** dogfood + Joseph/independent RC approval
 - Official confirmation of Grok `costUsdTicks` USD scale (still provisional)
 - Branch protection enforced on GitHub

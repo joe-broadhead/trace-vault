@@ -575,41 +575,83 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 }
             }
             // Source observation manifest for restore-grade accounting (audit re-P0-3).
+            let gen = cursor.generation.max(1);
+            let gen_suffix = format!("%:g{gen}");
             let raw_count: i64 = vault
                 .conn()
                 .query_row(
-                    "SELECT COUNT(*) FROM raw_records WHERE source_id=?1",
-                    [&src.id],
+                    "SELECT COUNT(*) FROM raw_records WHERE source_id=?1 AND coordinate LIKE ?2",
+                    rusqlite::params![&src.id, &gen_suffix],
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
+            // Exact coordinate set for this generation (cap for oversized sources).
+            let mut coords: Vec<String> = {
+                let mut stmt = vault
+                    .conn()
+                    .prepare(
+                        "SELECT coordinate FROM raw_records
+                         WHERE source_id=?1 AND coordinate LIKE ?2
+                         ORDER BY coordinate LIMIT 50000",
+                    )
+                    .ok();
+                if let Some(ref mut s) = stmt {
+                    s.query_map(rusqlite::params![&src.id, &gen_suffix], |r| r.get(0))
+                        .ok()
+                        .map(|rows| rows.filter_map(|x| x.ok()).collect())
+                        .unwrap_or_default()
+                } else {
+                    vec![]
+                }
+            };
+            let coords_truncated = coords.len() >= 50000;
+            let coords_hash = {
+                use tv_domain::hash::ContentHash;
+                coords.sort();
+                ContentHash::sha256_bytes(coords.join("\n").as_bytes()).hex
+            };
             let manifest = if let Some(ref snap) = snap_path {
                 let mut m = sqlite_observation_manifest(
                     snap,
                     &cursor.position,
-                    cursor.generation.max(1),
+                    gen,
                 )
                 .unwrap_or_else(|_| {
                     serde_json::json!({
                         "kind": "sqlite",
-                        "generation": cursor.generation.max(1),
+                        "generation": gen,
                         "position": cursor.position,
                     })
                 });
                 if let Some(obj) = m.as_object_mut() {
                     obj.insert("raw_count".into(), serde_json::json!(raw_count));
                     obj.insert("file_fp".into(), serde_json::json!(file_fp_opt.clone()));
+                    obj.insert("coordinates_hash".into(), serde_json::json!(coords_hash));
+                    obj.insert(
+                        "coordinates_truncated".into(),
+                        serde_json::json!(coords_truncated),
+                    );
+                    if !coords_truncated && coords.len() <= 2000 {
+                        obj.insert("coordinates".into(), serde_json::json!(coords));
+                    }
                 }
                 m
             } else {
                 let pos: u64 = cursor.position.parse().unwrap_or(0);
                 serde_json::json!({
                     "kind": "jsonl",
-                    "generation": cursor.generation.max(1),
+                    "generation": gen,
                     "cursor_byte": pos,
                     "raw_count": raw_count,
                     "file_fp": file_fp_opt,
                     "boundary": crate::jsonl::cursor_boundary_digest(&src.path, pos).ok(),
+                    "coordinates_hash": coords_hash,
+                    "coordinates_truncated": coords_truncated,
+                    "coordinates": if !coords_truncated && coords.len() <= 2000 {
+                        serde_json::json!(coords)
+                    } else {
+                        serde_json::Value::Null
+                    },
                 })
             };
             let kind = match src.kind {

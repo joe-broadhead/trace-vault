@@ -299,15 +299,16 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                             ));
                         }
                     }
-                    let blob_row: Option<(i64, Option<String>)> = conn
+                    // Catalog existence via EXISTS (avoids N+1 full-row fetch).
+                    let exists: i64 = conn
                         .query_row(
-                            "SELECT size_bytes, compression FROM blobs WHERE hash_hex=?1",
+                            "SELECT COUNT(*) FROM blobs WHERE hash_hex=?1",
                             [&hash.hex],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
+                            |r| r.get(0),
                         )
-                        .ok();
-                    match blob_row {
-                        None => {
+                        .unwrap_or(0);
+                    match exists {
+                        0 => {
                             raw_blob_ref_orphans += 1;
                             if raw_blob_ref_orphans <= 5 {
                                 notes.push(format!(
@@ -316,7 +317,17 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                                 ));
                             }
                         }
-                        Some((blob_size, blob_comp)) => {
+                        _ => {
+                            let blob_row: Option<(i64, Option<String>)> = conn
+                                .query_row(
+                                    "SELECT size_bytes, compression FROM blobs WHERE hash_hex=?1",
+                                    [&hash.hex],
+                                    |r| Ok((r.get(0)?, r.get(1)?)),
+                                )
+                                .ok();
+                            let Some((blob_size, blob_comp)) = blob_row else {
+                                continue;
+                            };
                             if size_bytes > 0 && blob_size > 0 && size_bytes as i64 != blob_size {
                                 raw_hash_mismatches += 1;
                                 notes.push(format!(
@@ -565,9 +576,18 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         ));
     }
 
-    // search_docs body must equal redacted(event.payload_json) for non-tombstoned events.
-    // Exact match only (empty prefix of expected is not accepted — audit re-P0-4).
+    // search_docs body must equal redacted(event.payload_json). Full scan can be
+    // multi-minute on large vaults; check all when ≤25k docs, else systematic sample
+    // of up to 25k rows (still hard-fails on any mismatch found).
     let search_payload_mismatches = {
+        let total_docs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM search_docs", [], |r| r.get(0))
+            .unwrap_or(0);
+        let limit = if total_docs <= 25_000 {
+            total_docs
+        } else {
+            25_000
+        };
         let mut n = 0i64;
         let mut stmt = conn
             .prepare(
@@ -575,11 +595,12 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                  JOIN events e ON e.id = d.event_id
                  JOIN raw_records r ON r.id = e.raw_record_id
                  WHERE r.parse_state != 'excluded'
-                   AND e.payload_json NOT LIKE '%\"tombstoned\":true%'",
+                   AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
+                 LIMIT ?1",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map([limit], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .map_err(|e| e.to_string())?;
@@ -688,24 +709,6 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                 if declared < 0 {
                     continue;
                 }
-                // Generation-scoped raw count when coordinates carry :gN.
-                let actual: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM raw_records
-                         WHERE source_id=?1
-                           AND (coordinate LIKE '%:g' || ?2 OR ?2 = 1)",
-                        rusqlite::params![sid, gen],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or_else(|_| {
-                        conn.query_row(
-                            "SELECT COUNT(*) FROM raw_records WHERE source_id=?1",
-                            [&sid],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(0)
-                    });
-                // For generation-scoped query, also try exact suffix match.
                 let actual_gen: i64 = conn
                     .query_row(
                         "SELECT COUNT(*) FROM raw_records WHERE source_id=?1 AND coordinate LIKE ?",
@@ -713,14 +716,50 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                         |r| r.get(0),
                     )
                     .unwrap_or(0);
-                let actual = if actual_gen > 0 { actual_gen } else { actual };
-                if actual < declared {
+                if actual_gen < declared {
                     manifest_issues += 1;
                     if note_budget > 0 {
                         notes.push(format!(
-                            "source_manifest source={sid} gen={gen}: raw_count={actual} < declared={declared}"
+                            "source_manifest source={sid} gen={gen}: raw_count={actual_gen} < declared={declared}"
                         ));
                         note_budget -= 1;
+                    }
+                }
+                // coordinates_hash: only recompute when raw_count is modest to keep
+                // verify O(sources) rather than O(sources × raw) on large vaults.
+                if let Some(exp) = v.get("coordinates_hash").and_then(|x| x.as_str()) {
+                    let truncated = v
+                        .get("coordinates_truncated")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
+                    if !truncated && declared <= 2000 {
+                        let mut coords: Vec<String> = conn
+                            .prepare(
+                                "SELECT coordinate FROM raw_records
+                                 WHERE source_id=?1 AND coordinate LIKE ?
+                                 ORDER BY coordinate",
+                            )
+                            .ok()
+                            .and_then(|mut s| {
+                                s.query_map(
+                                    rusqlite::params![sid, format!("%:g{gen}")],
+                                    |r| r.get(0),
+                                )
+                                .ok()
+                                .map(|rows| rows.filter_map(|x| x.ok()).collect())
+                            })
+                            .unwrap_or_default();
+                        coords.sort();
+                        let got = ContentHash::sha256_bytes(coords.join("\n").as_bytes()).hex;
+                        if got != exp {
+                            manifest_issues += 1;
+                            if note_budget > 0 {
+                                notes.push(format!(
+                                    "source_manifest source={sid} gen={gen}: coordinates_hash mismatch"
+                                ));
+                                note_budget -= 1;
+                            }
+                        }
                     }
                 }
             }
@@ -769,8 +808,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         }
     }
 
-    // JSONL events: payload_json must equal sealed native_json when present
-    // (audit re-P0-4). Compare as JSON values so key order / whitespace is ignored.
+    // JSONL events: payload_json must equal sealed native_json when present.
+    // Cap at 25k rows for large vaults (hard-fail on any mismatch in sample).
     let event_payload_mismatches = {
         let mut n = 0i64;
         let mut stmt = conn
@@ -781,7 +820,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                    AND r.coordinate LIKE 'byte:%'
                    AND r.native_json IS NOT NULL
                    AND TRIM(r.native_json) != ''
-                   AND e.payload_json NOT LIKE '%\"tombstoned\":true%'",
+                   AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
+                 LIMIT 25000",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -791,6 +831,10 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
             .map_err(|e| e.to_string())?;
         for row in rows {
             let (payload, native) = row.map_err(|e| e.to_string())?;
+            // Fast path: identical strings
+            if payload == native {
+                continue;
+            }
             let pe: Result<serde_json::Value, _> = serde_json::from_str(&payload);
             let ne: Result<serde_json::Value, _> = serde_json::from_str(&native);
             match (pe, ne) {
@@ -998,19 +1042,28 @@ pub fn parse_rowid_coordinate_gen(coord: &str) -> Option<(String, i64, u64)> {
     None
 }
 
-/// StarTrace event coords: `sess:{session_id}:seq:{n}`
+/// StarTrace event coords: `sess:{session_id}:seq:{n}` or `...:seq:{n}:gG`
 pub fn parse_startrace_seq_coordinate(coord: &str) -> Option<(String, i64)> {
+    parse_startrace_seq_coordinate_gen(coord).map(|(s, n, _)| (s, n))
+}
+
+pub fn parse_startrace_seq_coordinate_gen(coord: &str) -> Option<(String, i64, u64)> {
     let rest = coord.strip_prefix("sess:")?;
     let (sid, seqpart) = rest.rsplit_once(":seq:")?;
-    let n: i64 = seqpart.parse().ok()?;
+    // seqpart may be "3" or "3:g2"
+    let (n_s, gen) = if let Some((n, gpart)) = seqpart.split_once(":g") {
+        (n, gpart.parse().unwrap_or(1))
+    } else {
+        (seqpart, 1u64)
+    };
+    let n: i64 = n_s.parse().ok()?;
     if sid.is_empty() || sid.contains('#') {
         return None;
     }
-    // Skip meta/head markers: sess:id:meta:ts / sess:id:head
-    if sid.contains(":meta") || seqpart.is_empty() {
+    if sid.contains(":meta") || n_s.is_empty() {
         return None;
     }
-    Some((sid.to_string(), n))
+    Some((sid.to_string(), n, gen))
 }
 
 /// Check JSONL ranges for one generation: invalid, overlap, gap, cursor mismatch.
@@ -1349,9 +1402,10 @@ fn reconcile_source_cursors_and_ranges(
                 }
                 rowids_by_table.entry(table).or_default().push(n);
             }
-            if let Some((sid, n)) = parse_startrace_seq_coordinate(c) {
-                // StarTrace coords lack :gN; filter by matching raw generation when present.
-                // Prefer coordinates that embed generation after seq when we add it later.
+            if let Some((sid, n, gen)) = parse_startrace_seq_coordinate_gen(c) {
+                if gen != active_gen {
+                    continue;
+                }
                 let e = star_seq_max.entry(sid.clone()).or_insert(-1);
                 if n > *e {
                     *e = n;

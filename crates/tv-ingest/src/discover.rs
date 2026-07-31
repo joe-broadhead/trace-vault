@@ -28,7 +28,8 @@ pub fn discover_sources(cfg: &IngestConfig) -> DiscoveryReport {
             });
             continue;
         }
-        for entry in WalkDir::new(root).follow_links(false).max_depth(8) {
+        // Depth 16 covers Claude project/subagent trees and Pi session folders.
+        for entry in WalkDir::new(root).follow_links(false).max_depth(16) {
             let Ok(entry) = entry else { continue };
             let path = entry.path();
             if !path.is_file() {
