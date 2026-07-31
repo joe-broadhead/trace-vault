@@ -49,11 +49,18 @@ External audit of `89470de` found release-blocking defects. Remediation train st
 | CI cargo-deny includes **advisories** (not only licenses/bans/sources) | Done |
 | Verify: usage/file/turn/branch soft-ref orphans | Done |
 | Grok tick scale documented as provisional in provider docs + metadata | Done |
+| Legacy OpenCode/Hermes cursor: rescan unproven tables (no MAX skip) | Done |
+| Tombstone suppresses emissions + re-deletes tools/edges/occurrences | Done |
+| FTS deletes hard-fail; FTS↔docs↔tombstone reconciliation in verify | Done |
+| Raw blob hash/size/compression identity vs catalog | Done |
+| Cursor position vs last batch cursor_after.position | Done |
+| Multi-model Grok: no aggregate inherit; session aggregate row | Done |
 
 ## Remaining before any RC claim
 
 - Dual-table projection generations (transaction is current atomicity model)
-- StarTrace fixtures from **pinned upstream binary**
+- StarTrace session-row incremental observation + upstream fixtures
+- Full JSONL/SQLite range contiguity accounting
 - Sustained multi-day **live** dogfood + Joseph/independent RC approval
 - Official confirmation of Grok `costUsdTicks` USD scale (still provisional)
 - Branch protection enforced on GitHub

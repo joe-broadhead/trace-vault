@@ -373,21 +373,14 @@ impl HwCursor {
     }
 }
 
-fn max_rowid(conn: &Connection, table: &str) -> i64 {
-    if !table_exists(conn, table) {
-        return 0;
-    }
-    conn.query_row(
-        &format!("SELECT COALESCE(MAX(rowid), 0) FROM {table}"),
-        [],
-        |r| r.get(0),
-    )
-    .unwrap_or(0)
-}
-
-/// Parse composite high-water marks. Migrates legacy `stage:offset` / `done:0` cursors:
-/// terminal `done` becomes current MAX(rowid) per table so only *new* rows are read.
-fn parse_hw_cursor(cursor: &SourceCursor, conn: &Connection) -> HwCursor {
+/// Parse composite high-water marks.
+///
+/// **Safe legacy migration (audit re-P0-1):** never set a table HWM to the *current
+/// source* MAX(rowid) when that table was not proven consumed. Terminal `done` and
+/// unproven tables reset to 0 and rely on idempotent raw identity (re-scan, skip
+/// previously_seen). Setting HWM to current max would permanently skip backlog
+/// rows that the old `done` cursor never ingested.
+fn parse_hw_cursor(cursor: &SourceCursor, _conn: &Connection) -> HwCursor {
     let pos = cursor.position.as_str();
     if pos.is_empty() || pos == "0" || pos == "{}" {
         return HwCursor::default();
@@ -402,37 +395,20 @@ fn parse_hw_cursor(cursor: &SourceCursor, conn: &Connection) -> HwCursor {
             };
         }
     }
-    // Legacy stage:offset
+    // Legacy stage:offset — only trust the named stage's offset; other tables rescan from 0.
     let mut parts = pos.splitn(2, ':');
     let stage = parts.next().unwrap_or("session");
     let off = parts.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
     if stage == "done" {
-        // Was permanently stuck: resume from current maxima so growth is visible.
-        return HwCursor {
-            session: max_rowid(conn, "session"),
-            message: max_rowid(conn, "message"),
-            part: max_rowid(conn, "part"),
-            event: max_rowid(conn, "event"),
-        };
+        // Full rescan; previously_seen raw coordinates make this safe.
+        return HwCursor::default();
     }
     let mut hw = HwCursor::default();
     match stage {
         "session" => hw.session = off,
-        "message" => {
-            hw.session = max_rowid(conn, "session");
-            hw.message = off;
-        }
-        "part" => {
-            hw.session = max_rowid(conn, "session");
-            hw.message = max_rowid(conn, "message");
-            hw.part = off;
-        }
-        "event" => {
-            hw.session = max_rowid(conn, "session");
-            hw.message = max_rowid(conn, "message");
-            hw.part = max_rowid(conn, "part");
-            hw.event = off;
-        }
+        "message" => hw.message = off,
+        "part" => hw.part = off,
+        "event" => hw.event = off,
         _ => {}
     }
     hw

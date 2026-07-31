@@ -334,7 +334,24 @@ impl Vault {
 
     /// Vault-wide usage rollup (all sessions).
     pub fn usage_totals(&self) -> Result<serde_json::Value, crate::vault::StoreError> {
-        let row = self.conn().query_row(
+        // Prefer session-aggregate rows when present (Grok multi-model) so vault
+        // totals do not double-count per-model + aggregate fields.
+        let has_agg: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM usage_records WHERE model='_session_aggregate'",
+            [],
+            |r| r.get(0),
+        )?;
+        let filter = if has_agg > 0 {
+            "WHERE model='_session_aggregate' OR model IS NULL OR (
+               model IS NOT NULL AND model != '_session_aggregate'
+               AND session_id NOT IN (
+                 SELECT DISTINCT session_id FROM usage_records WHERE model='_session_aggregate'
+               )
+             )"
+        } else {
+            ""
+        };
+        let sql = format!(
             "SELECT COUNT(*),
                     COALESCE(SUM(input_tokens),0),
                     COALESCE(SUM(output_tokens),0),
@@ -343,21 +360,21 @@ impl Vault {
                     COALESCE(SUM(reasoning_tokens),0),
                     SUM(native_cost),
                     SUM(estimated_cost)
-             FROM usage_records",
-            [],
-            |r| {
-                Ok(serde_json::json!({
-                    "records": r.get::<_, i64>(0)?,
-                    "input_tokens": r.get::<_, i64>(1)?,
-                    "output_tokens": r.get::<_, i64>(2)?,
-                    "cache_read_tokens": r.get::<_, i64>(3)?,
-                    "cache_write_tokens": r.get::<_, i64>(4)?,
-                    "reasoning_tokens": r.get::<_, i64>(5)?,
-                    "native_cost_usd": r.get::<_, Option<f64>>(6)?,
-                    "estimated_cost_usd": r.get::<_, Option<f64>>(7)?,
-                }))
-            },
-        )?;
+             FROM usage_records {filter}"
+        );
+        let row = self.conn().query_row(&sql, [], |r| {
+            Ok(serde_json::json!({
+                "records": r.get::<_, i64>(0)?,
+                "input_tokens": r.get::<_, i64>(1)?,
+                "output_tokens": r.get::<_, i64>(2)?,
+                "cache_read_tokens": r.get::<_, i64>(3)?,
+                "cache_write_tokens": r.get::<_, i64>(4)?,
+                "reasoning_tokens": r.get::<_, i64>(5)?,
+                "native_cost_usd": r.get::<_, Option<f64>>(6)?,
+                "estimated_cost_usd": r.get::<_, Option<f64>>(7)?,
+                "prefers_session_aggregate": has_agg > 0,
+            }))
+        })?;
         Ok(row)
     }
 }

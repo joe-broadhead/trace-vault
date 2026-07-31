@@ -95,8 +95,8 @@ impl Vault {
         ] {
             c.execute(&format!("DELETE FROM {t}"), [])?;
         }
-        // FTS rebuild
-        c.execute("DELETE FROM search_fts", []).ok();
+        // FTS rebuild — hard fail (do not swallow errors; audit P0-3).
+        c.execute("DELETE FROM search_fts", [])?;
         Ok(())
     }
 
@@ -669,7 +669,7 @@ impl Vault {
     pub fn rebuild_search_index(&self) -> Result<u64, crate::vault::StoreError> {
         let c = self.conn();
         c.execute("DELETE FROM search_docs", [])?;
-        c.execute("DELETE FROM search_fts", []).ok();
+        c.execute("DELETE FROM search_fts", [])?;
         // Never index tombstoned / excluded raw evidence (anti-resurrection).
         let mut stmt = c.prepare(
             "SELECT e.id, e.session_id, e.event_type, e.native_type, e.payload_json
@@ -905,8 +905,10 @@ fn extract_usage_records(root: &Value) -> Vec<UsageExtract> {
         seen_blobs.push(root.clone());
     }
 
-    // Grok per-model breakdown — inherit aggregate fields missing on model objects
-    // (e.g. reasoningTokens often only on parent usage; audit re-P0-4).
+    // Grok per-model breakdown.
+    // Inherit aggregate-only fields ONLY when there is exactly one model
+    // (exclusive attribution). Multi-model: do not duplicate session totals
+    // into every model row (audit re-P0-6).
     if let Some(model_usage) = root
         .pointer("/params/update/usage/modelUsage")
         .or_else(|| root.pointer("/usage/modelUsage"))
@@ -918,34 +920,47 @@ fn extract_usage_records(root: &Value) -> Vec<UsageExtract> {
             .cloned()
             .unwrap_or(json!({}));
         let parent = parse_usage_blob(&parent_usage, root);
+        let single_model = model_usage.len() == 1;
         for (model, blob) in model_usage {
             let mut u = parse_usage_blob(blob, root);
             u.model = Some(model.clone());
             if u.provider.is_none() {
                 u.provider = Some("grok".into());
             }
-            // Fill gaps from aggregate usage when model blob omits a field.
-            if u.reasoning.is_none() {
-                u.reasoning = parent.reasoning;
-            }
-            if u.cache_read.is_none() {
-                u.cache_read = parent.cache_read;
-            }
-            if u.cache_write.is_none() {
-                u.cache_write = parent.cache_write;
-            }
-            if u.native_cost.is_none() {
-                u.native_cost = parent.native_cost;
-            }
-            if u.input.is_none() {
-                u.input = parent.input;
-            }
-            if u.output.is_none() {
-                u.output = parent.output;
+            if single_model {
+                if u.reasoning.is_none() {
+                    u.reasoning = parent.reasoning;
+                }
+                if u.cache_read.is_none() {
+                    u.cache_read = parent.cache_read;
+                }
+                if u.cache_write.is_none() {
+                    u.cache_write = parent.cache_write;
+                }
+                if u.native_cost.is_none() {
+                    u.native_cost = parent.native_cost;
+                }
+                if u.input.is_none() {
+                    u.input = parent.input;
+                }
+                if u.output.is_none() {
+                    u.output = parent.output;
+                }
             }
             if has_any_tokens(&u) {
                 out.push(u);
             }
+        }
+        // Multi-model without exclusive attribution: emit session aggregate as a
+        // single extra row with model="_session_aggregate" so vault totals can
+        // prefer it; per-model rows keep only model-native fields.
+        if !single_model && has_any_tokens(&parent) {
+            let mut agg = parent;
+            agg.model = Some("_session_aggregate".into());
+            if agg.provider.is_none() {
+                agg.provider = Some("grok".into());
+            }
+            out.push(agg);
         }
         if !out.is_empty() {
             return out;
@@ -1480,6 +1495,42 @@ mod tests {
         assert_eq!(docs_before, docs_after);
         assert_eq!(s1.search_docs, s2.search_docs);
         assert_eq!(s1.branches, s2.branches);
+    }
+
+    #[test]
+    fn multi_model_does_not_duplicate_aggregate_into_each_model() {
+        let v = json!({
+            "params": {
+                "update": {
+                    "usage": {
+                        "inputTokens": 1000,
+                        "outputTokens": 100,
+                        "reasoningTokens": 50,
+                        "costUsdTicks": 1_000_000_000i64,
+                        "modelUsage": {
+                            "model-a": { "inputTokens": 600, "outputTokens": 40 },
+                            "model-b": { "inputTokens": 400, "outputTokens": 60 }
+                        }
+                    }
+                }
+            }
+        });
+        let rows = extract_usage_records(&v);
+        let models: Vec<_> = rows
+            .iter()
+            .filter(|r| r.model.as_deref() != Some("_session_aggregate"))
+            .collect();
+        assert_eq!(models.len(), 2);
+        // Must not inherit aggregate reasoning/cost onto each model.
+        for m in &models {
+            assert!(m.reasoning.is_none(), "multi-model must not inherit reasoning");
+            assert!(m.native_cost.is_none(), "multi-model must not inherit native_cost");
+        }
+        assert!(
+            rows.iter()
+                .any(|r| r.model.as_deref() == Some("_session_aggregate") && r.reasoning == Some(50)),
+            "session aggregate should retain reasoning"
+        );
     }
 
     #[test]

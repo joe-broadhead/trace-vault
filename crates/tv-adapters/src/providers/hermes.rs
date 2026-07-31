@@ -237,19 +237,7 @@ fn table_exists(conn: &Connection, name: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn max_rowid(conn: &Connection, table: &str) -> i64 {
-    if !table_exists(conn, table) {
-        return 0;
-    }
-    conn.query_row(
-        &format!("SELECT COALESCE(MAX(rowid),0) FROM {table}"),
-        [],
-        |r| r.get(0),
-    )
-    .unwrap_or(0)
-}
-
-fn parse_hw(cursor: &SourceCursor, conn: &Connection) -> Hw {
+fn parse_hw(cursor: &SourceCursor, _conn: &Connection) -> Hw {
     let pos = cursor.position.as_str();
     if pos.is_empty() || pos == "0" {
         return Hw::default();
@@ -262,12 +250,12 @@ fn parse_hw(cursor: &SourceCursor, conn: &Connection) -> Hw {
             };
         }
     }
-    // Legacy: messages:N or sessions:N — migrate so sessions stay live
+    // Legacy one-way cursors: only trust the named table; never set the other to
+    // current source MAX (that skips backlog created while the old cursor was stuck).
     if let Some(rest) = pos.strip_prefix("messages:") {
-        let m = rest.parse().unwrap_or(0);
         return Hw {
-            sessions: max_rowid(conn, "sessions"),
-            messages: m,
+            sessions: 0, // rescan sessions; raw identity is idempotent
+            messages: rest.parse().unwrap_or(0),
         };
     }
     if let Some(rest) = pos.strip_prefix("sessions:") {
@@ -276,10 +264,9 @@ fn parse_hw(cursor: &SourceCursor, conn: &Connection) -> Hw {
             messages: 0,
         };
     }
-    // Bare number was old messages cursor
     if let Ok(n) = pos.parse::<i64>() {
         return Hw {
-            sessions: max_rowid(conn, "sessions"),
+            sessions: 0,
             messages: n,
         };
     }

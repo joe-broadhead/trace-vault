@@ -314,6 +314,8 @@ impl Vault {
                 .optional()?;
             if existing.is_some() {
                 stats.previously_seen += 1;
+                // Do not insert raw again; emissions for this raw are still in `emissions`
+                // and must respect tombstones (handled below).
                 continue;
             }
 
@@ -439,7 +441,56 @@ impl Vault {
             }
         }
 
+        // Preload tombstoned raw ids for this batch so emissions cannot resurrect graph.
+        let mut tombstoned_raws: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for rec in records {
+            let raw_id = tv_domain::ids::raw_record_id(
+                &rec.coordinate.installation_id,
+                &rec.coordinate.source_id,
+                &rec.coordinate.coordinate,
+                &rec.content_hash,
+            )
+            .into_string();
+            let tomb: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM tombstones WHERE entity_kind='raw_record' AND entity_id=?1",
+                    params![raw_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if tomb > 0 {
+                tombstoned_raws.insert(raw_id);
+            } else {
+                // Also treat excluded raw as non-resurrectable for emissions.
+                let excl: Option<String> = tx
+                    .query_row(
+                        "SELECT parse_state FROM raw_records WHERE id=?1",
+                        params![raw_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if excl.as_deref() == Some("excluded") {
+                    tombstoned_raws.insert(raw_id);
+                }
+            }
+        }
+
         for em in emissions {
+            if tombstoned_raws.contains(&em.raw_record_id) {
+                continue;
+            }
+            // Defense in depth: skip if DB already has a tombstone for this raw.
+            let tomb: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM tombstones WHERE entity_kind='raw_record' AND entity_id=?1",
+                    params![em.raw_record_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if tomb > 0 {
+                continue;
+            }
             match &em.entity {
                 tv_domain::canonical::CanonicalEntity::Session(s) => {
                     tx.execute(
@@ -584,17 +635,27 @@ impl Vault {
                      WHERE id=?1",
                     params![raw_id],
                 )?;
+                // Hard FTS delete (must not ignore errors — audit P0-3).
                 tx.execute(
                     "DELETE FROM search_fts WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
                     params![raw_id],
-                )
-                .ok();
+                )?;
                 tx.execute(
                     "DELETE FROM search_docs WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
                     params![raw_id],
                 )?;
                 tx.execute(
                     "UPDATE events SET payload_json='{\"redacted\":true,\"tombstoned\":true}' WHERE raw_record_id=?1",
+                    params![raw_id],
+                )?;
+                // Re-strip graph objects if a race resurrected them earlier in the batch.
+                tx.execute(
+                    "DELETE FROM tool_executions WHERE raw_record_id=?1",
+                    params![raw_id],
+                )?;
+                tx.execute("DELETE FROM edges WHERE raw_record_id=?1", params![raw_id])?;
+                tx.execute(
+                    "DELETE FROM occurrences WHERE raw_record_id=?1",
                     params![raw_id],
                 )?;
             }

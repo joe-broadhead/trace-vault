@@ -373,12 +373,15 @@ impl Vault {
             "UPDATE events SET payload_json='{\"redacted\":true,\"tombstoned\":true}' WHERE raw_record_id=?1",
             [raw_record_id],
         )?;
-        // Strip search surfaces for this raw's events.
+        // Strip search surfaces for this raw's events (hard fail on FTS errors).
         tx.execute(
-            "DELETE FROM search_fts WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
+            "DELETE FROM search_fts WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)
+               OR doc_id IN (
+                 SELECT doc_id FROM search_docs
+                 WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)
+               )",
             [raw_record_id],
-        )
-        .ok();
+        )?;
         tx.execute(
             "DELETE FROM search_docs WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
             [raw_record_id],
@@ -391,6 +394,14 @@ impl Vault {
         tx.execute("DELETE FROM edges WHERE raw_record_id=?1", [raw_record_id])?;
         tx.execute(
             "DELETE FROM occurrences WHERE raw_record_id=?1",
+            [raw_record_id],
+        )?;
+        tx.execute(
+            "DELETE FROM usage_records WHERE raw_record_id=?1",
+            [raw_record_id],
+        )?;
+        tx.execute(
+            "DELETE FROM file_effects WHERE raw_record_id=?1",
             [raw_record_id],
         )?;
         tx.execute(

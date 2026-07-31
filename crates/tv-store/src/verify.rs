@@ -37,6 +37,10 @@ pub struct VerifyReport {
     pub file_effect_orphans: i64,
     pub turn_ref_orphans: i64,
     pub branch_ref_orphans: i64,
+    pub fts_orphan_rows: i64,
+    pub search_docs_missing_fts: i64,
+    pub fts_tombstone_leaks: i64,
+    pub cursor_batch_mismatches: i64,
     pub notes: Vec<String>,
 }
 
@@ -192,10 +196,26 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
               )",
     )?;
 
-    // Tombstoned content must not appear in search.
+    // Tombstoned content must not appear in search_docs.
     let tombstone_leaks_in_search = count(
         "SELECT COUNT(*) FROM search_docs d
          JOIN events e ON e.id = d.event_id
+         JOIN raw_records r ON r.id = e.raw_record_id
+         WHERE r.parse_state='excluded'
+            OR EXISTS (SELECT 1 FROM tombstones t WHERE t.entity_kind='raw_record' AND t.entity_id=r.id)",
+    )?;
+    // FTS must stay in lockstep with search_docs and must not retain tombstoned evidence.
+    let fts_orphan_rows = count(
+        "SELECT COUNT(*) FROM search_fts f
+         WHERE NOT EXISTS (SELECT 1 FROM search_docs d WHERE d.doc_id = f.doc_id)",
+    )?;
+    let search_docs_missing_fts = count(
+        "SELECT COUNT(*) FROM search_docs d
+         WHERE NOT EXISTS (SELECT 1 FROM search_fts f WHERE f.doc_id = d.doc_id)",
+    )?;
+    let fts_tombstone_leaks = count(
+        "SELECT COUNT(*) FROM search_fts f
+         JOIN events e ON e.id = f.event_id
          JOIN raw_records r ON r.id = e.raw_record_id
          WHERE r.parse_state='excluded'
             OR EXISTS (SELECT 1 FROM tombstones t WHERE t.entity_kind='raw_record' AND t.entity_id=r.id)",
@@ -253,21 +273,53 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                         }
                     }
                 }
-                Ok(RawPayload::Blob { hash, .. }) => {
-                    let n: i64 = conn
-                        .query_row(
-                            "SELECT COUNT(*) FROM blobs WHERE hash_hex=?1",
-                            [&hash.hex],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(0);
-                    if n == 0 {
-                        raw_blob_ref_orphans += 1;
-                        if raw_blob_ref_orphans <= 5 {
+                Ok(RawPayload::Blob {
+                    hash,
+                    size_bytes,
+                    compression,
+                }) => {
+                    // raw content_hash must equal payload blob hash (audit P0-5).
+                    if hash.hex != expected {
+                        raw_hash_mismatches += 1;
+                        if raw_hash_mismatches <= 5 {
                             notes.push(format!(
-                                "raw blob ref missing id={id} hash={}",
-                                hash.hex
+                                "raw content_hash != payload blob hash id={id}"
                             ));
+                        }
+                    }
+                    let blob_row: Option<(i64, Option<String>)> = conn
+                        .query_row(
+                            "SELECT size_bytes, compression FROM blobs WHERE hash_hex=?1",
+                            [&hash.hex],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .ok();
+                    match blob_row {
+                        None => {
+                            raw_blob_ref_orphans += 1;
+                            if raw_blob_ref_orphans <= 5 {
+                                notes.push(format!(
+                                    "raw blob ref missing id={id} hash={}",
+                                    hash.hex
+                                ));
+                            }
+                        }
+                        Some((blob_size, blob_comp)) => {
+                            if size_bytes > 0 && blob_size > 0 && size_bytes as i64 != blob_size {
+                                raw_hash_mismatches += 1;
+                                notes.push(format!(
+                                    "raw blob size mismatch id={id} payload={size_bytes} blob={blob_size}"
+                                ));
+                            }
+                            let pc = compression.as_deref();
+                            let bc = blob_comp.as_deref();
+                            if pc != bc {
+                                // Treat encoding disagreement as integrity issue.
+                                raw_hash_mismatches += 1;
+                                notes.push(format!(
+                                    "raw blob compression mismatch id={id} payload={pc:?} blob={bc:?}"
+                                ));
+                            }
                         }
                     }
                 }
@@ -438,6 +490,36 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
             "tombstoned content still searchable ({tombstone_leaks_in_search})"
         ));
     }
+    if fts_orphan_rows > 0 {
+        notes.push(format!("fts_orphan_rows={fts_orphan_rows}"));
+    }
+    if search_docs_missing_fts > 0 {
+        notes.push(format!("search_docs_missing_fts={search_docs_missing_fts}"));
+    }
+    if fts_tombstone_leaks > 0 {
+        notes.push(format!("fts_tombstone_leaks={fts_tombstone_leaks}"));
+    }
+
+    // Cursor vs last committed batch: position must match json_extract of cursor_after
+    // (batches store full SourceCursor JSON; source_cursors stores position text).
+    let cursor_batch_mismatches = count(
+        "SELECT COUNT(*) FROM source_cursors sc
+         WHERE EXISTS (
+           SELECT 1 FROM ingest_batches ib WHERE ib.source_id = sc.source_id
+         )
+         AND sc.position != COALESCE((
+           SELECT json_extract(ib.cursor_after, '$.position')
+           FROM ingest_batches ib
+           WHERE ib.source_id = sc.source_id
+           ORDER BY ib.committed_at DESC, ib.batch_index DESC
+           LIMIT 1
+         ), sc.position)",
+    )?;
+    if cursor_batch_mismatches > 0 {
+        notes.push(format!(
+            "cursor_batch_mismatches={cursor_batch_mismatches} (source cursor != last batch cursor_after.position)"
+        ));
+    }
 
     if blob_hash_mismatches > 0 {
         notes.push(format!("blob_hash_mismatches={blob_hash_mismatches}"));
@@ -501,7 +583,11 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         && usage_ref_orphans == 0
         && file_effect_orphans == 0
         && turn_ref_orphans == 0
-        && branch_ref_orphans == 0;
+        && branch_ref_orphans == 0
+        && fts_orphan_rows == 0
+        && search_docs_missing_fts == 0
+        && fts_tombstone_leaks == 0
+        && cursor_batch_mismatches == 0;
 
     Ok(VerifyReport {
         ok,
@@ -528,6 +614,10 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         file_effect_orphans,
         turn_ref_orphans,
         branch_ref_orphans,
+        fts_orphan_rows,
+        search_docs_missing_fts,
+        fts_tombstone_leaks,
+        cursor_batch_mismatches,
         notes,
     })
 }
