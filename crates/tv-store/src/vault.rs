@@ -562,7 +562,27 @@ impl Vault {
                     )?;
                 }
                 tv_domain::canonical::CanonicalEntity::ToolExecution(t) => {
-                    // Merge call/result halves instead of discarding the second INSERT.
+                    // Merge call/result halves; retain both raw provenance ids in metadata
+                    // (audit re-P1-6: deleting either half must find the tool row).
+                    let existing_meta: Option<String> = tx
+                        .query_row(
+                            "SELECT metadata_json FROM tool_executions WHERE id=?1",
+                            [&t.id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let mut meta = t.metadata.clone();
+                    if let Some(s) = existing_meta {
+                        if let Ok(old) = serde_json::from_str::<serde_json::Value>(&s) {
+                            meta = merge_json_objects(old, meta);
+                        }
+                    }
+                    meta = attach_tool_raw_provenance(
+                        meta,
+                        &em.raw_record_id,
+                        t.call_event_id.is_some(),
+                        t.result_event_id.is_some(),
+                    );
                     tx.execute(
                         "INSERT INTO tool_executions(id, session_id, call_event_id, result_event_id,
                          tool_name, status, metadata_json, raw_record_id)
@@ -574,9 +594,11 @@ impl Vault {
                            status=CASE
                              WHEN excluded.status != '' AND excluded.status != 'unknown'
                                THEN excluded.status ELSE tool_executions.status END,
-                           metadata_json=CASE
-                             WHEN length(excluded.metadata_json) > length(tool_executions.metadata_json)
-                               THEN excluded.metadata_json ELSE tool_executions.metadata_json END",
+                           metadata_json=excluded.metadata_json,
+                           raw_record_id=CASE
+                             WHEN tool_executions.raw_record_id IS NULL OR tool_executions.raw_record_id=''
+                               THEN excluded.raw_record_id
+                             ELSE tool_executions.raw_record_id END",
                         params![
                             t.id,
                             t.session_id,
@@ -584,7 +606,7 @@ impl Vault {
                             t.result_event_id,
                             t.tool_name,
                             t.status,
-                            serde_json::to_string(&t.metadata).unwrap(),
+                            meta.to_string(),
                             em.raw_record_id
                         ],
                     )?;
@@ -721,6 +743,52 @@ impl Vault {
         verify::verify(&self.conn, &self.root).map_err(StoreError::Invalid)
     }
 
+    /// Persist a source-observation manifest for restore-grade accounting.
+    /// Soft-creates the table so older vaults upgrade without a schema bump.
+    pub fn record_source_observation_manifest(
+        &self,
+        source_id: &str,
+        generation: u64,
+        kind: &str,
+        manifest: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS source_observation_manifests (
+                id TEXT PRIMARY KEY NOT NULL,
+                source_id TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                manifest_json TEXT NOT NULL,
+                content_hash_hex TEXT NOT NULL,
+                observed_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_src_obs_manifest
+               ON source_observation_manifests(source_id, generation);",
+        )?;
+        let body = manifest.to_string();
+        let hash = ContentHash::sha256_bytes(body.as_bytes());
+        let id = tv_domain::ids::DeterministicId::from_parts(
+            "som",
+            &[source_id, &generation.to_string(), &hash.hex],
+        )
+        .into_string();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO source_observation_manifests(
+               id, source_id, generation, kind, manifest_json, content_hash_hex, observed_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                id,
+                source_id,
+                generation as i64,
+                kind,
+                body,
+                hash.hex,
+                now_utc().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn record_schema_observation(
         &self,
         source_id: &str,
@@ -772,6 +840,56 @@ fn parse_state_str(s: &ParseState) -> &'static str {
         ParseState::Quarantined => "quarantined",
         ParseState::Failed => "failed",
     }
+}
+
+fn merge_json_objects(
+    mut base: serde_json::Value,
+    overlay: serde_json::Value,
+) -> serde_json::Value {
+    match (base.as_object_mut(), overlay.as_object()) {
+        (Some(b), Some(o)) => {
+            for (k, v) in o {
+                b.insert(k.clone(), v.clone());
+            }
+            base
+        }
+        _ => overlay,
+    }
+}
+
+/// Record call/result raw_record_ids as arrays on tool metadata for dual provenance.
+fn attach_tool_raw_provenance(
+    mut meta: serde_json::Value,
+    raw_id: &str,
+    is_call: bool,
+    is_result: bool,
+) -> serde_json::Value {
+    if !meta.is_object() {
+        meta = serde_json::json!({});
+    }
+    let map = meta.as_object_mut().unwrap();
+    let push = |key: &str, map: &mut serde_json::Map<String, serde_json::Value>| {
+        let mut arr = map
+            .get(key)
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let already = arr.iter().any(|x| x.as_str() == Some(raw_id));
+        if !already {
+            arr.push(serde_json::Value::String(raw_id.to_string()));
+        }
+        map.insert(key.to_string(), serde_json::Value::Array(arr));
+    };
+    if is_call {
+        push("call_raw_record_ids", map);
+    }
+    if is_result {
+        push("result_raw_record_ids", map);
+    }
+    if !is_call && !is_result {
+        push("raw_record_ids", map);
+    }
+    meta
 }
 
 #[cfg(test)]

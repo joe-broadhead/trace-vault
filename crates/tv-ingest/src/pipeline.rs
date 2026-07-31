@@ -4,7 +4,7 @@ use crate::jsonl::{file_fingerprint, JsonlReader};
 use crate::sqlite_snap::{
     cleanup_snapshot, compose_content_fingerprint, compose_fp_full, compose_fp_with_cb,
     extract_tag, hwm_sample_mutated, scavenge_stale_snapshots, snapshot_sqlite,
-    split_content_fingerprint, sqlite_hwm_content_sample,
+    split_content_fingerprint, sqlite_hwm_content_sample, sqlite_observation_manifest,
 };
 use tv_adapters::{registry, AdapterContext, JsonlLine};
 use tv_domain::raw::ParseState;
@@ -570,6 +570,54 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                     cursor = after;
                 }
             }
+            // Source observation manifest for restore-grade accounting (audit re-P0-3).
+            let raw_count: i64 = vault
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM raw_records WHERE source_id=?1",
+                    [&src.id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let manifest = if let Some(ref snap) = snap_path {
+                let mut m = sqlite_observation_manifest(
+                    snap,
+                    &cursor.position,
+                    cursor.generation.max(1),
+                )
+                .unwrap_or_else(|_| {
+                    serde_json::json!({
+                        "kind": "sqlite",
+                        "generation": cursor.generation.max(1),
+                        "position": cursor.position,
+                    })
+                });
+                if let Some(obj) = m.as_object_mut() {
+                    obj.insert("raw_count".into(), serde_json::json!(raw_count));
+                    obj.insert("file_fp".into(), serde_json::json!(file_fp_opt.clone()));
+                }
+                m
+            } else {
+                let pos: u64 = cursor.position.parse().unwrap_or(0);
+                serde_json::json!({
+                    "kind": "jsonl",
+                    "generation": cursor.generation.max(1),
+                    "cursor_byte": pos,
+                    "raw_count": raw_count,
+                    "file_fp": file_fp_opt,
+                    "boundary": crate::jsonl::cursor_boundary_digest(&src.path, pos).ok(),
+                })
+            };
+            let kind = match src.kind {
+                SourceKind::SqliteDb => "sqlite",
+                _ => "jsonl",
+            };
+            let _ = vault.record_source_observation_manifest(
+                &src.id,
+                cursor.generation.max(1),
+                kind,
+                &manifest,
+            );
         }
         if let Some(ref snap) = snap_path {
             cleanup_snapshot(snap);

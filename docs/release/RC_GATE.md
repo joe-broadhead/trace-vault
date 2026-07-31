@@ -30,10 +30,13 @@
 - [ ] Cosign/sigstore public-trust signatures (openssl private ok for alpha)
 - [ ] Human independent review + Joseph sign-off
 - [ ] Full canonical re-projection vs raw evidence (partial: search_docs↔payload)
-- [x] Mutable SQLite HWM sample from **snapshot** (max-row; not full 1..=HWM)
+- [x] Mutable SQLite HWM multi-row sample from **snapshot** (window=32)
+- [x] Source observation manifests + verify raw_count floor
 - [x] JSONL cursor-boundary digest on append
 - [x] Blob delete outbox (post-commit remove + drain on open)
 - [x] Cumulative usage monotonic field merge
+- [x] Tool dual provenance ids; tombstone-aware turn derive
+- [x] Deterministic export id + include_raw payloads
 - [x] Support-bundle config secret redaction
 - [x] Temporary SQLite snapshot cleanup + scavenger
 - [x] Portable-path source identity with path-keyed upsert reuse

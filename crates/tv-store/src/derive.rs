@@ -8,7 +8,7 @@ use tv_domain::ids::DeterministicId;
 use tv_domain::time::now_utc;
 use uuid::Uuid;
 
-pub const DERIVATION_VERSION: &str = "m3-derive-0.3.0-usage-merge";
+pub const DERIVATION_VERSION: &str = "m3-derive-0.3.1-tombstone-turns";
 
 fn max_opt_i64(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     match (a, b) {
@@ -120,9 +120,19 @@ impl Vault {
 
     fn derive_turns(&self) -> Result<u64, crate::vault::StoreError> {
         let c = self.conn();
+        // Exclude tombstoned / excluded raw observations so rebuild cannot
+        // resurrect structural turns from redacted events (audit re-P1-6).
         let mut stmt = c.prepare(
-            "SELECT id, session_id, sequence, event_type, native_type, occurred_at, payload_json
-             FROM events ORDER BY session_id, COALESCE(sequence, 0), id",
+            "SELECT e.id, e.session_id, e.sequence, e.event_type, e.native_type, e.occurred_at, e.payload_json
+             FROM events e
+             JOIN raw_records r ON r.id = e.raw_record_id
+             WHERE r.parse_state != 'excluded'
+               AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
+               AND NOT EXISTS (
+                 SELECT 1 FROM tombstones t
+                 WHERE t.entity_kind='raw_record' AND t.entity_id=r.id
+               )
+             ORDER BY e.session_id, COALESCE(e.sequence, 0), e.id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((

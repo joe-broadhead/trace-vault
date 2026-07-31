@@ -397,8 +397,24 @@ impl Vault {
             [raw_record_id],
         )?;
         // Soft-drop derived rows that only exist for this raw.
+        // Direct raw anchor + dual-provenance metadata arrays (call/result halves).
         tx.execute(
-            "DELETE FROM tool_executions WHERE raw_record_id=?1",
+            "DELETE FROM tool_executions WHERE raw_record_id=?1
+               OR EXISTS (
+                 SELECT 1 FROM json_each(
+                   COALESCE(json_extract(metadata_json, '$.call_raw_record_ids'), '[]')
+                 ) WHERE value = ?1
+               )
+               OR EXISTS (
+                 SELECT 1 FROM json_each(
+                   COALESCE(json_extract(metadata_json, '$.result_raw_record_ids'), '[]')
+                 ) WHERE value = ?1
+               )
+               OR EXISTS (
+                 SELECT 1 FROM json_each(
+                   COALESCE(json_extract(metadata_json, '$.raw_record_ids'), '[]')
+                 ) WHERE value = ?1
+               )",
             [raw_record_id],
         )?;
         tx.execute("DELETE FROM edges WHERE raw_record_id=?1", [raw_record_id])?;

@@ -644,6 +644,71 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
     let (jsonl_range_issues, sqlite_hwm_issues) =
         reconcile_source_cursors_and_ranges(conn, &mut notes)?;
 
+    // Source observation manifests: raw_count must not be below the last declared count.
+    let mut manifest_issues = 0i64;
+    {
+        // Soft: table may not exist on pre-manifest vaults.
+        let has_table: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='source_observation_manifests'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_table > 0 {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT m.source_id, m.generation, m.manifest_json
+                     FROM source_observation_manifests m
+                     INNER JOIN (
+                       SELECT source_id, MAX(observed_at) AS mx
+                       FROM source_observation_manifests GROUP BY source_id
+                     ) last ON last.source_id = m.source_id AND last.mx = m.observed_at",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut note_budget = 10i64;
+            for row in rows {
+                let (sid, gen, body) = row.map_err(|e| e.to_string())?;
+                let declared: i64 = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v.get("raw_count").and_then(|x| x.as_i64()))
+                    .unwrap_or(-1);
+                if declared < 0 {
+                    continue;
+                }
+                let actual: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM raw_records WHERE source_id=?1",
+                        [&sid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                // Allow growth after the manifest (later ingest) but not silent shrinkage.
+                if actual < declared {
+                    manifest_issues += 1;
+                    if note_budget > 0 {
+                        notes.push(format!(
+                            "source_manifest source={sid} gen={gen}: raw_count={actual} < declared={declared}"
+                        ));
+                        note_budget -= 1;
+                    }
+                }
+            }
+            if manifest_issues > 0 {
+                notes.push(format!("source_manifest_issues={manifest_issues}"));
+            }
+        }
+    }
+
     if blob_hash_mismatches > 0 {
         notes.push(format!("blob_hash_mismatches={blob_hash_mismatches}"));
     }
@@ -718,7 +783,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         && sqlite_hwm_issues == 0
         && event_raw_hash_mismatches == 0
         && fts_content_mismatches == 0
-        && search_payload_mismatches == 0;
+        && search_payload_mismatches == 0
+        && manifest_issues == 0;
 
     Ok(VerifyReport {
         ok,

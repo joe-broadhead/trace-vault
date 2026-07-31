@@ -276,11 +276,30 @@ impl Adapter for OpenCodeAdapter {
                     .and_then(|x| x.as_str())
                     .unwrap_or("part")
                     .to_string();
-                let sess_key = sess
-                    .clone()
-                    .or(msg_sess.clone())
-                    .or_else(|| msg_id.clone())
-                    .unwrap_or_else(|| format!("part-{id}"));
+                // Unresolved session: keep raw losslessly but do not emit a canonical
+                // event under a synthetic session (audit re-P1-5: orphan part must not
+                // fail the batch via FK / invent a session).
+                let resolved_sess = sess.clone().or(msg_sess.clone());
+                if resolved_sess.is_none() {
+                    let (_raw_id, env) = raw_envelope(
+                        ctx,
+                        hash,
+                        &bytes,
+                        rowid_coord("part", rowid, ctx.source.generation),
+                        &native,
+                        Some(id.clone()),
+                        ParseState::Quarantined,
+                        Some(format!(
+                            "opencode part {id}: no session_id and message_id unresolved"
+                        )),
+                        Some(full),
+                        fp.clone(),
+                        self.parser_version(),
+                    );
+                    raws.push(env);
+                    continue;
+                }
+                let sess_key = resolved_sess.clone().unwrap();
                 let (raw_id, env) = raw_envelope(
                     ctx,
                     hash.clone(),
@@ -295,16 +314,14 @@ impl Adapter for OpenCodeAdapter {
                     self.parser_version(),
                 );
                 let sid = session_id(&ctx.installation_id, "opencode", &sess_key);
-                if sess.as_ref().or(msg_sess.as_ref()).is_some() {
-                    ems.push(emit_session(
-                        &raw_id,
-                        "opencode",
-                        &sid,
-                        sess.or(msg_sess),
-                        None,
-                        json!({}),
-                    ));
-                }
+                ems.push(emit_session(
+                    &raw_id,
+                    "opencode",
+                    &sid,
+                    resolved_sess,
+                    None,
+                    json!({}),
+                ));
                 ems.push(emit_event(
                     &raw_id,
                     &event_id(&sid, &["part", &id]),

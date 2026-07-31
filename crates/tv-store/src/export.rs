@@ -6,12 +6,11 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 use tv_domain::hash::ContentHash;
-use tv_domain::time::now_utc;
-use uuid::Uuid;
 
 #[derive(Debug, Serialize)]
 pub struct ExportManifest {
     pub export_id: String,
+    /// Content-addressed epoch from vault stats (not wall-clock) for determinism.
     pub created_at: String,
     pub contract_version: String,
     pub derivation_version: String,
@@ -33,10 +32,25 @@ impl Vault {
         include_raw: bool,
     ) -> Result<ExportManifest, crate::vault::StoreError> {
         fs::create_dir_all(dest_dir)?;
-        let export_id = Uuid::new_v4().to_string();
+        // Deterministic export id from vault content counts + contract (audit re-P2-3).
+        let raw_n: i64 = self
+            .conn()
+            .query_row("SELECT COUNT(*) FROM raw_records", [], |r| r.get(0))?;
+        let evt_n: i64 = self
+            .conn()
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+        let sess_n: i64 = self
+            .conn()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?;
+        let seed = format!(
+            "export:{}:raw={raw_n}:evt={evt_n}:sess={sess_n}:raw={include_raw}",
+            tv_domain::CONTRACT_VERSION
+        );
+        let export_id = ContentHash::sha256_bytes(seed.as_bytes()).hex;
+        let created_at = format!("content-addressed:{export_id}");
         let mut files = Vec::new();
 
-        // sessions
+        // sessions (ordered for determinism)
         let sessions = self.list_sessions(10_000)?;
         files.push(write_json(dest_dir, "sessions.json", &sessions)?);
 
@@ -65,7 +79,7 @@ impl Vault {
 
         // lineage edges
         let mut cstmt = self.conn().prepare(
-            "SELECT id, from_id, to_id, correlation_type, confidence, evidence_json FROM correlations",
+            "SELECT id, from_id, to_id, correlation_type, confidence, evidence_json FROM correlations ORDER BY id",
         )?;
         let corrs: Vec<serde_json::Value> = cstmt
             .query_map([], |r| {
@@ -84,7 +98,7 @@ impl Vault {
 
         // turns
         let mut tstmt = self.conn().prepare(
-            "SELECT id, session_id, sequence, status, summary, derivation_version FROM turns",
+            "SELECT id, session_id, sequence, status, summary, derivation_version FROM turns ORDER BY session_id, COALESCE(sequence,0), id",
         )?;
         let turns: Vec<serde_json::Value> = tstmt
             .query_map([], |r| {
@@ -103,7 +117,8 @@ impl Vault {
 
         if include_raw {
             let mut rstmt = self.conn().prepare(
-                "SELECT id, source_id, coordinate, content_hash_hex, native_type, parse_state FROM raw_records",
+                "SELECT id, source_id, coordinate, content_hash_hex, native_type, parse_state, payload_json
+                 FROM raw_records ORDER BY source_id, coordinate, id",
             )?;
             let raws: Vec<serde_json::Value> = rstmt
                 .query_map([], |r| {
@@ -114,6 +129,9 @@ impl Vault {
                         "content_hash": r.get::<_, String>(3)?,
                         "native_type": r.get::<_, String>(4)?,
                         "parse_state": r.get::<_, String>(5)?,
+                        // Include sealed payload envelope (inline hex or blob ref) so
+                        // include_raw is actual evidence, not metadata-only (audit re-P2-3).
+                        "payload": r.get::<_, String>(6)?,
                     }))
                 })?
                 .filter_map(|x| x.ok())
@@ -132,7 +150,7 @@ impl Vault {
 
         let manifest = ExportManifest {
             export_id: export_id.clone(),
-            created_at: now_utc().to_rfc3339(),
+            created_at,
             contract_version: tv_domain::CONTRACT_VERSION.into(),
             derivation_version: crate::derive::DERIVATION_VERSION.into(),
             files: files.clone(),

@@ -153,8 +153,40 @@ pub fn scavenge_stale_snapshots(snap_dir: &Path) {
     }
 }
 
-/// Row sample string before final digest — used for cross-run mutation compare.
-/// Format: `key=hwm:content16;key2=hwm2:content16` (sorted).
+/// How many trailing rowids (including HWM) to content-sample per table.
+/// Covers in-place updates below the tip, not only the max row (audit re-P0-1).
+pub const HWM_SAMPLE_WINDOW: i64 = 32;
+
+fn hash_sqlite_row(conn: &Connection, table: &str, rowid: i64) -> Option<String> {
+    let sql = format!("SELECT * FROM \"{table}\" WHERE rowid=?1");
+    let mut stmt = conn.prepare(&sql).ok()?;
+    let col_count = stmt.column_count();
+    let row = stmt
+        .query_row([rowid], |r| {
+            let mut cells = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let cell = r.get::<_, String>(i).unwrap_or_else(|_| {
+                    r.get::<_, i64>(i)
+                        .map(|n| n.to_string())
+                        .or_else(|_| {
+                            r.get::<_, Vec<u8>>(i)
+                                .map(|b| ContentHash::sha256_bytes(&b).hex)
+                        })
+                        .or_else(|_| r.get::<_, f64>(i).map(|n| n.to_string()))
+                        .unwrap_or_else(|_| "null".into())
+                });
+                cells.push(cell);
+            }
+            Ok(cells.join("\x1f"))
+        })
+        .ok()?;
+    let h = ContentHash::sha256_bytes(row.as_bytes());
+    Some(h.hex[..16.min(h.hex.len())].to_string())
+}
+
+/// Row sample string for cross-run mutation compare.
+/// Format (v2 multi-row): `key@rid:hash16;key@rid2:hash16;…` (sorted).
+/// Legacy v1 `key=hwm:hash` is still parsed by [`hwm_sample_mutated`].
 pub fn sqlite_hwm_content_parts(path: &Path, position: &str) -> Result<String, SnapshotError> {
     if position.is_empty() || position == "0" || position == "{}" {
         return Ok(String::new());
@@ -192,97 +224,121 @@ pub fn sqlite_hwm_content_parts(path: &Path, position: &str) -> Result<String, S
         if exists == 0 {
             continue;
         }
-        let sql = format!("SELECT * FROM \"{table}\" WHERE rowid=?1");
-        let mut stmt = match conn.prepare(&sql) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let col_count = stmt.column_count();
-        let row = stmt.query_row([hwm], |r| {
-            let mut cells = Vec::with_capacity(col_count);
-            for i in 0..col_count {
-                let cell = r.get::<_, String>(i).unwrap_or_else(|_| {
-                    r.get::<_, i64>(i)
-                        .map(|n| n.to_string())
-                        .or_else(|_| {
-                            r.get::<_, Vec<u8>>(i)
-                                .map(|b| ContentHash::sha256_bytes(&b).hex)
-                        })
-                        .or_else(|_| r.get::<_, f64>(i).map(|n| n.to_string()))
-                        .unwrap_or_else(|_| "null".into())
-                });
-                cells.push(cell);
+        let start = (hwm - HWM_SAMPLE_WINDOW + 1).max(1);
+        for rid in start..=hwm {
+            if let Some(h) = hash_sqlite_row(&conn, table, rid) {
+                parts.push(format!("{key}@{rid}:{h}"));
             }
-            Ok(cells.join("\x1f"))
-        });
-        if let Ok(s) = row {
-            let h = ContentHash::sha256_bytes(s.as_bytes());
-            parts.push(format!("{key}={hwm}:{}", &h.hex[..16.min(h.hex.len())]));
         }
     }
     parts.sort();
     Ok(parts.join(";"))
 }
 
-/// True when a previously observed HWM row's content no longer matches.
-/// Advances of HWM alone do not count as mutation.
-/// Omission of a previously sampled (key,hwm) while the table key still appears
-/// (or vanishes entirely with nonzero prior) is treated as mutation (audit re-P0-1).
+/// True when previously observed row content no longer matches.
+/// Compares overlapping `key@rid` samples; advances of HWM alone are not mutation.
 pub fn hwm_sample_mutated(prev_parts: &str, new_parts: &str) -> bool {
     if prev_parts.is_empty() {
         return false;
     }
-    // Previous sample existed but new sample is empty → all HWM rows gone.
     if new_parts.is_empty() {
         return true;
     }
+    // Parse v2 `key@rid:hash` and legacy v1 `key=hwm:hash`.
     let parse = |s: &str| -> std::collections::BTreeMap<(String, i64), String> {
         let mut m = std::collections::BTreeMap::new();
         for part in s.split(';') {
-            // key=hwm:hash
-            let Some((kh, hash)) = part.split_once(':') else {
-                continue;
-            };
-            let Some((key, hwm_s)) = kh.split_once('=') else {
-                continue;
-            };
-            let Ok(hwm) = hwm_s.parse::<i64>() else {
-                continue;
-            };
-            m.insert((key.to_string(), hwm), hash.to_string());
+            if let Some((left, hash)) = part.split_once(':') {
+                if let Some((key, rid_s)) = left.split_once('@') {
+                    if let Ok(rid) = rid_s.parse::<i64>() {
+                        m.insert((key.to_string(), rid), hash.to_string());
+                        continue;
+                    }
+                }
+                // legacy key=hwm:hash
+                if let Some((key, hwm_s)) = left.split_once('=') {
+                    if let Ok(hwm) = hwm_s.parse::<i64>() {
+                        m.insert((key.to_string(), hwm), hash.to_string());
+                    }
+                }
+            }
         }
         m
     };
     let prev = parse(prev_parts);
     let new = parse(new_parts);
-    for (k, prev_hash) in &prev {
-        if let Some(new_hash) = new.get(k) {
+    // Max rid sampled per key in new (acts as HWM proxy).
+    let mut new_max: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for ((k, rid), _) in &new {
+        let e = new_max.entry(k.clone()).or_insert(0);
+        if *rid > *e {
+            *e = *rid;
+        }
+    }
+    for ((key, rid), prev_hash) in &prev {
+        if let Some(new_hash) = new.get(&(key.clone(), *rid)) {
             if new_hash != prev_hash {
                 return true;
             }
             continue;
         }
-        // Exact (key,hwm) missing from new sample.
-        let key = &k.0;
-        let new_hwm_for_key: Option<i64> = new
-            .keys()
-            .filter(|(nk, _)| nk == key)
-            .map(|(_, h)| *h)
-            .max();
-        match new_hwm_for_key {
-            // Table key gone entirely — row deleted or table dropped.
-            None => return true,
-            // HWM advanced past old sample — cannot prove old row; do not reset
-            // solely for advance (common path). Same hwm missing is mutation.
-            Some(nh) if nh == k.1 => return true,
-            Some(nh) if nh < k.1 => return true, // cursor went backwards
-            Some(_) => {
-                // advanced — leave alone
+        // Missing from new sample.
+        match new_max.get(key) {
+            None => return true, // table key gone
+            Some(&nh) if nh < *rid => return true, // cursor went backwards past this rid
+            Some(&nh) => {
+                // If rid should still be in the trailing window, absence is mutation.
+                let window_start = (nh - HWM_SAMPLE_WINDOW + 1).max(1);
+                if *rid >= window_start && *rid <= nh {
+                    return true;
+                }
+                // Outside window after advance — cannot prove; leave alone.
             }
         }
         let _ = prev_hash;
     }
     false
+}
+
+/// Build a structured observation manifest for a SQLite snapshot + cursor.
+pub fn sqlite_observation_manifest(
+    path: &Path,
+    position: &str,
+    generation: u64,
+) -> Result<serde_json::Value, SnapshotError> {
+    let parts = sqlite_hwm_content_parts(path, position)?;
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(position) else {
+        return Ok(serde_json::json!({
+            "kind": "sqlite",
+            "generation": generation,
+            "position": position,
+            "sample": parts,
+        }));
+    };
+    let mut tables = serde_json::Map::new();
+    if let Some(map) = v.as_object() {
+        for (key, val) in map {
+            if key.contains('#') {
+                continue;
+            }
+            let hwm = val.as_i64().unwrap_or(0);
+            tables.insert(
+                key.clone(),
+                serde_json::json!({
+                    "hwm": hwm,
+                    "sample_window": HWM_SAMPLE_WINDOW,
+                }),
+            );
+        }
+    }
+    Ok(serde_json::json!({
+        "kind": "sqlite",
+        "generation": generation,
+        "position": position,
+        "tables": tables,
+        "row_sample": parts,
+        "sample_format": "key@rid:hash16",
+    }))
 }
 
 fn path_as_uri(path: &Path) -> String {

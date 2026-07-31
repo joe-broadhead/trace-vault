@@ -91,14 +91,20 @@ External audit of `89470de` found release-blocking defects. Remediation train st
 | migrate: user_version before WAL pragma | Done |
 | JSONL event sequence from byte offset | Done |
 | Stale snapshot scavenger on ingest | Done |
+| HWM multi-row sample window (last 32 rowids/table) | Done |
+| Source observation manifests + verify raw_count floor | Done |
+| Tool dual provenance (call/result raw id arrays in metadata) | Done |
+| Turn derive excludes tombstoned/excluded raw | Done |
+| Export: content-addressed id, ordered queries, raw payloads | Done |
+| OpenCode unresolved parts quarantined (no synthetic session) | Done |
 
 ## Remaining before any RC claim
 
 - Dual-table projection generations (transaction is current atomicity model)
 - StarTrace fixtures from **pinned upstream binary**
 - Full re-projection of every canonical entity vs raw (payload/manifest)
-- Sample of *all* HWM rows (not only the max rowid) for deep mutable detection
-- Source observation manifests (exact spans/row sets)
+- Sample of *all* HWM rows (window is 32; not full 1..=HWM)
+- Manifests still lack full exact span/row-set proofs
 - Sustained multi-day **live** dogfood + Joseph/independent RC approval
 - Official confirmation of Grok `costUsdTicks` USD scale (still provisional)
 - Branch protection enforced on GitHub
