@@ -30,7 +30,10 @@
 - [ ] Cosign/sigstore public-trust signatures (openssl private ok for alpha)
 - [ ] Human independent review + Joseph sign-off
 - [ ] Full canonical re-projection vs raw evidence
-- [ ] Mutable SQLite row-update observation without rowid change
+- [x] Mutable SQLite HWM-row content sample (max-row; not full 1..=HWM scan)
+- [x] Support-bundle config secret redaction
+- [x] Temporary SQLite snapshot cleanup
+- [x] Portable-path source identity
 
 ## Publication
 

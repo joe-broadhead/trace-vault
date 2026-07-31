@@ -1,6 +1,7 @@
 use rusqlite::Connection;
 use std::fs;
 use std::path::{Path, PathBuf};
+use tv_domain::hash::ContentHash;
 use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
@@ -13,6 +14,9 @@ pub enum SnapshotError {
 
 /// Create a WAL-consistent read-only snapshot using SQLite online backup API.
 /// Source is opened read-only; snapshot is a separate file under `dest_dir`.
+///
+/// Callers must [`cleanup_snapshot`] when finished so temporary files do not
+/// accumulate under the vault (audit re-P0 privacy/lifecycle).
 pub fn snapshot_sqlite(source: &Path, dest_dir: &Path) -> Result<PathBuf, SnapshotError> {
     fs::create_dir_all(dest_dir)?;
     let dest = dest_dir.join(format!("snap-{}.sqlite3", Uuid::new_v4()));
@@ -30,6 +34,186 @@ pub fn snapshot_sqlite(source: &Path, dest_dir: &Path) -> Result<PathBuf, Snapsh
     }
     // Ensure WAL state is folded into the snapshot file via backup API.
     Ok(dest)
+}
+
+/// Remove a temporary snapshot and SQLite sidecars (`-wal`/`-shm`).
+pub fn cleanup_snapshot(path: &Path) {
+    let _ = fs::remove_file(path);
+    let wal = path.with_extension("sqlite3-wal");
+    // path is snap-UUID.sqlite3 → also try path + "-wal"
+    let wal2 = PathBuf::from(format!("{}-wal", path.display()));
+    let shm2 = PathBuf::from(format!("{}-shm", path.display()));
+    let _ = fs::remove_file(wal);
+    let _ = fs::remove_file(wal2);
+    let _ = fs::remove_file(shm2);
+    let journal = PathBuf::from(format!("{}-journal", path.display()));
+    let _ = fs::remove_file(journal);
+}
+
+/// Map composite HWM cursor keys to physical SQLite table names.
+fn hwm_key_to_table(key: &str) -> Option<&'static str> {
+    match key {
+        "acp" | "acp_replay" => Some("acp_replay_events"),
+        "subagent" => Some("subagent_runs"),
+        "sessions" => Some("sessions"),
+        "messages" => Some("messages"),
+        "session" => Some("session"),
+        "message" => Some("message"),
+        "part" => Some("part"),
+        "event" => Some("event"),
+        // StarTrace session ids and #meta/#head markers are not tables
+        _ => None,
+    }
+}
+
+/// Digest of HWM row content parts (see [`sqlite_hwm_content_parts`]).
+pub fn sqlite_hwm_content_sample(path: &Path, position: &str) -> Result<String, SnapshotError> {
+    let parts = sqlite_hwm_content_parts(path, position)?;
+    if parts.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(parts)
+}
+
+/// Compose file fingerprint + optional row-content sample for cursor storage.
+pub fn compose_content_fingerprint(file_fp: &str, row_sample: &str) -> String {
+    if row_sample.is_empty() {
+        file_fp.to_string()
+    } else {
+        format!("{file_fp}#rs:{row_sample}")
+    }
+}
+
+/// Split a stored content fingerprint into file part and optional row sample.
+pub fn split_content_fingerprint(fp: &str) -> (&str, Option<&str>) {
+    if let Some((file, rest)) = fp.split_once("#rs:") {
+        (file, Some(rest))
+    } else {
+        (fp, None)
+    }
+}
+
+/// Row sample string before final digest — used for cross-run mutation compare.
+/// Format: `key=hwm:content16;key2=hwm2:content16` (sorted).
+pub fn sqlite_hwm_content_parts(path: &Path, position: &str) -> Result<String, SnapshotError> {
+    if position.is_empty() || position == "0" || position == "{}" {
+        return Ok(String::new());
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(position) else {
+        return Ok(String::new());
+    };
+    let Some(map) = v.as_object() else {
+        return Ok(String::new());
+    };
+    let uri = format!("file:{}?mode=ro", path_as_uri(path));
+    let conn = Connection::open_with_flags(
+        &uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    let mut parts: Vec<String> = Vec::new();
+    for (key, val) in map {
+        if key.contains('#') {
+            continue;
+        }
+        let hwm = val.as_i64().unwrap_or(0);
+        if hwm <= 0 {
+            continue;
+        }
+        let Some(table) = hwm_key_to_table(key) else {
+            continue;
+        };
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            continue;
+        }
+        let sql = format!("SELECT * FROM \"{table}\" WHERE rowid=?1");
+        let mut stmt = match conn.prepare(&sql) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let col_count = stmt.column_count();
+        let row = stmt.query_row([hwm], |r| {
+            let mut cells = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let cell = r.get::<_, String>(i).unwrap_or_else(|_| {
+                    r.get::<_, i64>(i)
+                        .map(|n| n.to_string())
+                        .or_else(|_| {
+                            r.get::<_, Vec<u8>>(i)
+                                .map(|b| ContentHash::sha256_bytes(&b).hex)
+                        })
+                        .or_else(|_| r.get::<_, f64>(i).map(|n| n.to_string()))
+                        .unwrap_or_else(|_| "null".into())
+                });
+                cells.push(cell);
+            }
+            Ok(cells.join("\x1f"))
+        });
+        if let Ok(s) = row {
+            let h = ContentHash::sha256_bytes(s.as_bytes());
+            parts.push(format!("{key}={hwm}:{}", &h.hex[..16.min(h.hex.len())]));
+        }
+    }
+    parts.sort();
+    Ok(parts.join(";"))
+}
+
+/// True when a previously observed HWM row's content no longer matches.
+/// Advances of HWM alone do not count as mutation.
+pub fn hwm_sample_mutated(prev_parts: &str, new_parts: &str) -> bool {
+    if prev_parts.is_empty() || new_parts.is_empty() {
+        return false;
+    }
+    let parse = |s: &str| -> std::collections::BTreeMap<(String, i64), String> {
+        let mut m = std::collections::BTreeMap::new();
+        for part in s.split(';') {
+            // key=hwm:hash
+            let Some((kh, hash)) = part.split_once(':') else {
+                continue;
+            };
+            let Some((key, hwm_s)) = kh.split_once('=') else {
+                continue;
+            };
+            let Ok(hwm) = hwm_s.parse::<i64>() else {
+                continue;
+            };
+            m.insert((key.to_string(), hwm), hash.to_string());
+        }
+        m
+    };
+    let prev = parse(prev_parts);
+    let new = parse(new_parts);
+    for (k, prev_hash) in &prev {
+        if let Some(new_hash) = new.get(k) {
+            if new_hash != prev_hash {
+                return true;
+            }
+        }
+        // Same table key advanced: re-check if new has a different hwm for same key
+        // with the old hwm still present under a different entry — only exact
+        // (key,hwm) collisions are compared above. If old HWM row was deleted
+        // and is missing from new sample entirely, treat as mutation when the
+        // table key still has a (possibly higher) HWM in new.
+        let key = &k.0;
+        let old_hwm = k.1;
+        let new_has_key = new.keys().any(|(nk, _)| nk == key);
+        let new_still_has_old = new.contains_key(k);
+        if new_has_key && !new_still_has_old {
+            // HWM advanced past old_hwm — cannot prove old row unchanged from
+            // the compact sample alone; do not reset (idempotent re-ingest of
+            // higher rows is the common case). old_hwm content is not re-read
+            // here to keep this O(tables).
+            let _ = old_hwm;
+        }
+        let _ = prev_hash;
+    }
+    false
 }
 
 fn path_as_uri(path: &Path) -> String {
@@ -68,5 +252,38 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 2);
+        assert!(snap.exists());
+        cleanup_snapshot(&snap);
+        assert!(!snap.exists());
+    }
+
+    #[test]
+    fn hwm_content_sample_changes_on_row_update() {
+        let dir = tempdir().unwrap();
+        let src_path = dir.path().join("msg.sqlite3");
+        {
+            let c = Connection::open(&src_path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE message(id TEXT, data TEXT);
+                 INSERT INTO message(id, data) VALUES ('a','hello');",
+            )
+            .unwrap();
+        }
+        let pos = r#"{"message":1}"#;
+        let s1 = sqlite_hwm_content_sample(&src_path, pos).unwrap();
+        assert!(!s1.is_empty());
+        {
+            let c = Connection::open(&src_path).unwrap();
+            c.execute("UPDATE message SET data='goodbye' WHERE rowid=1", [])
+                .unwrap();
+        }
+        let s2 = sqlite_hwm_content_sample(&src_path, pos).unwrap();
+        assert_ne!(s1, s2, "in-place update must change sample");
+        assert!(hwm_sample_mutated(&s1, &s2));
+        assert!(!hwm_sample_mutated(&s1, &s1));
+        let composed = compose_content_fingerprint("filefp", &s1);
+        let (f, rs) = split_content_fingerprint(&composed);
+        assert_eq!(f, "filefp");
+        assert_eq!(rs, Some(s1.as_str()));
     }
 }

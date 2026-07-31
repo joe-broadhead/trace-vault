@@ -1,7 +1,10 @@
 use crate::config::IngestConfig;
 use crate::discover::discover_sources;
 use crate::jsonl::{file_fingerprint, JsonlReader};
-use crate::sqlite_snap::snapshot_sqlite;
+use crate::sqlite_snap::{
+    cleanup_snapshot, compose_content_fingerprint, hwm_sample_mutated, snapshot_sqlite,
+    split_content_fingerprint, sqlite_hwm_content_sample,
+};
 use tv_adapters::{registry, AdapterContext, JsonlLine};
 use tv_domain::raw::ParseState;
 use tv_domain::source::{DiscoveryDecision, IngestStats, RunState, SourceCursor, SourceKind};
@@ -37,6 +40,9 @@ fn fingerprint_continuity(
     kind: &SourceKind,
     cursor: &SourceCursor,
 ) -> Continuity {
+    // Strip optional `#rs:…` row-sample suffix before comparing file identity.
+    let (prev, _) = split_content_fingerprint(prev);
+    let (new, _) = split_content_fingerprint(new);
     let prev_parts: Vec<&str> = prev.split(':').collect();
     let new_parts: Vec<&str> = new.split(':').collect();
     let prev_size: u64 = prev_parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -80,16 +86,6 @@ fn fingerprint_continuity(
         _ => true, // legacy fingerprints: identity unknown
     };
 
-    // Tail sample (v2): if size grew but tail of previous region would have
-    // changed, v2 head is unchanged only if first 64 bytes match — tail catches
-    // mid-file rewrites that keep the head. For pure append, new tail differs
-    // (file grew) so we do NOT require tail equality when size increased.
-    let _prev_tail = if prev_parts.len() >= 6 {
-        prev_parts.get(5).copied()
-    } else {
-        None
-    };
-
     if !same_identity {
         return Continuity { keep_cursor: false };
     }
@@ -97,7 +93,6 @@ fn fingerprint_continuity(
         return Continuity { keep_cursor: false };
     }
     if new_size < prev_size {
-        // Truncation / rewrite
         return Continuity { keep_cursor: false };
     }
     if new_size == prev_size {
@@ -116,6 +111,14 @@ fn fingerprint_continuity(
         }
         SourceKind::SqliteDb => Continuity { keep_cursor: true },
         _ => Continuity { keep_cursor: false },
+    }
+}
+
+fn sqlite_reset_position(cursor: &SourceCursor) -> String {
+    if cursor.position.starts_with('{') {
+        "{}".into()
+    } else {
+        "0".into()
     }
 }
 
@@ -195,38 +198,61 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
 
         // Fingerprint JSONL and SQLite sources. Replacement/rewrite resets generation
         // and cursor so lower rowids / rewritten files are not permanently skipped.
-        // Fingerprint v2: size:mtime_ns:dev:inode:head:tail (audit re-P0-3).
+        // Fingerprint v2: size:mtime_ns:dev:inode:head:tail (+ optional #rs: row sample).
         if matches!(src.kind, SourceKind::JsonlFile | SourceKind::SqliteDb) {
             match file_fingerprint(&src.path) {
-                Ok(fp) => {
-                    if let Some(prev) = &cursor.content_fingerprint {
-                        if prev != &fp {
-                            let continuity = fingerprint_continuity(prev, &fp, &src.kind, &cursor);
-                            if continuity.keep_cursor {
-                                cursor.content_fingerprint = Some(fp);
-                            } else {
-                                // Generation continuity cannot be proved — reset and rescan.
-                                let reset_pos = if matches!(src.kind, SourceKind::SqliteDb) {
-                                    // Composite HWM cursors: empty JSON object restarts all tables.
-                                    if cursor.position.starts_with('{') {
-                                        "{}".into()
-                                    } else {
-                                        "0".into()
+                Ok(file_fp) => {
+                    let (prev_file, prev_rs) = cursor
+                        .content_fingerprint
+                        .as_deref()
+                        .map(split_content_fingerprint)
+                        .unwrap_or(("", None));
+                    let mut reset = false;
+                    if !prev_file.is_empty() && prev_file != file_fp {
+                        let continuity =
+                            fingerprint_continuity(prev_file, &file_fp, &src.kind, &cursor);
+                        if !continuity.keep_cursor {
+                            reset = true;
+                        }
+                    }
+                    // Mutable SQLite: sample HWM row content even when file_fp is stable.
+                    let mut row_parts = String::new();
+                    if matches!(src.kind, SourceKind::SqliteDb) && !reset {
+                        match sqlite_hwm_content_sample(&src.path, &cursor.position) {
+                            Ok(s) => {
+                                if let Some(prev) = prev_rs {
+                                    if hwm_sample_mutated(prev, &s) {
+                                        reset = true;
                                     }
-                                } else {
-                                    "0".into()
-                                };
-                                cursor = SourceCursor {
-                                    position: reset_pos,
-                                    generation: cursor.generation.saturating_add(1),
-                                    content_fingerprint: Some(fp.clone()),
-                                };
-                                src.generation = cursor.generation;
-                                let _ = vault.upsert_source(&src);
+                                }
+                                row_parts = s;
+                            }
+                            Err(e) => {
+                                errors.push(format!(
+                                    "hwm sample {}: {e}",
+                                    src.path.display()
+                                ));
                             }
                         }
+                    }
+                    if reset {
+                        let reset_pos = if matches!(src.kind, SourceKind::SqliteDb) {
+                            sqlite_reset_position(&cursor)
+                        } else {
+                            "0".into()
+                        };
+                        cursor = SourceCursor {
+                            position: reset_pos,
+                            generation: cursor.generation.saturating_add(1),
+                            content_fingerprint: Some(compose_content_fingerprint(
+                                &file_fp, "",
+                            )),
+                        };
+                        src.generation = cursor.generation;
+                        let _ = vault.upsert_source(&src);
                     } else {
-                        cursor.content_fingerprint = Some(fp);
+                        cursor.content_fingerprint =
+                            Some(compose_content_fingerprint(&file_fp, &row_parts));
                     }
                 }
                 Err(e) => {
@@ -444,6 +470,39 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 errors.push(format!("unsupported kind {:?}", src.kind));
                 source_error = true;
             }
+        }
+
+        // Drop temporary SQLite snapshot (+ wal/shm) after the source is done.
+        if let Some(ref snap) = snap_path {
+            // Refresh HWM content sample into cursor fingerprint for next run when
+            // we successfully advanced (so mutation checks use the final HWM).
+            if !source_error {
+                if let Some(file_fp) = cursor
+                    .content_fingerprint
+                    .as_deref()
+                    .map(split_content_fingerprint)
+                    .map(|(f, _)| f.to_string())
+                {
+                    if let Ok(parts) = sqlite_hwm_content_sample(&src.path, &cursor.position) {
+                        let composed = compose_content_fingerprint(&file_fp, &parts);
+                        if cursor.content_fingerprint.as_deref() != Some(composed.as_str()) {
+                            cursor.content_fingerprint = Some(composed);
+                            // Persist via a no-op cursor-only batch so next run sees the sample.
+                            let _ = vault.commit_batch(
+                                &run_id,
+                                &src.id,
+                                batch_index,
+                                &cursor,
+                                &cursor,
+                                &[],
+                                &[],
+                                cfg.inline_threshold,
+                            );
+                        }
+                    }
+                }
+            }
+            cleanup_snapshot(snap);
         }
 
         if source_error {

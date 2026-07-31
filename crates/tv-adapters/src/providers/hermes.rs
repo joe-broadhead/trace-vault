@@ -89,7 +89,9 @@ impl Adapter for HermesAdapter {
                 let (rowid, id, parent, model, started, ended, title, cwd, mc, tc) = row?;
                 hw.sessions = rowid;
                 remaining = remaining.saturating_sub(1);
+                // Full native row projection including rowid (audit re-P0 lossless).
                 let payload = json!({
+                    "rowid": rowid,
                     "id": id, "parent_session_id": parent, "model": model,
                     "started_at": started, "ended_at": ended, "title": title, "cwd": cwd,
                     "message_count": mc, "tool_call_count": tc
@@ -159,6 +161,7 @@ impl Adapter for HermesAdapter {
                 hw.messages = rowid;
                 remaining = remaining.saturating_sub(1);
                 let payload = json!({
+                    "rowid": rowid,
                     "id": id, "session_id": sess, "role": role, "content": content,
                     "tool_call_id": tool_call_id, "tool_calls": tool_calls, "tool_name": tool_name,
                     "timestamp": ts, "finish_reason": fr, "active": active

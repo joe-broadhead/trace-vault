@@ -13,6 +13,16 @@ use tv_domain::time::now_utc;
 
 pub const ENCRYPTION_ALGO: &str = "aes-256-gcm-v1";
 
+fn config_key_is_sensitive(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.contains("key")
+        || k.contains("secret")
+        || k.contains("token")
+        || k.contains("password")
+        || k.contains("credential")
+        || k.contains("auth")
+}
+
 /// Fail-closed path confinement: resolve and ensure path stays under one of allowed roots.
 pub fn confine_path(path: &Path, allowed_roots: &[PathBuf]) -> Result<PathBuf, StoreError> {
     if path.as_os_str().is_empty() {
@@ -470,17 +480,29 @@ impl Vault {
         fs::create_dir_all(dest)?;
         let status = self.status()?;
         let verify = self.verify()?;
-        let cfg = self.list_config()?;
+        // Redact secret-looking config keys/values (audit re-P0 support-bundle privacy).
+        let cfg_raw = self.list_config()?;
+        let cfg: Vec<(String, String)> = cfg_raw
+            .into_iter()
+            .map(|(k, v)| {
+                if config_key_is_sensitive(&k) {
+                    (k, "[REDACTED]".into())
+                } else {
+                    (k, crate::derive::redact_text(&v))
+                }
+            })
+            .collect();
         let adapters = serde_json::json!({"note": "adapter list via CLI doctor"});
         let audit: Vec<serde_json::Value> = {
             let mut stmt = self.conn().prepare(
                 "SELECT at, action, details_json FROM audit_log ORDER BY id DESC LIMIT 200",
             )?;
             let rows = stmt.query_map([], |r| {
+                let details = r.get::<_, String>(2)?;
                 Ok(serde_json::json!({
                     "at": r.get::<_, String>(0)?,
                     "action": r.get::<_, String>(1)?,
-                    "details": r.get::<_, String>(2)?,
+                    "details": crate::derive::redact_text(&details),
                 }))
             })?;
             rows.filter_map(|x| x.ok()).collect()
@@ -493,7 +515,7 @@ impl Vault {
             "config": cfg,
             "audit_recent": audit,
             "adapters": adapters,
-            "privacy": "no raw payloads included",
+            "privacy": "no raw payloads included; config secrets redacted",
         });
         let path = dest.join("support-bundle.json");
         fs::write(&path, serde_json::to_vec_pretty(&bundle).unwrap())?;

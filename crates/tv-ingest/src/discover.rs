@@ -173,10 +173,14 @@ fn classify_file(
         })
     });
 
+    // Source identity is installation + provider + kind + *portable* path so the
+    // same home-relative source is stable across machines/renames of the absolute
+    // root (audit re-P0: path/placeholder-derived identity).
+    let portable = path_portable(path);
     let sid = source_id(
         &installation.id,
         provider,
-        &path.display().to_string(),
+        &portable,
         &format!("{kind:?}"),
     )
     .into_string();
@@ -187,7 +191,7 @@ fn classify_file(
         provider: provider.into(),
         kind,
         path: path.to_path_buf(),
-        portable_path: path_portable(path),
+        portable_path: portable,
         schema_fingerprint: None,
         generation: 1,
         size_bytes: size,

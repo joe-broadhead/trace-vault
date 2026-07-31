@@ -1442,6 +1442,15 @@ mod range_tests {
         let issues = check_sqlite_hwm(&map, &max, &rowids, "src", &mut notes, &mut budget);
         assert_eq!(issues, 0, "{notes:?}");
     }
+
+    #[test]
+    fn batch_chain_json_helpers() {
+        let a = r#"{"position":"10","generation":1}"#;
+        let b = r#"{"position":"20","generation":1}"#;
+        assert_eq!(json_cursor_position(a), "10");
+        assert_eq!(json_cursor_generation(b), 1);
+        assert_ne!(json_cursor_position(a), json_cursor_position(b));
+    }
 }
 
 /// Validate ingest_batches form a continuous cursor chain per source.

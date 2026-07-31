@@ -365,6 +365,13 @@ impl Vault {
                     SUM(estimated_cost)
              FROM usage_records {filter}"
         );
+        let provisional_native: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM usage_records
+             WHERE metadata_json LIKE '%provisional%'
+                OR metadata_json LIKE '%native_cost_confidence%'",
+            [],
+            |r| r.get(0),
+        )?;
         let row = self.conn().query_row(&sql, [], |r| {
             Ok(serde_json::json!({
                 "records": r.get::<_, i64>(0)?,
@@ -376,6 +383,18 @@ impl Vault {
                 "native_cost_usd": r.get::<_, Option<f64>>(6)?,
                 "estimated_cost_usd": r.get::<_, Option<f64>>(7)?,
                 "prefers_session_aggregate": has_agg > 0,
+                // Pricing honesty (audit re-P0 usage authority).
+                "estimated_cost_is_approximate": true,
+                "native_cost_confidence": if provisional_native > 0 {
+                    "mixed_provisional"
+                } else {
+                    "provider_reported_or_absent"
+                },
+                "pricing_notes": [
+                    "estimated_cost_usd uses built-in pricing_snapshots rates and is non-authoritative",
+                    "Grok costUsdTicks→USD uses a provisional 1e-9 scale until vendor-confirmed",
+                    "Do not treat vault totals as invoice-grade billing data",
+                ],
             }))
         })?;
         Ok(row)

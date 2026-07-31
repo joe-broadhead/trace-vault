@@ -613,6 +613,19 @@ fn run() -> Result<i32> {
                     totals.get("native_cost_usd").and_then(|x| x.as_f64()),
                     totals.get("estimated_cost_usd").and_then(|x| x.as_f64()),
                 );
+                // Surface pricing confidence / provisional conversion (audit re-P0).
+                if let Some(conf) = totals.get("native_cost_confidence").and_then(|x| x.as_str()) {
+                    println!(
+                        "pricing: estimated_cost is approximate; native_cost_confidence={conf}"
+                    );
+                }
+                if let Some(notes) = totals.get("pricing_notes").and_then(|x| x.as_array()) {
+                    for n in notes {
+                        if let Some(s) = n.as_str() {
+                            println!("  note: {s}");
+                        }
+                    }
+                }
                 if rows.is_empty() {
                     println!("(no usage records — run rebuild after ingest)");
                 }

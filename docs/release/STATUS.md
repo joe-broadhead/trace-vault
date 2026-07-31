@@ -73,13 +73,19 @@ External audit of `89470de` found release-blocking defects. Remediation train st
 | OpenClaw HWM key `acp_replay` (legacy `acp` still accepted) | Done |
 | Pi/Codex stateful file session context | Done |
 | OpenCode part→message session resolve; fuller native row payloads | Done |
+| Support-bundle config + audit secret redaction | Done |
+| Temporary SQLite snapshot cleanup after each source | Done |
+| Mutable SQLite HWM row-content sample (`#rs:` fingerprint) | Done |
+| Source id from portable path (not absolute) | Done |
+| Hermes native rows include rowid | Done |
+| CLI/usage_totals surface pricing confidence + provisional notes | Done |
 
 ## Remaining before any RC claim
 
 - Dual-table projection generations (transaction is current atomicity model)
 - StarTrace fixtures from **pinned upstream binary**
 - Full re-projection of every canonical entity vs raw (hash-check is first step)
-- Mutable SQLite in-place row updates without rowid change (still needs observation)
+- Sample of *all* HWM rows (not only the max rowid) for deep mutable detection
 - Sustained multi-day **live** dogfood + Joseph/independent RC approval
 - Official confirmation of Grok `costUsdTicks` USD scale (still provisional)
 - Branch protection enforced on GitHub

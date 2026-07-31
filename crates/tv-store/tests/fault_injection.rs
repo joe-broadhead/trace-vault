@@ -509,11 +509,18 @@ fn support_bundle_has_no_raw_payload_field() {
     let dir = tempdir().unwrap();
     let out = tempdir().unwrap();
     let v = Vault::init(dir.path()).unwrap();
+    v.set_config("api_token", "super-secret-token-value").unwrap();
+    v.set_config("theme", "dark").unwrap();
     let path = v.support_bundle(out.path()).unwrap();
     let body = fs::read_to_string(path).unwrap();
     assert!(body.contains("support") || body.contains("status"));
     assert!(!body.contains("\"payload_json\""));
     assert!(body.contains("no raw payloads"));
+    assert!(
+        !body.contains("super-secret-token-value"),
+        "support bundle must redact config secrets: {body}"
+    );
+    assert!(body.contains("[REDACTED]") || body.contains("redacted"));
 }
 
 /// Second open while first holds lock must fail (multi-process boundary).
