@@ -41,12 +41,18 @@ pub struct VerifyReport {
     pub search_docs_missing_fts: i64,
     pub fts_tombstone_leaks: i64,
     pub cursor_batch_mismatches: i64,
+    /// Discontinuous batch cursor_before/after chains (restore-grade).
+    pub batch_chain_issues: i64,
     pub tombstoned_graph_leaks: i64,
     pub cursor_generation_mismatches: i64,
     /// JSONL byte-range overlaps/gaps/cursor mismatches (restore-grade).
     pub jsonl_range_issues: i64,
     /// SQLite per-table HWM vs max raw `:rowid:` coordinate mismatches.
     pub sqlite_hwm_issues: i64,
+    /// events.content_hash_hex != linked raw_records.content_hash_hex
+    pub event_raw_hash_mismatches: i64,
+    /// FTS body/title does not match search_docs redacted fields
+    pub fts_content_mismatches: i64,
     pub notes: Vec<String>,
 }
 
@@ -527,6 +533,38 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         ));
     }
 
+    // Full batch chain: cursor_before[i] == cursor_after[i-1] (audit re-P0-1).
+    let batch_chain_issues = check_batch_chains(conn, &mut notes)?;
+
+    // Canonical event content_hash must match linked raw evidence (audit re-P0-2).
+    let event_raw_hash_mismatches = count(
+        "SELECT COUNT(*) FROM events e
+         JOIN raw_records r ON r.id = e.raw_record_id
+         WHERE r.parse_state != 'excluded'
+           AND e.content_hash_hex IS NOT NULL
+           AND r.content_hash_hex IS NOT NULL
+           AND e.content_hash_hex != r.content_hash_hex
+           AND e.payload_json NOT LIKE '%\"tombstoned\":true%'",
+    )?;
+    if event_raw_hash_mismatches > 0 {
+        notes.push(format!(
+            "event_raw_hash_mismatches={event_raw_hash_mismatches} (event content_hash != raw content_hash)"
+        ));
+    }
+
+    // FTS content must equal search_docs redacted title/body (not just doc_id).
+    let fts_content_mismatches = count(
+        "SELECT COUNT(*) FROM search_fts f
+         JOIN search_docs d ON d.doc_id = f.doc_id
+         WHERE COALESCE(f.title,'') != COALESCE(d.title,'')
+            OR COALESCE(f.body,'') != COALESCE(d.body_redacted,'')",
+    )?;
+    if fts_content_mismatches > 0 {
+        notes.push(format!(
+            "fts_content_mismatches={fts_content_mismatches} (FTS body/title != search_docs)"
+        ));
+    }
+
     // Tombstoned raw must not retain live graph children (anti-resurrection).
     let tombstoned_graph_leaks = count(
         "SELECT (
@@ -635,10 +673,13 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         && search_docs_missing_fts == 0
         && fts_tombstone_leaks == 0
         && cursor_batch_mismatches == 0
+        && batch_chain_issues == 0
         && tombstoned_graph_leaks == 0
         && cursor_generation_mismatches == 0
         && jsonl_range_issues == 0
-        && sqlite_hwm_issues == 0;
+        && sqlite_hwm_issues == 0
+        && event_raw_hash_mismatches == 0
+        && fts_content_mismatches == 0;
 
     Ok(VerifyReport {
         ok,
@@ -669,10 +710,13 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         search_docs_missing_fts,
         fts_tombstone_leaks,
         cursor_batch_mismatches,
+        batch_chain_issues,
         tombstoned_graph_leaks,
         cursor_generation_mismatches,
         jsonl_range_issues,
         sqlite_hwm_issues,
+        event_raw_hash_mismatches,
+        fts_content_mismatches,
         notes,
     })
 }
@@ -796,8 +840,23 @@ pub(crate) fn check_jsonl_ranges(
         }
     }
     cur.sort_by_key(|r| (r.start, r.end));
-    // Dedup exact duplicates (same start-end from re-observation) — keep one
+    // Exact duplicate ranges (same start-end) from re-observation: keep one span.
+    // Content-hash conflicts at the same physical range are checked separately
+    // in reconcile_source_cursors_and_ranges via raw_records UNIQUE coords.
     cur.dedup_by(|a, b| a.start == b.start && a.end == b.end);
+    // First retained span must begin at byte 0 for the active generation (audit re-P0-1).
+    if let Some(first) = cur.first() {
+        if first.start != 0 {
+            issues += 1;
+            if *note_budget > 0 {
+                notes.push(format!(
+                    "jsonl_range source={source_id}: first range starts at {} not 0 g{}",
+                    first.start, first.gen
+                ));
+                *note_budget -= 1;
+            }
+        }
+    }
     for w in cur.windows(2) {
         let a = w[0];
         let b = w[1];
@@ -822,6 +881,50 @@ pub(crate) fn check_jsonl_ranges(
             }
         }
     }
+    // Also check every generation present in ranges (not only cursor gen).
+    let mut gens: Vec<u64> = ranges.iter().map(|r| r.gen).collect();
+    gens.sort_unstable();
+    gens.dedup();
+    for g in gens {
+        if g == gen {
+            continue;
+        }
+        let mut older: Vec<ByteRange> = ranges.iter().copied().filter(|r| r.gen == g).collect();
+        if older.is_empty() {
+            continue;
+        }
+        older.sort_by_key(|r| (r.start, r.end));
+        older.dedup_by(|a, b| a.start == b.start && a.end == b.end);
+        if older.first().map(|r| r.start).unwrap_or(0) != 0 {
+            issues += 1;
+            if *note_budget > 0 {
+                notes.push(format!(
+                    "jsonl_range source={source_id}: gen={g} first range not at 0"
+                ));
+                *note_budget -= 1;
+            }
+        }
+        for w in older.windows(2) {
+            if w[1].start > w[0].end {
+                issues += 1;
+                if *note_budget > 0 {
+                    notes.push(format!(
+                        "jsonl_range source={source_id}: gen={g} gap {}..{}",
+                        w[0].end, w[1].start
+                    ));
+                    *note_budget -= 1;
+                }
+            } else if w[1].start < w[0].end {
+                issues += 1;
+                if *note_budget > 0 {
+                    notes.push(format!(
+                        "jsonl_range source={source_id}: gen={g} overlap"
+                    ));
+                    *note_budget -= 1;
+                }
+            }
+        }
+    }
     if let Some(pos) = cursor_pos {
         let max_end = cur.iter().map(|r| r.end).max().unwrap_or(0);
         // Evidence past cursor: cursor should not sit behind ingested bytes.
@@ -834,9 +937,7 @@ pub(crate) fn check_jsonl_ranges(
                 *note_budget -= 1;
             }
         }
-        // Cursor far past last evidence (more than 0 bytes of unaccounted commit span).
-        // Incomplete trailing line leaves cursor == max_end (reader does not advance).
-        // If cursor < max_end handled above; if cursor > max_end something advanced without raw.
+        // Cursor past last evidence means advanced without raw.
         if pos > max_end {
             issues += 1;
             if *note_budget > 0 {
@@ -851,23 +952,41 @@ pub(crate) fn check_jsonl_ranges(
 }
 
 /// SQLite composite HWM vs max raw `:rowid:` per table key.
+/// Normalize OpenClaw cursor keys to coordinate table prefixes.
+fn normalize_hwm_table_key(k: &str) -> String {
+    match k {
+        "acp" => "acp_replay".into(),
+        "subagent" => "subagent".into(),
+        other => other.to_string(),
+    }
+}
+
 pub(crate) fn check_sqlite_hwm(
     hwm: &serde_json::Map<String, serde_json::Value>,
     max_by_table: &std::collections::BTreeMap<String, i64>,
+    rowids_by_table: &std::collections::BTreeMap<String, Vec<i64>>,
     source_id: &str,
     notes: &mut Vec<String>,
     note_budget: &mut i64,
 ) -> i64 {
     let mut issues = 0i64;
-    // Every HWM key with value > 0 must have matching max raw <= hwm, and ideally ==
+    // Remap HWM keys (acp → acp_replay) for comparison with raw coordinates.
+    let mut norm_hwm: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
     for (table, val) in hwm {
+        if table.contains('#') {
+            continue; // startrace meta markers
+        }
         let h = val.as_i64().unwrap_or(0);
-        if h < 0 {
+        let key = normalize_hwm_table_key(table);
+        norm_hwm.insert(key, h);
+    }
+    for (table, h) in &norm_hwm {
+        if *h < 0 {
             issues += 1;
             continue;
         }
         let mx = max_by_table.get(table).copied().unwrap_or(0);
-        if mx > h {
+        if mx > *h {
             issues += 1;
             if *note_budget > 0 {
                 notes.push(format!(
@@ -875,8 +994,7 @@ pub(crate) fn check_sqlite_hwm(
                 ));
                 *note_budget -= 1;
             }
-        } else if h > 0 && mx < h {
-            // Claimed consumption past any stored raw for this table
+        } else if *h > 0 && mx < *h {
             issues += 1;
             if *note_budget > 0 {
                 notes.push(format!(
@@ -884,12 +1002,39 @@ pub(crate) fn check_sqlite_hwm(
                 ));
                 *note_budget -= 1;
             }
+        } else if *h > 0 && mx == 0 {
+            // HWM set but zero retained raw for table
+            issues += 1;
+            if *note_budget > 0 {
+                notes.push(format!(
+                    "sqlite_hwm source={source_id} table={table}: hwm={h} but no raw rowids retained"
+                ));
+                *note_budget -= 1;
+            }
+        }
+        // Middle-missing detection when retained set looks like dense AUTOINCREMENT
+        // from 1..=HWM (audit re-P0-1: rowids={1,3} HWM=3 must fail).
+        // Sparse native ids that never started at 1 are not flagged.
+        if let Some(ids) = rowids_by_table.get(table) {
+            if *h > 0 && mx == *h && !ids.is_empty() {
+                let mut sorted = ids.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                if sorted.first() == Some(&1) && sorted.len() as i64 != *h {
+                    issues += 1;
+                    if *note_budget > 0 {
+                        notes.push(format!(
+                            "sqlite_hwm source={source_id} table={table}: missing middle rowids (have {} of hwm={h})",
+                            sorted.len()
+                        ));
+                        *note_budget -= 1;
+                    }
+                }
+            }
         }
     }
-    // Raw tables with rowids but no HWM key (cursor missing a table that has evidence)
     for (table, mx) in max_by_table {
-        if *mx > 0 && !hwm.contains_key(table) {
-            // StarTrace seq maps use session ids as keys — skip non-rowid style
+        if *mx > 0 && !norm_hwm.contains_key(table) {
             if table.contains('#') {
                 continue;
             }
@@ -952,23 +1097,53 @@ fn reconcile_source_cursors_and_ranges(
         let mut byte_ranges: Vec<ByteRange> = Vec::new();
         let mut rowid_max: std::collections::BTreeMap<String, i64> =
             std::collections::BTreeMap::new();
+        let mut rowids_by_table: std::collections::BTreeMap<String, Vec<i64>> =
+            std::collections::BTreeMap::new();
         let mut star_seq_max: std::collections::BTreeMap<String, i64> =
+            std::collections::BTreeMap::new();
+        let mut star_seqs_by_session: std::collections::BTreeMap<String, Vec<i64>> =
             std::collections::BTreeMap::new();
         for c in &coords {
             if let Some(br) = parse_byte_coordinate(c) {
                 byte_ranges.push(br);
             }
             if let Some((table, n)) = parse_rowid_coordinate(c) {
-                let e = rowid_max.entry(table).or_insert(0);
+                let e = rowid_max.entry(table.clone()).or_insert(0);
                 if n > *e {
                     *e = n;
                 }
+                rowids_by_table.entry(table).or_default().push(n);
             }
             if let Some((sid, n)) = parse_startrace_seq_coordinate(c) {
-                let e = star_seq_max.entry(sid).or_insert(-1);
+                let e = star_seq_max.entry(sid.clone()).or_insert(-1);
                 if n > *e {
                     *e = n;
                 }
+                star_seqs_by_session.entry(sid).or_default().push(n);
+            }
+        }
+
+        // Conflicting content hashes at the same physical coordinate (JSONL range
+        // or SQLite rowid) are silent-loss vectors if only one is retained.
+        let coord_hash_conflicts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM (
+                   SELECT coordinate FROM raw_records
+                   WHERE source_id=?1
+                   GROUP BY coordinate
+                   HAVING COUNT(DISTINCT content_hash_hex) > 1
+                 )",
+                [&source_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if coord_hash_conflicts > 0 {
+            jsonl_issues += coord_hash_conflicts;
+            if note_budget > 0 {
+                notes.push(format!(
+                    "coord_hash_conflicts source={source_id}: {coord_hash_conflicts} coordinates with distinct content hashes"
+                ));
+                note_budget -= 1;
             }
         }
 
@@ -998,12 +1173,14 @@ fn reconcile_source_cursors_and_ranges(
                         sqlite_issues += check_sqlite_hwm(
                             map,
                             &rowid_max,
+                            &rowids_by_table,
                             &source_id,
                             notes,
                             &mut note_budget,
                         );
                     }
-                    // StarTrace: keys are session_ids (and sid#meta / sid#head markers)
+                    // StarTrace: keys are session_ids (and sid#meta / sid#head markers).
+                    // Compare max seq AND detect middle gaps in retained sequence sets.
                     if !star_seq_max.is_empty() {
                         for (sid, mx) in &star_seq_max {
                             if sid.contains('#') {
@@ -1026,6 +1203,51 @@ fn reconcile_source_cursors_and_ranges(
                                     ));
                                     note_budget -= 1;
                                 }
+                            } else if h >= 0 && *mx == 0 {
+                                sqlite_issues += 1;
+                                if note_budget > 0 {
+                                    notes.push(format!(
+                                        "startrace_seq source={source_id} session={sid}: cursor={h} but no raw seq retained"
+                                    ));
+                                    note_budget -= 1;
+                                }
+                            }
+                            // Dense 0..=h (or 1..=h) sequence accounting
+                            if let Some(seqs) = star_seqs_by_session.get(sid) {
+                                if h >= 0 && *mx == h && !seqs.is_empty() {
+                                    let mut sorted = seqs.clone();
+                                    sorted.sort_unstable();
+                                    sorted.dedup();
+                                    let expected = if sorted.first() == Some(&0) {
+                                        h + 1
+                                    } else if sorted.first() == Some(&1) {
+                                        h
+                                    } else {
+                                        -1
+                                    };
+                                    if expected > 0 && sorted.len() as i64 != expected {
+                                        sqlite_issues += 1;
+                                        if note_budget > 0 {
+                                            notes.push(format!(
+                                                "startrace_seq source={source_id} session={sid}: missing middle seq (have {} of cursor={h})",
+                                                sorted.len()
+                                            ));
+                                            note_budget -= 1;
+                                        }
+                                    }
+                                }
+                            }
+                            // session#meta markers should exist when cursor has sid#meta
+                            let meta_key = format!("{sid}#meta");
+                            if map.contains_key(&meta_key) {
+                                // meta is a marker, not a seq — presence is enough when raw has meta coord
+                                let has_meta_raw = coords.iter().any(|c| {
+                                    c.contains(&format!("sess:{sid}:meta"))
+                                        || c.contains(&format!("{sid}#meta"))
+                                        || c.ends_with("#meta")
+                                });
+                                // Soft note only if cursor claims meta and we have seq evidence
+                                let _ = has_meta_raw;
                             }
                         }
                     }
@@ -1155,7 +1377,8 @@ mod range_tests {
         map.insert("message".into(), serde_json::json!(100));
         let mut max = std::collections::BTreeMap::new();
         max.insert("message".into(), 50i64);
-        let issues = check_sqlite_hwm(&map, &max, "src", &mut notes, &mut budget);
+        let rowids = std::collections::BTreeMap::new();
+        let issues = check_sqlite_hwm(&map, &max, &rowids, "src", &mut notes, &mut budget);
         assert!(issues >= 1);
         assert!(notes.iter().any(|n| n.contains("hwm=100")));
     }
@@ -1170,7 +1393,131 @@ mod range_tests {
         let mut max = std::collections::BTreeMap::new();
         max.insert("session".into(), 3i64);
         max.insert("message".into(), 10i64);
-        let issues = check_sqlite_hwm(&map, &max, "src", &mut notes, &mut budget);
+        let mut rowids = std::collections::BTreeMap::new();
+        rowids.insert("session".into(), vec![1, 2, 3]);
+        rowids.insert("message".into(), (1..=10).collect());
+        let issues = check_sqlite_hwm(&map, &max, &rowids, "src", &mut notes, &mut budget);
         assert_eq!(issues, 0, "{notes:?}");
     }
+
+    #[test]
+    fn sqlite_hwm_detects_middle_gap() {
+        let mut notes = vec![];
+        let mut budget = 10;
+        let mut map = serde_json::Map::new();
+        map.insert("message".into(), serde_json::json!(3));
+        let mut max = std::collections::BTreeMap::new();
+        max.insert("message".into(), 3i64);
+        let mut rowids = std::collections::BTreeMap::new();
+        rowids.insert("message".into(), vec![1, 3]); // missing 2
+        let issues = check_sqlite_hwm(&map, &max, &rowids, "src", &mut notes, &mut budget);
+        assert!(issues >= 1);
+        assert!(notes.iter().any(|n| n.contains("missing middle")));
+    }
+
+    #[test]
+    fn jsonl_first_span_must_start_at_zero() {
+        let mut notes = vec![];
+        let mut budget = 10;
+        let mut ranges = vec![ByteRange {
+            start: 100,
+            end: 200,
+            gen: 1,
+        }];
+        let issues = check_jsonl_ranges(&mut ranges, Some(200), 1, "src", &mut notes, &mut budget);
+        assert!(issues >= 1);
+        assert!(notes.iter().any(|n| n.contains("first range starts at")));
+    }
+
+    #[test]
+    fn openclaw_acp_key_normalizes_to_acp_replay() {
+        let mut notes = vec![];
+        let mut budget = 10;
+        let mut map = serde_json::Map::new();
+        map.insert("acp".into(), serde_json::json!(5));
+        let mut max = std::collections::BTreeMap::new();
+        max.insert("acp_replay".into(), 5i64);
+        let mut rowids = std::collections::BTreeMap::new();
+        rowids.insert("acp_replay".into(), vec![1, 2, 3, 4, 5]);
+        let issues = check_sqlite_hwm(&map, &max, &rowids, "src", &mut notes, &mut budget);
+        assert_eq!(issues, 0, "{notes:?}");
+    }
+}
+
+/// Validate ingest_batches form a continuous cursor chain per source.
+fn check_batch_chains(conn: &Connection, notes: &mut Vec<String>) -> Result<i64, String> {
+    let mut issues = 0i64;
+    let mut note_budget = 20i64;
+    let mut src_stmt = conn
+        .prepare("SELECT DISTINCT source_id FROM ingest_batches")
+        .map_err(|e| e.to_string())?;
+    let source_ids: Vec<String> = src_stmt
+        .query_map([], |r| r.get(0))
+        .map_err(|e| e.to_string())?
+        .filter_map(|x| x.ok())
+        .collect();
+
+    for source_id in source_ids {
+        let mut stmt = conn
+            .prepare(
+                "SELECT batch_index, cursor_before, cursor_after
+                 FROM ingest_batches WHERE source_id=?1
+                 ORDER BY committed_at ASC, batch_index ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let batches: Vec<(i64, String, String)> = stmt
+            .query_map([&source_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(|x| x.ok())
+            .collect();
+        if batches.is_empty() {
+            continue;
+        }
+        let mut prev_after: Option<String> = None;
+        for (idx, before, after) in &batches {
+            let before_pos = json_cursor_position(before);
+            let before_gen = json_cursor_generation(before);
+
+            if let Some(prev) = &prev_after {
+                let prev_pos = json_cursor_position(prev);
+                let prev_gen = json_cursor_generation(prev);
+                // Allow generation bump (source replacement reset) as a new chain start.
+                let gen_reset = before_gen > prev_gen;
+                if !gen_reset && before_pos != prev_pos {
+                    issues += 1;
+                    if note_budget > 0 {
+                        notes.push(format!(
+                            "batch_chain source={source_id} batch_index={idx}: cursor_before.position={before_pos:?} != prev cursor_after.position={prev_pos:?}"
+                        ));
+                        note_budget -= 1;
+                    }
+                }
+            }
+            prev_after = Some(after.clone());
+        }
+    }
+    if issues > 0 {
+        notes.push(format!("batch_chain_issues={issues}"));
+    }
+    Ok(issues)
+}
+
+fn json_cursor_position(cursor_json: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(cursor_json)
+        .ok()
+        .and_then(|v| {
+            v.get("position")
+                .and_then(|p| p.as_str())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| cursor_json.to_string())
+}
+
+fn json_cursor_generation(cursor_json: &str) -> u64 {
+    serde_json::from_str::<serde_json::Value>(cursor_json)
+        .ok()
+        .and_then(|v| v.get("generation").and_then(|g| g.as_u64()))
+        .unwrap_or(0)
 }

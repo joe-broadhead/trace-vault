@@ -1,4 +1,4 @@
-# Canonical data model (v0.1 RC)
+# Canonical data model (private alpha — contract 0.3.0)
 
 ## Core tables (schema user_version 3)
 - installations, source_objects, source_cursors

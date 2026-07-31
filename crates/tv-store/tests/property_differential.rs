@@ -26,6 +26,7 @@ fn insert_n(v: &mut Vault, n: usize, prefix: &str) {
     };
     v.upsert_source(&src).unwrap();
     let run = v.begin_run("{}").unwrap();
+    let mut before = SourceCursor::start();
     for i in 0..n {
         let bytes = format!(r#"{{"type":"m","id":"{prefix}-{i}","body":"x{i}"}}"#);
         let hash = ContentHash::sha256_bytes(bytes.as_bytes());
@@ -57,13 +58,14 @@ fn insert_n(v: &mut Vault, n: usize, prefix: &str) {
             &run,
             &src.id,
             i as u32,
-            &SourceCursor::start(),
+            &before,
             &after,
             std::slice::from_ref(&rec),
             &[],
             1024,
         )
         .unwrap();
+        before = after;
     }
 }
 

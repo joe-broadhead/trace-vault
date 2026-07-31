@@ -341,9 +341,12 @@ impl Vault {
             [],
             |r| r.get(0),
         )?;
+        // When a session has `_session_aggregate`, count ONLY that row for the
+        // session — never also sum model-null cumulative rows from the same
+        // session (audit re-P0-6: mixed Grok payload forms inflate totals).
         let filter = if has_agg > 0 {
-            "WHERE model='_session_aggregate' OR model IS NULL OR (
-               model IS NOT NULL AND model != '_session_aggregate'
+            "WHERE model='_session_aggregate' OR (
+               (model IS NULL OR (model IS NOT NULL AND model != '_session_aggregate'))
                AND session_id NOT IN (
                  SELECT DISTINCT session_id FROM usage_records WHERE model='_session_aggregate'
                )

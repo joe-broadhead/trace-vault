@@ -546,6 +546,9 @@ fn post_commit_interrupt_leaves_consistent_counts() {
     };
     v.upsert_source(&src).unwrap();
     let run = v.begin_run("{}").unwrap();
+    // Continuous batch chain: each cursor_before equals previous cursor_after
+    // (audit re-P0-1: discontinuous chains must fail verify).
+    let mut before = SourceCursor::start();
     for i in 0..5 {
         let bytes = format!(r#"{{"type":"m","id":"{i}"}}"#);
         let hash = ContentHash::sha256_bytes(bytes.as_bytes());
@@ -580,13 +583,14 @@ fn post_commit_interrupt_leaves_consistent_counts() {
             &run,
             &src.id,
             i as u32,
-            &SourceCursor::start(),
+            &before,
             &after,
             std::slice::from_ref(&rec),
             &[],
             1024,
         )
         .unwrap();
+        before = after;
         // Each commit is a durability boundary: count matches commits so far.
         assert_eq!(v.status().unwrap().raw_records, (i + 1) as i64);
     }

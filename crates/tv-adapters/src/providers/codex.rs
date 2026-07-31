@@ -1,6 +1,7 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
-    emit_event, emit_session, emit_tool, event_id, jsonl_base, session_id, tool_id,
+    emit_event, emit_session, emit_tool, event_id, file_session_key, jsonl_base,
+    recall_file_session, remember_file_session, session_id, tool_id,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use serde_json::json;
@@ -12,16 +13,19 @@ use tv_domain::source::SourceCursor;
 pub struct CodexAdapter;
 
 /// Resolve native session for a Codex rollout line.
+/// Uses stateful file session context after session_meta (audit re-P1).
 fn codex_native_session(
     v: &serde_json::Value,
     payload: &serde_json::Value,
     outer: &str,
     ctx: &AdapterContext,
 ) -> String {
-    // session_meta carries the session id
+    let sk = file_session_key(ctx);
+    // session_meta carries the session id — establish context for later lines.
     if outer == "session_meta" {
         if let Some(s) = payload.get("id").and_then(|x| x.as_str()) {
             if !s.is_empty() {
+                remember_file_session(&sk, s);
                 return s.to_string();
             }
         }
@@ -35,9 +39,14 @@ fn codex_native_session(
     ] {
         if let Some(s) = v.pointer(path).and_then(|x| x.as_str()) {
             if !s.is_empty() && s != "default" {
+                remember_file_session(&sk, s);
                 return s.to_string();
             }
         }
+    }
+    // Inherit last session established in this file (stateful reconstruction).
+    if let Some(s) = recall_file_session(&sk) {
+        return s;
     }
     // Path: .../sessions/<session-id>/... or rollout file stem
     if let Some(name) = ctx
@@ -50,11 +59,7 @@ fn codex_native_session(
             return name.to_string();
         }
     }
-    if let Some(stem) = ctx
-        .read_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-    {
+    if let Some(stem) = ctx.read_path.file_stem().and_then(|s| s.to_str()) {
         if stem.starts_with("rollout-") || stem.len() >= 8 {
             return format!("file:{stem}");
         }

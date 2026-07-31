@@ -1381,6 +1381,10 @@ fn parse_duration_ms(start: &str, end: &str) -> Option<i64> {
 }
 
 /// Lightweight redaction for search documents — never index secrets-looking material.
+///
+/// Handles both free-text `key: value` / `key=value` forms and ordinary JSON
+/// `{"password":"hunter2"}` shapes (audit re-P0-4: the key quote sits before
+/// the colon, so a simple `key\s*[:=]` regex misses them).
 pub fn redact_text(input: &str) -> String {
     let mut out = input.to_string();
     // Truncate on a UTF-8 char boundary (never mid-codepoint).
@@ -1392,10 +1396,12 @@ pub fn redact_text(input: &str) -> String {
         out.truncate(end);
         out.push('…');
     }
-    // redact common secret patterns
+    // Structural JSON redaction when input is (or embeds) JSON objects.
+    out = redact_json_secrets(&out);
+    // Free-text / header / token-shape patterns.
     let patterns = [
         (
-            r"(?i)(api[_-]?key|token|secret|password|authorization)\s*[:=]\s*\S+",
+            r#"(?i)(api[_-]?key|token|secret|password|authorization|passwd|access[_-]?key|private[_-]?key|client[_-]?secret)\s*[:=]\s*\S+"#,
             "$1=[REDACTED]",
         ),
         (
@@ -1405,6 +1411,8 @@ pub fn redact_text(input: &str) -> String {
         (r"(?i)bearer\s+[A-Za-z0-9\-\._~\+/=]+", "Bearer [REDACTED]"),
         (r"sk-[A-Za-z0-9]{10,}", "[REDACTED_KEY]"),
         (r"ghp_[A-Za-z0-9]{20,}", "[REDACTED_GH]"),
+        (r"gho_[A-Za-z0-9]{20,}", "[REDACTED_GH]"),
+        (r"xox[baprs]-[A-Za-z0-9-]{10,}", "[REDACTED_SLACK]"),
         (r"(?i)SECRETTOKEN[A-Za-z0-9]*", "[REDACTED]"),
     ];
     for (pat, rep) in patterns {
@@ -1413,6 +1421,84 @@ pub fn redact_text(input: &str) -> String {
         }
     }
     out
+}
+
+/// Secret-ish JSON object keys (case-insensitive match on the key string).
+fn is_secret_json_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "password"
+            | "passwd"
+            | "secret"
+            | "token"
+            | "api_key"
+            | "apikey"
+            | "api-key"
+            | "access_key"
+            | "accesskey"
+            | "private_key"
+            | "privatekey"
+            | "client_secret"
+            | "clientsecret"
+            | "authorization"
+            | "auth_token"
+            | "authtoken"
+            | "refresh_token"
+            | "refreshtoken"
+            | "session_token"
+            | "sessiontoken"
+            | "id_token"
+            | "idtoken"
+            | "aws_secret_access_key"
+            | "secret_access_key"
+    ) || k.contains("password")
+        || k.ends_with("_secret")
+        || k.ends_with("_token")
+        || k.ends_with("apikey")
+        || k.ends_with("_api_key")
+}
+
+fn redact_json_value(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for k in keys {
+                if is_secret_json_key(&k) {
+                    map.insert(k, json!("[REDACTED]"));
+                } else if let Some(child) = map.get_mut(&k) {
+                    redact_json_value(child);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                redact_json_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// If `input` parses as JSON, walk and redact secret keys. Also applies a
+/// quoted-JSON-key regex so embedded JSON fragments in free text are covered.
+fn redact_json_secrets(input: &str) -> String {
+    if let Ok(mut v) = serde_json::from_str::<Value>(input) {
+        redact_json_value(&mut v);
+        return v.to_string();
+    }
+    // Embedded / partial JSON: `"password":"…"` or `"api_key": "…"`
+    // Quote after the key is what defeated the free-text key:= regex.
+    let re = regex::Regex::new(
+        r#"(?i)("(?:api[_-]?key|token|secret|password|passwd|authorization|access[_-]?key|private[_-]?key|client[_-]?secret|refresh[_-]?token|session[_-]?token|auth[_-]?token)"\s*:\s*)(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'|null|[^\s,}\]]+)"#,
+    )
+    .ok();
+    if let Some(re) = re {
+        return re
+            .replace_all(input, r#"$1"[REDACTED]""#)
+            .to_string();
+    }
+    input.to_string()
 }
 
 #[cfg(test)]
@@ -1642,6 +1728,15 @@ mod tests {
         assert_eq!(u.output, Some(26));
         assert_eq!(u.cache_read, Some(1664));
         assert!((u.native_cost.unwrap() - 0.000039527).abs() < 1e-12);
+    }
+
+    #[test]
+    fn redacts_json_secret_fields() {
+        let s = redact_text(r#"{"password":"hunter2","api_key":"ordinary-non-sk-secret","ok":"keep"}"#);
+        assert!(s.contains("[REDACTED]"), "{s}");
+        assert!(!s.contains("hunter2"), "{s}");
+        assert!(!s.contains("ordinary-non-sk-secret"), "{s}");
+        assert!(s.contains("keep"), "{s}");
     }
 
     #[test]

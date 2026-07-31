@@ -24,6 +24,101 @@ pub struct DiscoverySummary {
     pub provider: Option<String>,
 }
 
+/// Decide whether a fingerprint change is pure append/grow (keep cursor) or a
+/// replacement/rewrite (must reset). Parses both v1 (`size:mtime_s:head`) and
+/// v2 (`size:mtime_ns:dev:inode:head:tail`) formats.
+struct Continuity {
+    keep_cursor: bool,
+}
+
+fn fingerprint_continuity(
+    prev: &str,
+    new: &str,
+    kind: &SourceKind,
+    cursor: &SourceCursor,
+) -> Continuity {
+    let prev_parts: Vec<&str> = prev.split(':').collect();
+    let new_parts: Vec<&str> = new.split(':').collect();
+    let prev_size: u64 = prev_parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let new_size: u64 = new_parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
+
+    // Head hash: v1 index 2; v2 index 4
+    let prev_head = if prev_parts.len() >= 6 {
+        prev_parts.get(4).copied().unwrap_or("")
+    } else {
+        prev_parts.get(2).copied().unwrap_or("")
+    };
+    let new_head = if new_parts.len() >= 6 {
+        new_parts.get(4).copied().unwrap_or("")
+    } else {
+        new_parts.get(2).copied().unwrap_or("")
+    };
+
+    // Device/inode (v2 only). Missing → treat as unknown (do not block append).
+    let prev_dev = if prev_parts.len() >= 6 {
+        prev_parts.get(2).copied()
+    } else {
+        None
+    };
+    let new_dev = if new_parts.len() >= 6 {
+        new_parts.get(2).copied()
+    } else {
+        None
+    };
+    let prev_ino = if prev_parts.len() >= 6 {
+        prev_parts.get(3).copied()
+    } else {
+        None
+    };
+    let new_ino = if new_parts.len() >= 6 {
+        new_parts.get(3).copied()
+    } else {
+        None
+    };
+    let same_identity = match (prev_dev, new_dev, prev_ino, new_ino) {
+        (Some(pd), Some(nd), Some(pi), Some(ni)) => pd == nd && pi == ni,
+        _ => true, // legacy fingerprints: identity unknown
+    };
+
+    // Tail sample (v2): if size grew but tail of previous region would have
+    // changed, v2 head is unchanged only if first 64 bytes match — tail catches
+    // mid-file rewrites that keep the head. For pure append, new tail differs
+    // (file grew) so we do NOT require tail equality when size increased.
+    let _prev_tail = if prev_parts.len() >= 6 {
+        prev_parts.get(5).copied()
+    } else {
+        None
+    };
+
+    if !same_identity {
+        return Continuity { keep_cursor: false };
+    }
+    if prev_head != new_head {
+        return Continuity { keep_cursor: false };
+    }
+    if new_size < prev_size {
+        // Truncation / rewrite
+        return Continuity { keep_cursor: false };
+    }
+    if new_size == prev_size {
+        // Same size + same head + same identity but fp string differs → mtime/tail
+        // changed without length change: treat as in-place rewrite, rescan.
+        return Continuity { keep_cursor: false };
+    }
+
+    // new_size > prev_size, same head, same identity
+    match kind {
+        SourceKind::JsonlFile => {
+            let pos: u64 = cursor.position.parse().unwrap_or(0);
+            Continuity {
+                keep_cursor: pos <= new_size,
+            }
+        }
+        SourceKind::SqliteDb => Continuity { keep_cursor: true },
+        _ => Continuity { keep_cursor: false },
+    }
+}
+
 pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, String> {
     // Stable install UUID (independent of root set / order).
     let install_uuid = vault.ensure_install_uuid().map_err(|e| e.to_string())?;
@@ -100,38 +195,29 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
 
         // Fingerprint JSONL and SQLite sources. Replacement/rewrite resets generation
         // and cursor so lower rowids / rewritten files are not permanently skipped.
+        // Fingerprint v2: size:mtime_ns:dev:inode:head:tail (audit re-P0-3).
         if matches!(src.kind, SourceKind::JsonlFile | SourceKind::SqliteDb) {
             match file_fingerprint(&src.path) {
                 Ok(fp) => {
                     if let Some(prev) = &cursor.content_fingerprint {
                         if prev != &fp {
-                            let prev_parts: Vec<&str> = prev.split(':').collect();
-                            let new_parts: Vec<&str> = fp.split(':').collect();
-                            let prev_size: u64 =
-                                prev_parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
-                            let new_size: u64 =
-                                new_parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
-                            let prev_head = prev_parts.get(2).copied().unwrap_or("");
-                            let new_head = new_parts.get(2).copied().unwrap_or("");
-                            // JSONL: pure append keeps byte cursor. SQLite: any head/size
-                            // change that is not a simple grow of the DB file still resets
-                            // (replacement with lower rowids would otherwise skip forever).
-                            let pos: u64 = cursor.position.parse().unwrap_or(0);
-                            let len =
-                                std::fs::metadata(&src.path).map(|m| m.len()).unwrap_or(0);
-                            let append_only = matches!(src.kind, SourceKind::JsonlFile)
-                                && new_size > prev_size
-                                && prev_head == new_head
-                                && pos <= len;
-                            // SQLite: grow-only with same head → keep HWM cursor; else reset
-                            let sqlite_grow_only = matches!(src.kind, SourceKind::SqliteDb)
-                                && new_size > prev_size
-                                && prev_head == new_head;
-                            if append_only || sqlite_grow_only {
+                            let continuity = fingerprint_continuity(prev, &fp, &src.kind, &cursor);
+                            if continuity.keep_cursor {
                                 cursor.content_fingerprint = Some(fp);
                             } else {
+                                // Generation continuity cannot be proved — reset and rescan.
+                                let reset_pos = if matches!(src.kind, SourceKind::SqliteDb) {
+                                    // Composite HWM cursors: empty JSON object restarts all tables.
+                                    if cursor.position.starts_with('{') {
+                                        "{}".into()
+                                    } else {
+                                        "0".into()
+                                    }
+                                } else {
+                                    "0".into()
+                                };
                                 cursor = SourceCursor {
-                                    position: "0".into(),
+                                    position: reset_pos,
                                     generation: cursor.generation.saturating_add(1),
                                     content_fingerprint: Some(fp.clone()),
                                 };

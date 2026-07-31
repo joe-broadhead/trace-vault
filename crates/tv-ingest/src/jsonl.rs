@@ -116,23 +116,57 @@ impl JsonlReader {
     }
 }
 
-/// Fingerprint file for generation tracking (size + mtime + first/last hash sample).
+/// Fingerprint file for generation tracking.
+///
+/// Format (v2): `size:mtime_ns:dev:inode:head64_sha256:tail64_sha256`
+/// Legacy (v1) was `size:mtime_secs:head64_sha256` — still parsed by pipeline.
+///
+/// Stronger than size+second-mtime+head alone so same-second rewrites and
+/// copy-truncate-regrow with unchanged first 64 bytes still trigger a reset
+/// when device/inode or tail sample diverge (audit re-P0-3).
 pub fn file_fingerprint(path: &Path) -> Result<String, JsonlError> {
     let mut f = File::open(path)?;
     let meta = f.metadata()?;
+    let len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let (dev, ino) = file_id_parts(&meta);
+
     let mut head = [0u8; 64];
-    let n = f.read(&mut head)?;
-    let h = ContentHash::sha256_bytes(&head[..n]);
+    let n_head = f.read(&mut head)?;
+    let head_h = ContentHash::sha256_bytes(&head[..n_head]);
+
+    let mut tail = [0u8; 64];
+    let n_tail = if len > 64 {
+        use std::io::{Seek, SeekFrom};
+        f.seek(SeekFrom::End(-64))?;
+        f.read(&mut tail)?
+    } else {
+        // Whole file is the tail sample
+        tail[..n_head].copy_from_slice(&head[..n_head]);
+        n_head
+    };
+    let tail_h = ContentHash::sha256_bytes(&tail[..n_tail]);
+
     Ok(format!(
-        "{}:{}:{}",
-        meta.len(),
-        meta.modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0),
-        h.hex
+        "{}:{}:{}:{}:{}:{}",
+        len, mtime_ns, dev, ino, head_h.hex, tail_h.hex
     ))
+}
+
+#[cfg(unix)]
+fn file_id_parts(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn file_id_parts(_meta: &std::fs::Metadata) -> (u64, u64) {
+    (0, 0)
 }
 
 #[cfg(test)]

@@ -124,13 +124,14 @@ fn open_tool_half_is_incompleteness_not_verify_or_restore_failure() {
             [&raw_id],
         )
         .unwrap();
+    // Event content_hash must match linked raw (audit re-P0-2); only tool half is open.
     v.conn()
         .execute(
             "INSERT INTO events(id, session_id, sequence, event_type, native_type, occurred_at,
              content_hash_algo, content_hash_hex, payload_json, parent_event_id, raw_record_id)
              VALUES ('evt_call1', 'sess_x', 0, 'tool_call', 'tool_use', NULL,
-             'sha256', 'deadbeef', '{}', NULL, ?1)",
-            [&raw_id],
+             'sha256', ?2, '{}', NULL, ?1)",
+            rusqlite::params![&raw_id, &hash.hex],
         )
         .unwrap();
     // Half-open tool: call present, result NULL (matches live Claude Agent rows).

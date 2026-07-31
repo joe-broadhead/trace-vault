@@ -2,6 +2,8 @@
 
 use crate::sdk::{AdapterContext, JsonlLine};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use tv_domain::canonical::{
     CanonicalEmission, CanonicalEntity, EventEntity, SessionEntity, ToolExecutionEntity,
 };
@@ -9,6 +11,36 @@ use tv_domain::hash::ContentHash;
 use tv_domain::ids::DeterministicId;
 use tv_domain::raw::{ParseState, ProvenanceCoordinate, RawPayload, RawRecordEnvelope};
 use tv_domain::time::now_utc;
+
+/// Per-source last-seen native session id for JSONL adapters that emit session
+/// establishment on one line and subsequent messages without repeating it
+/// (Pi / Codex file session context — audit re-P1).
+fn file_session_map() -> &'static Mutex<HashMap<String, String>> {
+    static FILE_SESSION_CTX: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    FILE_SESSION_CTX.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Remember native session for a source path / source id.
+pub fn remember_file_session(source_key: &str, native_session: &str) {
+    if native_session.is_empty() || native_session == "default" {
+        return;
+    }
+    if let Ok(mut m) = file_session_map().lock() {
+        m.insert(source_key.to_string(), native_session.to_string());
+    }
+}
+
+/// Last native session remembered for this source, if any.
+pub fn recall_file_session(source_key: &str) -> Option<String> {
+    file_session_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(source_key).cloned())
+}
+
+pub fn file_session_key(ctx: &AdapterContext) -> String {
+    format!("{}:{}", ctx.source.id, ctx.read_path.display())
+}
 
 /// Session IDs are installation-scoped so the same native id on two machines does not collide.
 pub fn session_id(installation_id: &str, provider: &str, native: &str) -> String {

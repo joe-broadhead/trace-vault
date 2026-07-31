@@ -74,26 +74,60 @@ impl Adapter for OpenCodeAdapter {
         let mut ems = Vec::new();
         let mut remaining = limit;
 
-        // Sessions
+        // Sessions — preserve complete native row projection (audit re-P0 lossless).
         if remaining > 0 && table_exists(&conn, "session") {
             let mut stmt = conn.prepare(
-                "SELECT rowid, id, parent_id, title, directory, time_created FROM session WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
-            )?;
+                "SELECT rowid, id, parent_id, title, directory, time_created,
+                        time_updated, version, share_url, revert
+                 FROM session WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+            );
+            // Fall back to minimal columns when schema is older.
+            let use_full = stmt.is_ok();
+            if !use_full {
+                stmt = conn.prepare(
+                    "SELECT rowid, id, parent_id, title, directory, time_created FROM session WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+                );
+            }
+            let mut stmt = stmt?;
             let rows = stmt.query_map(rusqlite::params![hw.session, remaining as i64], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<i64>>(5)?,
-                ))
+                if use_full {
+                    Ok(json!({
+                        "rowid": r.get::<_, i64>(0)?,
+                        "id": r.get::<_, String>(1)?,
+                        "parent_id": r.get::<_, Option<String>>(2)?,
+                        "title": r.get::<_, Option<String>>(3)?,
+                        "directory": r.get::<_, Option<String>>(4)?,
+                        "time_created": r.get::<_, Option<i64>>(5)?,
+                        "time_updated": r.get::<_, Option<i64>>(6)?,
+                        "version": r.get::<_, Option<String>>(7)?,
+                        "share_url": r.get::<_, Option<String>>(8)?,
+                        "revert": r.get::<_, Option<String>>(9)?,
+                    }))
+                } else {
+                    Ok(json!({
+                        "rowid": r.get::<_, i64>(0)?,
+                        "id": r.get::<_, String>(1)?,
+                        "parent_id": r.get::<_, Option<String>>(2)?,
+                        "title": r.get::<_, Option<String>>(3)?,
+                        "directory": r.get::<_, Option<String>>(4)?,
+                        "time_created": r.get::<_, Option<i64>>(5)?,
+                    }))
+                }
             })?;
             for row in rows {
-                let (rowid, id, parent, title, dir, _tc) = row?;
+                let payload = row?;
+                let rowid = payload.get("rowid").and_then(|x| x.as_i64()).unwrap_or(0);
+                let id = payload
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let parent = payload
+                    .get("parent_id")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string());
                 hw.session = rowid;
                 remaining = remaining.saturating_sub(1);
-                let payload = json!({"id":id,"parent_id":parent,"title":title,"directory":dir});
                 let bytes = payload.to_string().into_bytes();
                 let hash = ContentHash::sha256_bytes(&bytes);
                 let (raw_id, env) = raw_envelope(
@@ -122,7 +156,7 @@ impl Adapter for OpenCodeAdapter {
             }
         }
 
-        // Messages
+        // Messages — raw `data` column is the complete native message blob.
         if remaining > 0 && table_exists(&conn, "message") {
             let mut stmt = conn.prepare(
                 "SELECT rowid, id, session_id, data, time_created FROM message WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
@@ -137,11 +171,19 @@ impl Adapter for OpenCodeAdapter {
                 ))
             })?;
             for row in rows {
-                let (rowid, id, sess, data, _) = row?;
+                let (rowid, id, sess, data, time_created) = row?;
                 hw.message = rowid;
                 remaining = remaining.saturating_sub(1);
-                let payload: Value = serde_json::from_str(&data).unwrap_or(json!({"raw": data}));
-                let bytes = data.into_bytes();
+                let inner: Value = serde_json::from_str(&data).unwrap_or(json!({"raw": data}));
+                // Preserve full native row: table columns + parsed data.
+                let payload = json!({
+                    "rowid": rowid,
+                    "id": id,
+                    "session_id": sess,
+                    "time_created": time_created,
+                    "data": inner,
+                });
+                let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| data.into_bytes());
                 let hash = ContentHash::sha256_bytes(&bytes);
                 let (raw_id, env) = raw_envelope(
                     ctx,
@@ -165,6 +207,11 @@ impl Adapter for OpenCodeAdapter {
                     None,
                     json!({}),
                 ));
+                // Event payload prefers the native data blob for usage derivation.
+                let event_payload = payload
+                    .get("data")
+                    .cloned()
+                    .unwrap_or(payload.clone());
                 ems.push(emit_event(
                     &raw_id,
                     &event_id(&sid, &["message", &id]),
@@ -174,18 +221,28 @@ impl Adapter for OpenCodeAdapter {
                     "message",
                     None,
                     hash,
-                    payload,
+                    event_payload,
                     None,
                 ));
                 raws.push(env);
             }
         }
 
-        // Parts (tool/reasoning/usage fragments often live here)
+        // Parts — resolve session through message_id when part.session_id is null
+        // (audit re-P1: OpenCode parts join messages for session association).
         if remaining > 0 && table_exists(&conn, "part") {
             let mut stmt = conn.prepare(
-                "SELECT rowid, id, message_id, session_id, data FROM part WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
-            )?;
+                "SELECT p.rowid, p.id, p.message_id, p.session_id, p.data,
+                        (SELECT m.session_id FROM message m WHERE m.id = p.message_id LIMIT 1)
+                 FROM part p WHERE p.rowid > ?1 ORDER BY p.rowid LIMIT ?2",
+            );
+            let joined = stmt.is_ok();
+            if !joined {
+                stmt = conn.prepare(
+                    "SELECT rowid, id, message_id, session_id, data, NULL FROM part WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+                );
+            }
+            let mut stmt = stmt?;
             let rows = stmt.query_map(rusqlite::params![hw.part, remaining as i64], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -193,18 +250,23 @@ impl Adapter for OpenCodeAdapter {
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
                 ))
             })?;
             for row in rows {
-                let (rowid, id, msg_id, sess, data) = row?;
+                let (rowid, id, msg_id, sess, data, msg_sess) = row?;
                 hw.part = rowid;
                 remaining = remaining.saturating_sub(1);
                 let payload: Value = serde_json::from_str(&data).unwrap_or(json!({"raw": data}));
                 let mut full = payload;
                 if let Value::Object(ref mut m) = full {
                     m.insert("part_id".into(), json!(id));
+                    m.insert("rowid".into(), json!(rowid));
                     if let Some(mid) = &msg_id {
                         m.insert("message_id".into(), json!(mid));
+                    }
+                    if let Some(s) = sess.as_ref().or(msg_sess.as_ref()) {
+                        m.insert("session_id".into(), json!(s));
                     }
                 }
                 let bytes = full.to_string().into_bytes();
@@ -216,6 +278,7 @@ impl Adapter for OpenCodeAdapter {
                     .to_string();
                 let sess_key = sess
                     .clone()
+                    .or(msg_sess.clone())
                     .or_else(|| msg_id.clone())
                     .unwrap_or_else(|| format!("part-{id}"));
                 let (raw_id, env) = raw_envelope(
@@ -232,12 +295,12 @@ impl Adapter for OpenCodeAdapter {
                     self.parser_version(),
                 );
                 let sid = session_id(&ctx.installation_id, "opencode", &sess_key);
-                if let Some(s) = sess {
+                if sess.as_ref().or(msg_sess.as_ref()).is_some() {
                     ems.push(emit_session(
                         &raw_id,
                         "opencode",
                         &sid,
-                        Some(s),
+                        sess.or(msg_sess),
                         None,
                         json!({}),
                     ));

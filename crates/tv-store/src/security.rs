@@ -360,7 +360,7 @@ impl Vault {
         )?;
         // Provenance-scoped only: do NOT tombstone by content_hash globally
         // (that would suppress unrelated observations of identical bytes).
-        let _ = content_hash;
+        // content_hash is retained for orphan-blob cleanup below.
 
         // Redact sealed raw content for this raw id only.
         tx.execute(
@@ -404,14 +404,64 @@ impl Vault {
             "DELETE FROM file_effects WHERE raw_record_id=?1",
             [raw_record_id],
         )?;
+        // Derived layers keyed by events of this raw (turns / branches / correlations).
+        tx.execute(
+            "DELETE FROM turns WHERE user_event_id IN (SELECT id FROM events WHERE raw_record_id=?1)
+               OR assistant_event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
+            [raw_record_id],
+        )?;
+        tx.execute(
+            "DELETE FROM branches WHERE raw_record_id=?1
+               OR head_event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
+            [raw_record_id],
+        )?;
+        tx.execute(
+            "DELETE FROM correlations WHERE from_id IN (SELECT id FROM events WHERE raw_record_id=?1)
+               OR to_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
+            [raw_record_id],
+        )?;
         tx.execute(
             "UPDATE sessions SET metadata_json='{\"tombstoned\":true}' WHERE raw_record_id=?1",
             [raw_record_id],
         )?;
+
+        // Drop blob catalog + on-disk content when this was the last live raw
+        // reference to the hash (audit re-P0-5: blob content must not survive).
+        let orphan_hashes: Vec<(String, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT b.hash_hex, b.path FROM blobs b
+                 WHERE b.hash_hex = ?1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM raw_records r
+                     WHERE r.content_hash_hex = b.hash_hex
+                       AND r.id != ?2
+                       AND r.parse_state != 'excluded'
+                   )",
+            )?;
+            let ch = content_hash.clone().unwrap_or_default();
+            let rows = stmt.query_map(params![ch, raw_record_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            rows.filter_map(|x| x.ok()).collect()
+        };
+        for (hex, rel) in &orphan_hashes {
+            tx.execute("DELETE FROM blobs WHERE hash_hex=?1", [hex])?;
+            if let Some(rel) = rel {
+                let path = self.root.join("blobs").join(rel);
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+
         tx.commit()?;
         self.audit(
             "delete_by_provenance",
-            serde_json::json!({"raw_record_id": raw_record_id, "events": events, "redacted": true, "scope": "raw_record_id_only"}),
+            serde_json::json!({
+                "raw_record_id": raw_record_id,
+                "events": events,
+                "redacted": true,
+                "scope": "raw_record_id_plus_derived_and_orphan_blobs",
+                "blobs_removed": orphan_hashes.len(),
+            }),
         )?;
         Ok(plan)
     }

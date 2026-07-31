@@ -275,20 +275,28 @@ struct OpenClawHw {
 }
 
 impl OpenClawHw {
+    /// Persist keys that match raw coordinate table prefixes (`acp_replay:rowid:N`).
+    /// Legacy `acp` is still accepted on read (audit re-P1 OpenClaw HWM naming).
     fn to_position(&self) -> String {
-        json!({"acp": self.acp, "subagent": self.subagent}).to_string()
+        json!({"acp_replay": self.acp, "subagent": self.subagent}).to_string()
     }
 }
 
 fn parse_openclaw_hw(cursor: &SourceCursor, conn: &Connection) -> OpenClawHw {
     let pos = cursor.position.as_str();
-    if pos.is_empty() || pos == "0" {
+    if pos.is_empty() || pos == "0" || pos == "{}" {
         return OpenClawHw::default();
     }
     if let Ok(v) = serde_json::from_str::<Value>(pos) {
         if let Some(o) = v.as_object() {
+            // Prefer acp_replay; fall back to legacy "acp" key.
+            let acp = o
+                .get("acp_replay")
+                .or_else(|| o.get("acp"))
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0);
             return OpenClawHw {
-                acp: o.get("acp").and_then(|x| x.as_i64()).unwrap_or(0),
+                acp,
                 subagent: o.get("subagent").and_then(|x| x.as_i64()).unwrap_or(0),
             };
         }

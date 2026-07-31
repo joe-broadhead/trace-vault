@@ -60,11 +60,26 @@ External audit of `89470de` found release-blocking defects. Remediation train st
 | Test: tombstone blocks tool resurrection on reingest | Done |
 | Verify: JSONL byte-range contiguity + cursor max_end | Done |
 | Verify: SQLite HWM vs max raw `:rowid:` (+ StarTrace seq) | Done |
+| Verify: first-span at byte 0 + all-generation range accounting | Done |
+| Verify: SQLite middle-rowid gaps + empty-raw HWM fail | Done |
+| Verify: continuous ingest batch cursor_before/after chain | Done |
+| Verify: event content_hash == raw content_hash | Done |
+| Verify: FTS title/body == search_docs redacted fields | Done |
+| Verify: coordinate multi-hash conflicts flagged | Done |
+| Fingerprint v2: size + mtime_ns + dev/inode + head/tail | Done |
+| Structural JSON secret redaction (`{"password":…}`) | Done |
+| delete_by_provenance: turns/branches/correlations + orphan blobs | Done |
+| usage_totals: exclude model-null rows when session aggregate present | Done |
+| OpenClaw HWM key `acp_replay` (legacy `acp` still accepted) | Done |
+| Pi/Codex stateful file session context | Done |
+| OpenCode part→message session resolve; fuller native row payloads | Done |
 
 ## Remaining before any RC claim
 
 - Dual-table projection generations (transaction is current atomicity model)
 - StarTrace fixtures from **pinned upstream binary**
+- Full re-projection of every canonical entity vs raw (hash-check is first step)
+- Mutable SQLite in-place row updates without rowid change (still needs observation)
 - Sustained multi-day **live** dogfood + Joseph/independent RC approval
 - Official confirmation of Grok `costUsdTicks` USD scale (still provisional)
 - Branch protection enforced on GitHub
