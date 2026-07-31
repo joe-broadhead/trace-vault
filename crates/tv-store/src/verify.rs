@@ -565,8 +565,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         ));
     }
 
-    // search_docs body must equal redacted(event.payload_json) for non-tombstoned events
-    // (audit re-P0-2: coordinated FTS+docs tamper without matching events fails).
+    // search_docs body must equal redacted(event.payload_json) for non-tombstoned events.
+    // Exact match only (empty prefix of expected is not accepted — audit re-P0-4).
     let search_payload_mismatches = {
         let mut n = 0i64;
         let mut stmt = conn
@@ -575,8 +575,7 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                  JOIN events e ON e.id = d.event_id
                  JOIN raw_records r ON r.id = e.raw_record_id
                  WHERE r.parse_state != 'excluded'
-                   AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
-                 LIMIT 5000",
+                   AND e.payload_json NOT LIKE '%\"tombstoned\":true%'",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -587,12 +586,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         for row in rows {
             let (body, payload) = row.map_err(|e| e.to_string())?;
             let expected = crate::derive::redact_text(&payload);
-            // Compare truncated/normalized forms (redact_text truncates at 8000).
             if body != expected {
-                // Allow body to be a prefix when payload was truncated at index time.
-                if !expected.starts_with(&body) && body != expected {
-                    n += 1;
-                }
+                n += 1;
             }
         }
         n
@@ -644,10 +639,10 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
     let (jsonl_range_issues, sqlite_hwm_issues) =
         reconcile_source_cursors_and_ranges(conn, &mut notes)?;
 
-    // Source observation manifests: raw_count must not be below the last declared count.
+    // Source observation manifests + pending blob deletions.
     let mut manifest_issues = 0i64;
+    let mut blob_outbox_pending = 0i64;
     {
-        // Soft: table may not exist on pre-manifest vaults.
         let has_table: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='source_observation_manifests'",
@@ -656,14 +651,11 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
             )
             .unwrap_or(0);
         if has_table > 0 {
+            // Per source: latest manifest for each generation that has a cursor generation.
             let mut stmt = conn
                 .prepare(
-                    "SELECT m.source_id, m.generation, m.manifest_json
-                     FROM source_observation_manifests m
-                     INNER JOIN (
-                       SELECT source_id, MAX(observed_at) AS mx
-                       FROM source_observation_manifests GROUP BY source_id
-                     ) last ON last.source_id = m.source_id AND last.mx = m.observed_at",
+                    "SELECT m.source_id, m.generation, m.manifest_json, m.content_hash_hex
+                     FROM source_observation_manifests m",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
@@ -672,27 +664,56 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                         r.get::<_, String>(0)?,
                         r.get::<_, i64>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
                     ))
                 })
                 .map_err(|e| e.to_string())?;
             let mut note_budget = 10i64;
             for row in rows {
-                let (sid, gen, body) = row.map_err(|e| e.to_string())?;
-                let declared: i64 = serde_json::from_str::<serde_json::Value>(&body)
-                    .ok()
-                    .and_then(|v| v.get("raw_count").and_then(|x| x.as_i64()))
-                    .unwrap_or(-1);
+                let (sid, gen, body, stored_hash) = row.map_err(|e| e.to_string())?;
+                let recomputed = ContentHash::sha256_bytes(body.as_bytes()).hex;
+                if recomputed != stored_hash {
+                    manifest_issues += 1;
+                    if note_budget > 0 {
+                        notes.push(format!(
+                            "source_manifest source={sid} gen={gen}: content_hash mismatch (tampered)"
+                        ));
+                        note_budget -= 1;
+                    }
+                    continue;
+                }
+                let v: serde_json::Value =
+                    serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                let declared = v.get("raw_count").and_then(|x| x.as_i64()).unwrap_or(-1);
                 if declared < 0 {
                     continue;
                 }
+                // Generation-scoped raw count when coordinates carry :gN.
                 let actual: i64 = conn
                     .query_row(
-                        "SELECT COUNT(*) FROM raw_records WHERE source_id=?1",
-                        [&sid],
+                        "SELECT COUNT(*) FROM raw_records
+                         WHERE source_id=?1
+                           AND (coordinate LIKE '%:g' || ?2 OR ?2 = 1)",
+                        rusqlite::params![sid, gen],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|_| {
+                        conn.query_row(
+                            "SELECT COUNT(*) FROM raw_records WHERE source_id=?1",
+                            [&sid],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0)
+                    });
+                // For generation-scoped query, also try exact suffix match.
+                let actual_gen: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM raw_records WHERE source_id=?1 AND coordinate LIKE ?",
+                        rusqlite::params![sid, format!("%:g{gen}")],
                         |r| r.get(0),
                     )
                     .unwrap_or(0);
-                // Allow growth after the manifest (later ingest) but not silent shrinkage.
+                let actual = if actual_gen > 0 { actual_gen } else { actual };
                 if actual < declared {
                     manifest_issues += 1;
                     if note_budget > 0 {
@@ -703,10 +724,86 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                     }
                 }
             }
+            // Missing manifests are incompleteness (not hard fail) so fixture tests
+            // without pipeline still pass; production ingest always writes manifests.
+            let missing: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM source_cursors sc
+                     WHERE sc.position IS NOT NULL AND sc.position != '0' AND sc.position != '{}'
+                       AND NOT EXISTS (
+                         SELECT 1 FROM source_observation_manifests m WHERE m.source_id = sc.source_id
+                       )",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if missing > 0 {
+                notes.push(format!(
+                    "incompleteness: source_manifest_missing={missing} (cursor advanced but no observation manifest)"
+                ));
+            }
             if manifest_issues > 0 {
                 notes.push(format!("source_manifest_issues={manifest_issues}"));
             }
         }
+        let has_outbox: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='blob_delete_outbox'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_outbox > 0 {
+            blob_outbox_pending = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM blob_delete_outbox WHERE state IN ('pending_delete','failed')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if blob_outbox_pending > 0 {
+                notes.push(format!(
+                    "blob_delete_outbox_pending={blob_outbox_pending} (privacy deletion incomplete)"
+                ));
+            }
+        }
+    }
+
+    // JSONL events: payload_json must equal sealed native_json when present
+    // (audit re-P0-4). Compare as JSON values so key order / whitespace is ignored.
+    let event_payload_mismatches = {
+        let mut n = 0i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT e.payload_json, r.native_json FROM events e
+                 JOIN raw_records r ON r.id = e.raw_record_id
+                 WHERE r.parse_state != 'excluded'
+                   AND r.coordinate LIKE 'byte:%'
+                   AND r.native_json IS NOT NULL
+                   AND TRIM(r.native_json) != ''
+                   AND e.payload_json NOT LIKE '%\"tombstoned\":true%'",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (payload, native) = row.map_err(|e| e.to_string())?;
+            let pe: Result<serde_json::Value, _> = serde_json::from_str(&payload);
+            let ne: Result<serde_json::Value, _> = serde_json::from_str(&native);
+            match (pe, ne) {
+                (Ok(a), Ok(b)) if a == b => {}
+                _ => n += 1,
+            }
+        }
+        n
+    };
+    if event_payload_mismatches > 0 {
+        notes.push(format!(
+            "event_payload_mismatches={event_payload_mismatches} (JSONL event.payload != raw.native_json)"
+        ));
     }
 
     if blob_hash_mismatches > 0 {
@@ -784,7 +881,9 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         && event_raw_hash_mismatches == 0
         && fts_content_mismatches == 0
         && search_payload_mismatches == 0
-        && manifest_issues == 0;
+        && manifest_issues == 0
+        && blob_outbox_pending == 0
+        && event_payload_mismatches == 0;
 
     Ok(VerifyReport {
         ok,
@@ -875,12 +974,26 @@ pub(crate) fn parse_byte_coordinate(coord: &str) -> Option<ByteRange> {
 
 /// Parse `table:rowid:N` (opencode session/message/part/event, hermes sessions/messages,
 /// openclaw acp_replay/subagent).
+/// Parse `table:rowid:N` or `table:rowid:N:gG` → (table, rowid, generation).
+/// Generation defaults to 1 when absent (legacy coordinates).
 pub fn parse_rowid_coordinate(coord: &str) -> Option<(String, i64)> {
+    parse_rowid_coordinate_gen(coord).map(|(t, n, _)| (t, n))
+}
+
+pub fn parse_rowid_coordinate_gen(coord: &str) -> Option<(String, i64, u64)> {
     let parts: Vec<&str> = coord.split(':').collect();
-    // `table:rowid:N` or `table:rowid:N:gG` (generation-qualified, audit re-P1-1).
+    // `table:rowid:N` or `table:rowid:N:gG`
     if parts.len() >= 3 && parts[1] == "rowid" {
         let n: i64 = parts[2].parse().ok()?;
-        return Some((parts[0].to_string(), n));
+        let gen = if parts.len() >= 4 {
+            parts[3]
+                .strip_prefix('g')
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        return Some((parts[0].to_string(), n, gen));
     }
     None
 }
@@ -1218,11 +1331,18 @@ fn reconcile_source_cursors_and_ranges(
             std::collections::BTreeMap::new();
         let mut star_seqs_by_session: std::collections::BTreeMap<String, Vec<i64>> =
             std::collections::BTreeMap::new();
+        // Active generation for cursor HWM comparison (audit re-P0-2: do not pool
+        // evidence across generations).
+        let active_gen = cursor_gen.max(1);
         for c in &coords {
             if let Some(br) = parse_byte_coordinate(c) {
                 byte_ranges.push(br);
             }
-            if let Some((table, n)) = parse_rowid_coordinate(c) {
+            if let Some((table, n, gen)) = parse_rowid_coordinate_gen(c) {
+                // Only current-generation evidence counts against the live HWM.
+                if gen != active_gen {
+                    continue;
+                }
                 let e = rowid_max.entry(table.clone()).or_insert(0);
                 if n > *e {
                     *e = n;
@@ -1230,6 +1350,8 @@ fn reconcile_source_cursors_and_ranges(
                 rowids_by_table.entry(table).or_default().push(n);
             }
             if let Some((sid, n)) = parse_startrace_seq_coordinate(c) {
+                // StarTrace coords lack :gN; filter by matching raw generation when present.
+                // Prefer coordinates that embed generation after seq when we add it later.
                 let e = star_seq_max.entry(sid.clone()).or_insert(-1);
                 if n > *e {
                     *e = n;

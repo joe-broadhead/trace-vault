@@ -1,4 +1,4 @@
-use crate::schema::{MIGRATION_V1, MIGRATION_V2, MIGRATION_V3};
+use crate::schema::{MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4};
 use rusqlite::Connection;
 use tv_domain::{CONTRACT_VERSION, SCHEMA_USER_VERSION};
 
@@ -74,6 +74,22 @@ pub fn migrate(conn: &Connection) -> Result<(), MigrateError> {
         tx.commit()?;
     }
 
+    let user_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if user_version < 4 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_V4)?;
+        tx.execute_batch("PRAGMA user_version = 4;")?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+            rusqlite::params!["contract_version", CONTRACT_VERSION],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+            rusqlite::params!["schema_user_version", "4"],
+        )?;
+        tx.commit()?;
+    }
+
     let fk: Vec<()> = {
         let mut stmt = conn.prepare("PRAGMA foreign_key_check")?;
         let rows = stmt.query_map([], |_| Ok(()))?;
@@ -141,7 +157,7 @@ mod tests {
         let v: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, SCHEMA_USER_VERSION);
         let n: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tombstones'",
@@ -150,6 +166,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 1);
+        let manifests: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='source_observation_manifests'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(manifests, 1);
     }
 
     #[test]

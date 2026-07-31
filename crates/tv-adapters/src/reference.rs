@@ -306,7 +306,8 @@ pub fn quarantine_record(
     line: &JsonlLine,
     reason: String,
 ) -> RawRecordEnvelope {
-    let coord = format!("byte:{}-{}", line.byte_start, line.byte_end);
+    let gen = ctx.source.generation.max(1);
+    let coord = format!("byte:{}-{}:g{gen}", line.byte_start, line.byte_end);
     RawRecordEnvelope {
         content_hash: line.content_hash.clone(),
         payload: RawPayload::inline_utf8(&line.line_bytes),

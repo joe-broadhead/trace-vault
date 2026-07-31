@@ -2,9 +2,9 @@ use crate::config::IngestConfig;
 use crate::discover::discover_sources;
 use crate::jsonl::{file_fingerprint, JsonlReader};
 use crate::sqlite_snap::{
-    cleanup_snapshot, compose_content_fingerprint, compose_fp_full, compose_fp_with_cb,
-    extract_tag, hwm_sample_mutated, scavenge_stale_snapshots, snapshot_sqlite,
-    split_content_fingerprint, sqlite_hwm_content_sample, sqlite_observation_manifest,
+    cleanup_snapshot, compose_content_fingerprint, compose_fp_full, extract_tag,
+    hwm_sample_mutated, scavenge_stale_snapshots, snapshot_sqlite, split_content_fingerprint,
+    sqlite_hwm_content_sample, sqlite_observation_manifest,
 };
 use tv_adapters::{registry, AdapterContext, JsonlLine};
 use tv_domain::raw::ParseState;
@@ -165,13 +165,19 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         .collect();
 
     'sources: for mut src in included {
-        if let Err(e) = vault.upsert_source(&src) {
-            errors.push(e.to_string());
-            sources_failed += 1;
-            if cfg.fail_fast {
-                break;
+        // Resolve authoritative source id before cursor/provenance (audit re-P1-1).
+        match vault.upsert_source(&src) {
+            Ok(id) => {
+                src.id = id;
             }
-            continue;
+            Err(e) => {
+                errors.push(e.to_string());
+                sources_failed += 1;
+                if cfg.fail_fast {
+                    break;
+                }
+                continue;
+            }
         }
 
         let adapter = match registry::get(&src.provider) {
@@ -197,6 +203,16 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             vault.get_cursor(&src.id).map_err(|e| e.to_string())?
         };
 
+        // Capture prior session tag BEFORE rebuilding fingerprint (audit re-P1-2).
+        let prior_sess = cursor
+            .content_fingerprint
+            .as_deref()
+            .and_then(|fp| extract_tag(fp, "sess"));
+        if let Some(ref sess) = prior_sess {
+            let sk = format!("{}:{}", src.id, src.path.display());
+            tv_adapters::providers::common::remember_file_session(&sk, sess);
+        }
+
         // File identity fingerprint from the live path (size/mtime/inode/head/tail).
         // SQLite HWM row samples MUST come from the snapshot we actually ingest
         // (audit re-P0-1: never sample live path after snapshot).
@@ -204,11 +220,8 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         if matches!(src.kind, SourceKind::JsonlFile | SourceKind::SqliteDb) {
             match file_fingerprint(&src.path) {
                 Ok(file_fp) => {
-                    let (prev_file, _) = cursor
-                        .content_fingerprint
-                        .as_deref()
-                        .map(split_content_fingerprint)
-                        .unwrap_or(("", None));
+                    let prev_fp_full = cursor.content_fingerprint.clone().unwrap_or_default();
+                    let (prev_file, _) = split_content_fingerprint(&prev_fp_full);
                     let mut reset = false;
                     if !prev_file.is_empty() && prev_file != file_fp {
                         let continuity =
@@ -217,12 +230,9 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                             reset = true;
                         }
                     }
-                    // JSONL append-only: prove consumed prefix boundary unchanged (P0-6).
+                    // JSONL append-only: multi-window consumed-prefix digest (P0-3).
                     if !reset && matches!(src.kind, SourceKind::JsonlFile) {
-                        if let Some(prev_cb) = extract_tag(
-                            cursor.content_fingerprint.as_deref().unwrap_or(""),
-                            "cb",
-                        ) {
+                        if let Some(prev_cb) = extract_tag(&prev_fp_full, "cb") {
                             let pos: u64 = cursor.position.parse().unwrap_or(0);
                             if pos > 0 {
                                 match crate::jsonl::cursor_boundary_digest(&src.path, pos) {
@@ -322,18 +332,12 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 }
             }
         } else if let Some(file_fp) = &file_fp_opt {
-            // JSONL: attach cursor-boundary digest for next-run prefix proof.
+            // JSONL: attach multi-window boundary digest; keep prior session tag.
             let pos: u64 = cursor.position.parse().unwrap_or(0);
             let cb = crate::jsonl::cursor_boundary_digest(&src.path, pos).unwrap_or_default();
-            cursor.content_fingerprint = Some(compose_fp_with_cb(file_fp, "", &cb));
-            // Restore process-local Pi/Codex session from persisted cursor tag (P1-2).
-            if let Some(sess) = extract_tag(
-                cursor.content_fingerprint.as_deref().unwrap_or(""),
-                "sess",
-            ) {
-                let sk = format!("{}:{}", src.id, src.path.display());
-                tv_adapters::providers::common::remember_file_session(&sk, &sess);
-            }
+            let sess = prior_sess.clone().unwrap_or_default();
+            cursor.content_fingerprint =
+                Some(compose_fp_full(file_fp, "", &cb, &sess));
         }
 
         let read_path = snap_path.as_ref().unwrap_or(&src.path);

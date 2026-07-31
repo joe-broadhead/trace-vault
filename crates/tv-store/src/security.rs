@@ -342,7 +342,7 @@ impl Vault {
             [raw_record_id],
             |r| r.get(0),
         )?;
-        let plan = serde_json::json!({
+        let mut plan = serde_json::json!({
             "raw_record_id": raw_record_id,
             "content_hash": content_hash,
             "events_affected": events,
@@ -352,6 +352,10 @@ impl Vault {
             "dry_run": dry_run,
             "action": "tombstone_redact_strip_search_anti_resurrection",
             "note": "native source stores are never modified; vault content redacted",
+            "deletion_state": if dry_run { "dry_run" } else { "pending" },
+            "blobs_pending": 0,
+            "blobs_completed": 0,
+            "blobs_failed": 0,
         });
         if dry_run {
             return Ok(plan);
@@ -499,20 +503,17 @@ impl Vault {
         tx.commit()?;
 
         // Post-commit: confined file removal + catalog finalize.
-        let mut blobs_removed = 0usize;
+        let mut blobs_completed = 0usize;
+        let mut blobs_failed = 0usize;
         let mut blob_errors: Vec<String> = Vec::new();
         for (hex, rel) in &orphan_blobs {
             match Self::finalize_blob_delete(&self.root, &hex, rel.as_deref()) {
                 Ok(()) => {
-                    let _ = self.conn().execute(
-                        "DELETE FROM blobs WHERE hash_hex=?1",
-                        [hex],
-                    );
-                    let _ = self.conn().execute(
-                        "DELETE FROM blob_delete_outbox WHERE hash_hex=?1",
-                        [hex],
-                    );
-                    blobs_removed += 1;
+                    let _ = self.conn().execute("DELETE FROM blobs WHERE hash_hex=?1", [hex]);
+                    let _ = self
+                        .conn()
+                        .execute("DELETE FROM blob_delete_outbox WHERE hash_hex=?1", [hex]);
+                    blobs_completed += 1;
                 }
                 Err(e) => {
                     let _ = self.conn().execute(
@@ -520,8 +521,31 @@ impl Vault {
                         params![hex, e.to_string()],
                     );
                     blob_errors.push(format!("{hex}: {e}"));
+                    blobs_failed += 1;
                 }
             }
+        }
+
+        let deletion_state = if blobs_failed > 0 {
+            "failed"
+        } else if orphan_blobs.is_empty() || blobs_completed == orphan_blobs.len() {
+            "completed"
+        } else {
+            "pending"
+        };
+        if let Some(obj) = plan.as_object_mut() {
+            obj.insert("deletion_state".into(), serde_json::json!(deletion_state));
+            obj.insert(
+                "blobs_pending".into(),
+                serde_json::json!(orphan_blobs.len().saturating_sub(blobs_completed + blobs_failed)),
+            );
+            obj.insert("blobs_completed".into(), serde_json::json!(blobs_completed));
+            obj.insert("blobs_failed".into(), serde_json::json!(blobs_failed));
+            obj.insert("blob_delete_errors".into(), serde_json::json!(blob_errors));
+            obj.insert(
+                "ok".into(),
+                serde_json::json!(deletion_state == "completed"),
+            );
         }
 
         self.audit(
@@ -531,7 +555,9 @@ impl Vault {
                 "events": events,
                 "redacted": true,
                 "scope": "raw_record_id_plus_derived_and_orphan_blobs",
-                "blobs_removed": blobs_removed,
+                "deletion_state": deletion_state,
+                "blobs_completed": blobs_completed,
+                "blobs_failed": blobs_failed,
                 "blob_delete_errors": blob_errors,
             }),
         )?;

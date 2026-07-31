@@ -155,7 +155,9 @@ pub fn scavenge_stale_snapshots(snap_dir: &Path) {
 
 /// How many trailing rowids (including HWM) to content-sample per table.
 /// Covers in-place updates below the tip, not only the max row (audit re-P0-1).
-pub const HWM_SAMPLE_WINDOW: i64 = 32;
+/// Trailing window plus first rows (see sample loop). Larger than prior 32 to
+/// catch mid-table mutations under common HWM sizes (audit re-P0-1).
+pub const HWM_SAMPLE_WINDOW: i64 = 256;
 
 fn hash_sqlite_row(conn: &Connection, table: &str, rowid: i64) -> Option<String> {
     let sql = format!("SELECT * FROM \"{table}\" WHERE rowid=?1");
@@ -165,16 +167,22 @@ fn hash_sqlite_row(conn: &Connection, table: &str, rowid: i64) -> Option<String>
         .query_row([rowid], |r| {
             let mut cells = Vec::with_capacity(col_count);
             for i in 0..col_count {
-                let cell = r.get::<_, String>(i).unwrap_or_else(|_| {
-                    r.get::<_, i64>(i)
-                        .map(|n| n.to_string())
-                        .or_else(|_| {
-                            r.get::<_, Vec<u8>>(i)
-                                .map(|b| ContentHash::sha256_bytes(&b).hex)
-                        })
-                        .or_else(|_| r.get::<_, f64>(i).map(|n| n.to_string()))
-                        .unwrap_or_else(|_| "null".into())
-                });
+                // Type-tagged cells so integer 1 ≠ text "1" ≠ NULL (audit re-P0-1).
+                let cell = if let Ok(n) = r.get_ref(i) {
+                    match n {
+                        rusqlite::types::ValueRef::Null => "N:".to_string(),
+                        rusqlite::types::ValueRef::Integer(v) => format!("I:{v}"),
+                        rusqlite::types::ValueRef::Real(v) => format!("F:{v}"),
+                        rusqlite::types::ValueRef::Text(t) => {
+                            format!("T:{}", String::from_utf8_lossy(t))
+                        }
+                        rusqlite::types::ValueRef::Blob(b) => {
+                            format!("B:{}", ContentHash::sha256_bytes(b).hex)
+                        }
+                    }
+                } else {
+                    "N:".into()
+                };
                 cells.push(cell);
             }
             Ok(cells.join("\x1f"))
@@ -224,8 +232,19 @@ pub fn sqlite_hwm_content_parts(path: &Path, position: &str) -> Result<String, S
         if exists == 0 {
             continue;
         }
+        // Always sample first min(8, hwm) and trailing window (audit re-P0-1).
+        let mut rids: Vec<i64> = Vec::new();
+        let first_n = 8i64.min(hwm);
+        for rid in 1..=first_n {
+            rids.push(rid);
+        }
         let start = (hwm - HWM_SAMPLE_WINDOW + 1).max(1);
         for rid in start..=hwm {
+            rids.push(rid);
+        }
+        rids.sort_unstable();
+        rids.dedup();
+        for rid in rids {
             if let Some(h) = hash_sqlite_row(&conn, table, rid) {
                 parts.push(format!("{key}@{rid}:{h}"));
             }
@@ -287,12 +306,13 @@ pub fn hwm_sample_mutated(prev_parts: &str, new_parts: &str) -> bool {
             None => return true, // table key gone
             Some(&nh) if nh < *rid => return true, // cursor went backwards past this rid
             Some(&nh) => {
-                // If rid should still be in the trailing window, absence is mutation.
+                // Missing while still in the sampled regions (first 8 + trailing window).
+                let in_first = *rid <= 8 && *rid <= nh;
                 let window_start = (nh - HWM_SAMPLE_WINDOW + 1).max(1);
-                if *rid >= window_start && *rid <= nh {
+                let in_trail = *rid >= window_start && *rid <= nh;
+                if in_first || in_trail {
                     return true;
                 }
-                // Outside window after advance — cannot prove; leave alone.
             }
         }
         let _ = prev_hash;

@@ -366,3 +366,27 @@ CREATE TABLE IF NOT EXISTS path_allowlist (
 CREATE INDEX IF NOT EXISTS idx_tombstones_kind ON tombstones(entity_kind);
 CREATE INDEX IF NOT EXISTS idx_audit_at ON audit_log(at);
 "#;
+
+/// Schema v4 — observation manifests, blob delete outbox (formalize integrity tables).
+pub const MIGRATION_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS source_observation_manifests (
+    id TEXT PRIMARY KEY NOT NULL,
+    source_id TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    manifest_json TEXT NOT NULL,
+    content_hash_hex TEXT NOT NULL,
+    observed_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_src_obs_manifest
+  ON source_observation_manifests(source_id, generation);
+
+CREATE TABLE IF NOT EXISTS blob_delete_outbox (
+    hash_hex TEXT PRIMARY KEY NOT NULL,
+    path TEXT,
+    state TEXT NOT NULL,
+    enqueued_at TEXT NOT NULL,
+    last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_blob_outbox_state ON blob_delete_outbox(state);
+"#;

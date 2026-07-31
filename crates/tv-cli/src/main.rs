@@ -772,7 +772,20 @@ fn run() -> Result<i32> {
             print_out(json, ndjson, &plan, || {
                 println!("{}", serde_json::to_string_pretty(&plan).unwrap());
             })?;
-            Ok(0)
+            // Non-zero when blob outbox still pending/failed (audit re-P0-5).
+            let state = plan
+                .get("deletion_state")
+                .and_then(|x| x.as_str())
+                .unwrap_or("completed");
+            if dry_run {
+                Ok(0)
+            } else if state == "completed" {
+                Ok(0)
+            } else if state == "failed" {
+                Ok(2)
+            } else {
+                Ok(3) // pending
+            }
         }
         Command::Tombstones => {
             let v = Vault::open(&root)?;

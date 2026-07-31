@@ -97,14 +97,24 @@ External audit of `89470de` found release-blocking defects. Remediation train st
 | Turn derive excludes tombstoned/excluded raw | Done |
 | Export: content-addressed id, ordered queries, raw payloads | Done |
 | OpenCode unresolved parts quarantined (no synthetic session) | Done |
+| Schema v4: formal manifests + blob_delete_outbox; contract 0.3.1 | Done |
+| SQLite HWM verify generation-scoped (`:gN` only for active gen) | Done |
+| HWM sample window 256 + first 8 rows; type-tagged cell hashes | Done |
+| JSONL multi-window consumed-prefix digest (not only last 256) | Done |
+| upsert_source returns authoritative id; pipeline rebinds | Done |
+| Pi/Codex `#sess:` restored before fingerprint rebuild | Done |
+| Blank JSONL lines emit accounted byte spans | Done |
+| delete_by_provenance reports deletion_state; CLI exit 2/3 | Done |
+| verify fails on pending blob outbox; JSONL payload↔native_json | Done |
+| Manifest content-hash check + gen-scoped raw_count | Done |
 
 ## Remaining before any RC claim
 
 - Dual-table projection generations (transaction is current atomicity model)
 - StarTrace fixtures from **pinned upstream binary**
-- Full re-projection of every canonical entity vs raw (payload/manifest)
-- Sample of *all* HWM rows (window is 32; not full 1..=HWM)
-- Manifests still lack full exact span/row-set proofs
+- Full re-projection of every canonical entity vs raw (partial checks only)
+- Sample of *all* HWM rows (window 256 + first 8; not full table)
+- Manifests still lack complete exact span/row-set proofs
 - Sustained multi-day **live** dogfood + Joseph/independent RC approval
 - Official confirmation of Grok `costUsdTicks` USD scale (still provisional)
 - Branch protection enforced on GitHub

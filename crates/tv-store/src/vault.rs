@@ -182,11 +182,12 @@ impl Vault {
         Ok(())
     }
 
-    pub fn upsert_source(&self, src: &SourceObject) -> Result<(), StoreError> {
-        // Identity migration (audit re-P1-3): when (installation, provider, path)
-        // already exists under a different id (e.g. absolute-path → portable-path
-        // formula), reuse the existing id so FK dependents keep working.
+    /// Upsert a source and return the **authoritative** source id (audit re-P1-1).
+    /// When (installation, provider, path) already exists under a different id,
+    /// that existing id is reused so callers must replace `src.id` with the result.
+    pub fn upsert_source(&self, src: &SourceObject) -> Result<String, StoreError> {
         let path_s = src.path.display().to_string();
+        // Prefer path match (stable across id formula changes), then portable_path.
         let existing_id: Option<String> = self
             .conn
             .query_row(
@@ -195,7 +196,19 @@ impl Vault {
                 params![src.installation_id, src.provider, path_s],
                 |r| r.get(0),
             )
-            .optional()?;
+            .optional()?
+            .or_else(|| {
+                self.conn
+                    .query_row(
+                        "SELECT id FROM source_objects
+                         WHERE installation_id=?1 AND provider=?2 AND portable_path=?3",
+                        params![src.installation_id, src.provider, src.portable_path],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+            });
         let id = existing_id.unwrap_or_else(|| src.id.clone());
         self.conn.execute(
             "INSERT INTO source_objects(id, installation_id, provider, kind, path, portable_path,
@@ -221,7 +234,7 @@ impl Vault {
                 src.mtime_ms
             ],
         )?;
-        Ok(())
+        Ok(id)
     }
 
     pub fn get_cursor(&self, source_id: &str) -> Result<SourceCursor, StoreError> {

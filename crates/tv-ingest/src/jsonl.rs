@@ -75,8 +75,17 @@ impl JsonlReader {
         }
         if line.is_empty() {
             if had_newline {
+                // Emit an explicit blank-span record so verification has no gap
+                // (audit re-P1-3: blank/delimiter bytes must be accounted).
                 self.pos += n as u64;
-                return self.next_record();
+                let content_hash = ContentHash::sha256_bytes(b"\n");
+                return Ok(Some(JsonlRecord {
+                    byte_start: start,
+                    byte_end: self.pos,
+                    line_bytes: b"\n".to_vec(),
+                    content_hash,
+                    json: Err("blank_line".into()),
+                }));
             }
             // Empty partial at EOF — wait.
             self.reader.seek(SeekFrom::Start(start))?;
@@ -116,31 +125,57 @@ impl JsonlReader {
     }
 }
 
-/// Digest of the consumed prefix boundary for append-only proof (audit re-P0-6).
-/// Hashes up to 256 bytes ending at `cursor_pos` (exclusive end). Empty if pos=0.
+/// Multi-window digest of the consumed prefix for append-only proof (audit re-P0-3).
+/// Samples deterministic 256-byte windows at 0%, 25%, 50%, 75%, and at the cursor
+/// boundary; concatenates their hashes. Empty if pos=0.
 pub fn cursor_boundary_digest(path: &Path, cursor_pos: u64) -> Result<String, JsonlError> {
     if cursor_pos == 0 {
         return Ok(String::new());
     }
     let mut f = File::open(path)?;
-    let window = 256u64.min(cursor_pos);
-    let start = cursor_pos - window;
-    f.seek(SeekFrom::Start(start))?;
-    let mut buf = vec![0u8; window as usize];
-    let mut got = 0usize;
-    while got < buf.len() {
-        match f.read(&mut buf[got..]) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(e) => return Err(e.into()),
-        }
+    let meta = f.metadata()?;
+    if meta.len() < cursor_pos {
+        return Err(JsonlError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "file shorter than cursor",
+        )));
     }
-    buf.truncate(got);
-    // Require we could read the full window up to the cursor.
-    if (got as u64) < window {
+    let window = 256u64.min(cursor_pos);
+    // Offsets: start of windows within [0, cursor_pos).
+    let mut offsets = vec![0u64];
+    if cursor_pos > window {
+        offsets.push(cursor_pos / 4);
+        offsets.push(cursor_pos / 2);
+        offsets.push((cursor_pos * 3) / 4);
+        offsets.push(cursor_pos.saturating_sub(window));
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    // Clamp so each window ends at or before cursor_pos.
+    let mut parts = Vec::new();
+    for off in offsets {
+        let start = off.min(cursor_pos.saturating_sub(window));
+        f.seek(SeekFrom::Start(start))?;
+        let mut buf = vec![0u8; window as usize];
+        let mut got = 0usize;
+        while got < buf.len() {
+            match f.read(&mut buf[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if got == 0 {
+            continue;
+        }
+        buf.truncate(got);
+        let h = ContentHash::sha256_bytes(&buf);
+        parts.push(format!("{start}:{}", &h.hex[..16.min(h.hex.len())]));
+    }
+    if parts.is_empty() {
         return Ok(String::new());
     }
-    Ok(ContentHash::sha256_bytes(&buf).hex)
+    Ok(ContentHash::sha256_bytes(parts.join("|").as_bytes()).hex)
 }
 
 /// Fingerprint file for generation tracking.
