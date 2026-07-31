@@ -39,7 +39,15 @@ pub fn recall_file_session(source_key: &str) -> Option<String> {
 }
 
 pub fn file_session_key(ctx: &AdapterContext) -> String {
-    format!("{}:{}", ctx.source.id, ctx.read_path.display())
+    // Prefer source.id (stable) + source.path so resume after process restart
+    // matches the key used when persisting #sess: on the cursor fingerprint.
+    format!("{}:{}", ctx.source.id, ctx.source.path.display())
+}
+
+/// Append generation suffix to a SQLite physical coordinate (audit re-P1-1).
+pub fn rowid_coord(table: &str, rowid: i64, generation: u64) -> String {
+    let g = generation.max(1);
+    format!("{table}:rowid:{rowid}:g{g}")
 }
 
 /// Session IDs are installation-scoped so the same native id on two machines does not collide.
@@ -291,11 +299,18 @@ pub fn jsonl_base(
                 Some(schema_fp.into()),
                 parser_version,
             );
-            // rewrite emissions raw ids if needed
+            // Rewrite raw ids; assign source-order sequence from byte offset when
+            // adapters leave sequence null (audit re-P1-4 turn ordering).
+            let seq = line.byte_start as i64;
             let emissions: Vec<_> = emissions
                 .into_iter()
                 .map(|mut e| {
                     e.raw_record_id = raw_id.clone();
+                    if let CanonicalEntity::Event(ref mut ev) = e.entity {
+                        if ev.sequence.is_none() {
+                            ev.sequence = Some(seq);
+                        }
+                    }
                     e
                 })
                 .collect();

@@ -79,13 +79,26 @@ External audit of `89470de` found release-blocking defects. Remediation train st
 | Source id from portable path (not absolute) | Done |
 | Hermes native rows include rowid | Done |
 | CLI/usage_totals surface pricing confidence + provisional notes | Done |
+| SQLite HWM sample from **snapshot** only (not live path) | Done |
+| JSONL cursor-boundary digest for append-only proof | Done |
+| Blob delete outbox (commit then remove; retry on open) | Done |
+| Cumulative usage per-component monotonic merge | Done |
+| Verify: missing first SQLite rowid; StarTrace seq0 + meta raw | Done |
+| search_docs vs redact(event.payload) check | Done |
+| SQLite coords generation-qualified (`:gN`) | Done |
+| Pi/Codex `#sess:` persisted on cursor fingerprint | Done |
+| upsert_source reuses id by (install,provider,path) | Done |
+| migrate: user_version before WAL pragma | Done |
+| JSONL event sequence from byte offset | Done |
+| Stale snapshot scavenger on ingest | Done |
 
 ## Remaining before any RC claim
 
 - Dual-table projection generations (transaction is current atomicity model)
 - StarTrace fixtures from **pinned upstream binary**
-- Full re-projection of every canonical entity vs raw (hash-check is first step)
+- Full re-projection of every canonical entity vs raw (payload/manifest)
 - Sample of *all* HWM rows (not only the max rowid) for deep mutable detection
+- Source observation manifests (exact spans/row sets)
 - Sustained multi-day **live** dogfood + Joseph/independent RC approval
 - Official confirmation of Grok `costUsdTicks` USD scale (still provisional)
 - Branch protection enforced on GitHub

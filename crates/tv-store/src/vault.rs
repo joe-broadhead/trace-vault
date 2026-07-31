@@ -119,13 +119,16 @@ impl Vault {
         let conn = Connection::open(&db_path)?;
         migrate(&conn)?;
         let blobs = BlobStore::open(&root)?;
-        Ok(Self {
+        let v = Self {
             root,
             db_path,
             conn,
             blobs,
             _lock_file: Some(lock_file),
-        })
+        };
+        // Retry any pending blob file removals left by prior crashes (audit re-P0-4).
+        let _ = v.drain_blob_delete_outbox();
+        Ok(v)
     }
 
     pub fn conn(&self) -> &Connection {
@@ -180,6 +183,20 @@ impl Vault {
     }
 
     pub fn upsert_source(&self, src: &SourceObject) -> Result<(), StoreError> {
+        // Identity migration (audit re-P1-3): when (installation, provider, path)
+        // already exists under a different id (e.g. absolute-path → portable-path
+        // formula), reuse the existing id so FK dependents keep working.
+        let path_s = src.path.display().to_string();
+        let existing_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM source_objects
+                 WHERE installation_id=?1 AND provider=?2 AND path=?3",
+                params![src.installation_id, src.provider, path_s],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let id = existing_id.unwrap_or_else(|| src.id.clone());
         self.conn.execute(
             "INSERT INTO source_objects(id, installation_id, provider, kind, path, portable_path,
              schema_fingerprint, generation, size_bytes, mtime_ms)
@@ -189,13 +206,14 @@ impl Vault {
                generation=excluded.generation,
                size_bytes=excluded.size_bytes,
                mtime_ms=excluded.mtime_ms,
-               path=excluded.path",
+               path=excluded.path,
+               portable_path=excluded.portable_path",
             params![
-                src.id,
+                id,
                 src.installation_id,
                 src.provider,
                 source_kind_str(&src.kind),
-                src.path.display().to_string(),
+                path_s,
                 src.portable_path,
                 src.schema_fingerprint,
                 src.generation as i64,

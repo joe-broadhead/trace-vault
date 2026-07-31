@@ -1,6 +1,6 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
-    emit_event, emit_session, event_id, not_jsonl, raw_envelope, session_id,
+    emit_event, emit_session, event_id, not_jsonl, raw_envelope, rowid_coord, session_id,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use rusqlite::Connection;
@@ -134,7 +134,7 @@ impl Adapter for OpenCodeAdapter {
                     ctx,
                     hash.clone(),
                     &bytes,
-                    format!("session:rowid:{rowid}"),
+                    rowid_coord("session", rowid, ctx.source.generation),
                     "session",
                     Some(id.clone()),
                     ParseState::Complete,
@@ -189,7 +189,7 @@ impl Adapter for OpenCodeAdapter {
                     ctx,
                     hash.clone(),
                     &bytes,
-                    format!("message:rowid:{rowid}"),
+                    rowid_coord("message", rowid, ctx.source.generation),
                     "message",
                     Some(id.clone()),
                     ParseState::Complete,
@@ -285,7 +285,7 @@ impl Adapter for OpenCodeAdapter {
                     ctx,
                     hash.clone(),
                     &bytes,
-                    format!("part:rowid:{rowid}"),
+                    rowid_coord("part", rowid, ctx.source.generation),
                     &native,
                     Some(id.clone()),
                     ParseState::Complete,
@@ -352,7 +352,7 @@ impl Adapter for OpenCodeAdapter {
                     ctx,
                     hash.clone(),
                     &bytes,
-                    format!("event:rowid:{rowid}"),
+                    rowid_coord("event", rowid, ctx.source.generation),
                     &ty,
                     Some(id.clone()),
                     ParseState::Complete,

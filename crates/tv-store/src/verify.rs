@@ -565,6 +565,44 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         ));
     }
 
+    // search_docs body must equal redacted(event.payload_json) for non-tombstoned events
+    // (audit re-P0-2: coordinated FTS+docs tamper without matching events fails).
+    let search_payload_mismatches = {
+        let mut n = 0i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT d.body_redacted, e.payload_json FROM search_docs d
+                 JOIN events e ON e.id = d.event_id
+                 JOIN raw_records r ON r.id = e.raw_record_id
+                 WHERE r.parse_state != 'excluded'
+                   AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
+                 LIMIT 5000",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (body, payload) = row.map_err(|e| e.to_string())?;
+            let expected = crate::derive::redact_text(&payload);
+            // Compare truncated/normalized forms (redact_text truncates at 8000).
+            if body != expected {
+                // Allow body to be a prefix when payload was truncated at index time.
+                if !expected.starts_with(&body) && body != expected {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    if search_payload_mismatches > 0 {
+        notes.push(format!(
+            "search_payload_mismatches={search_payload_mismatches} (search_docs body != redact(event.payload))"
+        ));
+    }
+
     // Tombstoned raw must not retain live graph children (anti-resurrection).
     let tombstoned_graph_leaks = count(
         "SELECT (
@@ -679,7 +717,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         && jsonl_range_issues == 0
         && sqlite_hwm_issues == 0
         && event_raw_hash_mismatches == 0
-        && fts_content_mismatches == 0;
+        && fts_content_mismatches == 0
+        && search_payload_mismatches == 0;
 
     Ok(VerifyReport {
         ok,
@@ -772,7 +811,8 @@ pub(crate) fn parse_byte_coordinate(coord: &str) -> Option<ByteRange> {
 /// openclaw acp_replay/subagent).
 pub fn parse_rowid_coordinate(coord: &str) -> Option<(String, i64)> {
     let parts: Vec<&str> = coord.split(':').collect();
-    if parts.len() == 3 && parts[1] == "rowid" {
+    // `table:rowid:N` or `table:rowid:N:gG` (generation-qualified, audit re-P1-1).
+    if parts.len() >= 3 && parts[1] == "rowid" {
         let n: i64 = parts[2].parse().ok()?;
         return Some((parts[0].to_string(), n));
     }
@@ -1012,15 +1052,24 @@ pub(crate) fn check_sqlite_hwm(
                 *note_budget -= 1;
             }
         }
-        // Middle-missing detection when retained set looks like dense AUTOINCREMENT
-        // from 1..=HWM (audit re-P0-1: rowids={1,3} HWM=3 must fail).
-        // Sparse native ids that never started at 1 are not flagged.
+        // Source-accounting when HWM claims consumption of 1..=HWM dense set:
+        // - missing first row (min>1) with max==HWM is a silent-drop (audit re-P0-3)
+        // - middle gaps when min==1 are also silent-drops
         if let Some(ids) = rowids_by_table.get(table) {
             if *h > 0 && mx == *h && !ids.is_empty() {
                 let mut sorted = ids.clone();
                 sorted.sort_unstable();
                 sorted.dedup();
-                if sorted.first() == Some(&1) && sorted.len() as i64 != *h {
+                let min = *sorted.first().unwrap_or(&0);
+                if min > 1 {
+                    issues += 1;
+                    if *note_budget > 0 {
+                        notes.push(format!(
+                            "sqlite_hwm source={source_id} table={table}: first retained rowid={min} > 1 (missing prefix under hwm={h})"
+                        ));
+                        *note_budget -= 1;
+                    }
+                } else if min == 1 && sorted.len() as i64 != *h {
                     issues += 1;
                     if *note_budget > 0 {
                         notes.push(format!(
@@ -1212,42 +1261,54 @@ fn reconcile_source_cursors_and_ranges(
                                     note_budget -= 1;
                                 }
                             }
-                            // Dense 0..=h (or 1..=h) sequence accounting
+                            // StarTrace sequences are 0-based. Require dense 0..=h when
+                            // max == cursor (audit re-P0-3: starting at 1 is a drop of seq 0).
                             if let Some(seqs) = star_seqs_by_session.get(sid) {
                                 if h >= 0 && *mx == h && !seqs.is_empty() {
                                     let mut sorted = seqs.clone();
                                     sorted.sort_unstable();
                                     sorted.dedup();
-                                    let expected = if sorted.first() == Some(&0) {
-                                        h + 1
-                                    } else if sorted.first() == Some(&1) {
-                                        h
-                                    } else {
-                                        -1
-                                    };
-                                    if expected > 0 && sorted.len() as i64 != expected {
+                                    let min = *sorted.first().unwrap_or(&-1);
+                                    if min > 0 {
                                         sqlite_issues += 1;
                                         if note_budget > 0 {
                                             notes.push(format!(
-                                                "startrace_seq source={source_id} session={sid}: missing middle seq (have {} of cursor={h})",
-                                                sorted.len()
+                                                "startrace_seq source={source_id} session={sid}: first retained seq={min} > 0 (missing seq 0)"
                                             ));
                                             note_budget -= 1;
+                                        }
+                                    } else if min == 0 {
+                                        let expected = h + 1;
+                                        if sorted.len() as i64 != expected {
+                                            sqlite_issues += 1;
+                                            if note_budget > 0 {
+                                                notes.push(format!(
+                                                    "startrace_seq source={source_id} session={sid}: missing middle seq (have {} of cursor={h})",
+                                                    sorted.len()
+                                                ));
+                                                note_budget -= 1;
+                                            }
                                         }
                                     }
                                 }
                             }
-                            // session#meta markers should exist when cursor has sid#meta
+                            // session#meta cursor keys require corresponding raw evidence.
                             let meta_key = format!("{sid}#meta");
                             if map.contains_key(&meta_key) {
-                                // meta is a marker, not a seq — presence is enough when raw has meta coord
                                 let has_meta_raw = coords.iter().any(|c| {
                                     c.contains(&format!("sess:{sid}:meta"))
-                                        || c.contains(&format!("{sid}#meta"))
-                                        || c.ends_with("#meta")
+                                        || c.contains("#meta")
+                                        || c.contains(":meta:")
                                 });
-                                // Soft note only if cursor claims meta and we have seq evidence
-                                let _ = has_meta_raw;
+                                if !has_meta_raw {
+                                    sqlite_issues += 1;
+                                    if note_budget > 0 {
+                                        notes.push(format!(
+                                            "startrace_meta source={source_id} session={sid}: cursor has {meta_key} but no raw session meta observation"
+                                        ));
+                                        note_budget -= 1;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1413,6 +1474,21 @@ mod range_tests {
         let issues = check_sqlite_hwm(&map, &max, &rowids, "src", &mut notes, &mut budget);
         assert!(issues >= 1);
         assert!(notes.iter().any(|n| n.contains("missing middle")));
+    }
+
+    #[test]
+    fn sqlite_hwm_detects_missing_first_row() {
+        let mut notes = vec![];
+        let mut budget = 10;
+        let mut map = serde_json::Map::new();
+        map.insert("message".into(), serde_json::json!(3));
+        let mut max = std::collections::BTreeMap::new();
+        max.insert("message".into(), 3i64);
+        let mut rowids = std::collections::BTreeMap::new();
+        rowids.insert("message".into(), vec![2, 3]); // missing 1
+        let issues = check_sqlite_hwm(&map, &max, &rowids, "src", &mut notes, &mut budget);
+        assert!(issues >= 1, "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("first retained")));
     }
 
     #[test]

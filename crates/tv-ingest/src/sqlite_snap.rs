@@ -84,12 +84,72 @@ pub fn compose_content_fingerprint(file_fp: &str, row_sample: &str) -> String {
     }
 }
 
+/// Compose file_fp + optional #rs + optional #cb (cursor boundary) + optional #sess.
+pub fn compose_fp_with_cb(file_fp: &str, row_sample: &str, cursor_boundary: &str) -> String {
+    let mut s = compose_content_fingerprint(file_fp, row_sample);
+    if !cursor_boundary.is_empty() {
+        s.push_str("#cb:");
+        s.push_str(cursor_boundary);
+    }
+    s
+}
+
+pub fn compose_fp_full(
+    file_fp: &str,
+    row_sample: &str,
+    cursor_boundary: &str,
+    session_ctx: &str,
+) -> String {
+    let mut s = compose_fp_with_cb(file_fp, row_sample, cursor_boundary);
+    if !session_ctx.is_empty() {
+        s.push_str("#sess:");
+        s.push_str(session_ctx);
+    }
+    s
+}
+
 /// Split a stored content fingerprint into file part and optional row sample.
-pub fn split_content_fingerprint(fp: &str) -> (&str, Option<&str>) {
-    if let Some((file, rest)) = fp.split_once("#rs:") {
-        (file, Some(rest))
+/// File part is everything before the first `#` tag.
+pub fn split_content_fingerprint(fp: &str) -> (&str, Option<String>) {
+    let file = fp.split('#').next().unwrap_or(fp);
+    let rs = extract_tag(fp, "rs");
+    (file, rs)
+}
+
+/// Extract a `#tag:value` segment (value ends at next `#` or EOS).
+pub fn extract_tag<'a>(fp: &'a str, tag: &str) -> Option<String> {
+    let needle = format!("#{tag}:");
+    let rest = fp.split_once(&needle)?.1;
+    let val = rest.split('#').next().unwrap_or(rest);
+    if val.is_empty() {
+        None
     } else {
-        (fp, None)
+        Some(val.to_string())
+    }
+}
+
+/// Remove crash-left temporary snapshots older than a few minutes.
+pub fn scavenge_stale_snapshots(snap_dir: &Path) {
+    let Ok(rd) = fs::read_dir(snap_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for ent in rd.flatten() {
+        let path = ent.path();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !name.starts_with("snap-") || !name.ends_with(".sqlite3") {
+            continue;
+        }
+        let stale = ent
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_secs() > 300)
+            .unwrap_or(false);
+        if stale {
+            cleanup_snapshot(&path);
+        }
     }
 }
 
@@ -166,9 +226,15 @@ pub fn sqlite_hwm_content_parts(path: &Path, position: &str) -> Result<String, S
 
 /// True when a previously observed HWM row's content no longer matches.
 /// Advances of HWM alone do not count as mutation.
+/// Omission of a previously sampled (key,hwm) while the table key still appears
+/// (or vanishes entirely with nonzero prior) is treated as mutation (audit re-P0-1).
 pub fn hwm_sample_mutated(prev_parts: &str, new_parts: &str) -> bool {
-    if prev_parts.is_empty() || new_parts.is_empty() {
+    if prev_parts.is_empty() {
         return false;
+    }
+    // Previous sample existed but new sample is empty → all HWM rows gone.
+    if new_parts.is_empty() {
+        return true;
     }
     let parse = |s: &str| -> std::collections::BTreeMap<(String, i64), String> {
         let mut m = std::collections::BTreeMap::new();
@@ -194,22 +260,25 @@ pub fn hwm_sample_mutated(prev_parts: &str, new_parts: &str) -> bool {
             if new_hash != prev_hash {
                 return true;
             }
+            continue;
         }
-        // Same table key advanced: re-check if new has a different hwm for same key
-        // with the old hwm still present under a different entry — only exact
-        // (key,hwm) collisions are compared above. If old HWM row was deleted
-        // and is missing from new sample entirely, treat as mutation when the
-        // table key still has a (possibly higher) HWM in new.
+        // Exact (key,hwm) missing from new sample.
         let key = &k.0;
-        let old_hwm = k.1;
-        let new_has_key = new.keys().any(|(nk, _)| nk == key);
-        let new_still_has_old = new.contains_key(k);
-        if new_has_key && !new_still_has_old {
-            // HWM advanced past old_hwm — cannot prove old row unchanged from
-            // the compact sample alone; do not reset (idempotent re-ingest of
-            // higher rows is the common case). old_hwm content is not re-read
-            // here to keep this O(tables).
-            let _ = old_hwm;
+        let new_hwm_for_key: Option<i64> = new
+            .keys()
+            .filter(|(nk, _)| nk == key)
+            .map(|(_, h)| *h)
+            .max();
+        match new_hwm_for_key {
+            // Table key gone entirely — row deleted or table dropped.
+            None => return true,
+            // HWM advanced past old sample — cannot prove old row; do not reset
+            // solely for advance (common path). Same hwm missing is mutation.
+            Some(nh) if nh == k.1 => return true,
+            Some(nh) if nh < k.1 => return true, // cursor went backwards
+            Some(_) => {
+                // advanced — leave alone
+            }
         }
         let _ = prev_hash;
     }
@@ -284,6 +353,6 @@ mod tests {
         let composed = compose_content_fingerprint("filefp", &s1);
         let (f, rs) = split_content_fingerprint(&composed);
         assert_eq!(f, "filefp");
-        assert_eq!(rs, Some(s1.as_str()));
+        assert_eq!(rs.as_deref(), Some(s1.as_str()));
     }
 }

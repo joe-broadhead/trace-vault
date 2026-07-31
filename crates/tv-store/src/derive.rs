@@ -8,7 +8,25 @@ use tv_domain::ids::DeterministicId;
 use tv_domain::time::now_utc;
 use uuid::Uuid;
 
-pub const DERIVATION_VERSION: &str = "m3-derive-0.2.0-usage";
+pub const DERIVATION_VERSION: &str = "m3-derive-0.3.0-usage-merge";
+
+fn max_opt_i64(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn max_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x >= y { x } else { y }),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
 
 #[derive(Debug, serde::Serialize, Default)]
 pub struct DeriveStats {
@@ -468,7 +486,7 @@ impl Vault {
                 let (est, price_id) = estimate_cost(c, &u)?;
                 // Prefer native cost when positive; still fill estimated for comparison.
                 // Native 0.0 (common in OpenCode) falls through to estimate for usability.
-                let native = u.native_cost.filter(|c| *c > 0.0);
+                let _native = u.native_cost.filter(|c| *c > 0.0);
                 let estimated = est.or(u.native_cost.filter(|c| *c == 0.0));
                 let model_key = u.model.clone().unwrap_or_else(|| "_".into());
                 let id = if cumulative {
@@ -481,14 +499,19 @@ impl Vault {
                 };
 
                 if cumulative {
-                    // Keep the lexicographically "greater" cumulative snapshot across
-                    // (input, output, cache_r, cache_w, reasoning, native_cost) — not
-                    // input+output alone (audit re-P0-4).
-                    let existing: Option<(i64, i64, i64, i64, i64, f64)> = c
+                    // Monotonic per-component merge (audit re-P0-5): a partial later
+                    // snapshot must not erase complete fields by treating null as 0.
+                    let existing: Option<(
+                        Option<i64>,
+                        Option<i64>,
+                        Option<i64>,
+                        Option<i64>,
+                        Option<i64>,
+                        Option<f64>,
+                    )> = c
                         .query_row(
-                            "SELECT COALESCE(input_tokens,0), COALESCE(output_tokens,0),
-                                    COALESCE(cache_read_tokens,0), COALESCE(cache_write_tokens,0),
-                                    COALESCE(reasoning_tokens,0), COALESCE(native_cost,0)
+                            "SELECT input_tokens, output_tokens, cache_read_tokens,
+                                    cache_write_tokens, reasoning_tokens, native_cost
                              FROM usage_records WHERE id=?1",
                             [&id],
                             |r| {
@@ -504,23 +527,12 @@ impl Vault {
                         )
                         .ok();
                     if let Some(old) = existing {
-                        let new = (
-                            u.input.unwrap_or(0),
-                            u.output.unwrap_or(0),
-                            u.cache_read.unwrap_or(0),
-                            u.cache_write.unwrap_or(0),
-                            u.reasoning.unwrap_or(0),
-                            u.native_cost.unwrap_or(0.0),
-                        );
-                        let not_greater = new.0 <= old.0
-                            && new.1 <= old.1
-                            && new.2 <= old.2
-                            && new.3 <= old.3
-                            && new.4 <= old.4
-                            && new.5 <= old.5;
-                        if not_greater {
-                            continue;
-                        }
+                        u.input = max_opt_i64(u.input, old.0);
+                        u.output = max_opt_i64(u.output, old.1);
+                        u.cache_read = max_opt_i64(u.cache_read, old.2);
+                        u.cache_write = max_opt_i64(u.cache_write, old.3);
+                        u.reasoning = max_opt_i64(u.reasoning, old.4);
+                        u.native_cost = max_opt_f64(u.native_cost, old.5);
                     }
                 }
 
@@ -530,6 +542,7 @@ impl Vault {
                     "had_native_cost": u.native_cost.is_some(),
                     "cumulative": cumulative,
                     "estimated_cost_is_approximate": true,
+                    "usage_scope": if cumulative { "session_cumulative" } else { "event" },
                 });
                 // Flag provisional tick conversion when native cost came from Grok ticks path.
                 if cumulative || u.provider.as_deref() == Some("grok") {
@@ -544,6 +557,10 @@ impl Vault {
                         );
                     }
                 }
+                // Recompute estimate after merge.
+                let (est2, price_id2) = estimate_cost(c, &u)?;
+                let native2 = u.native_cost.filter(|c| *c > 0.0);
+                let estimated2 = est2.or(u.native_cost.filter(|c| *c == 0.0));
                 c.execute(
                     "INSERT OR REPLACE INTO usage_records(
                        id, session_id, event_id, provider, model,
@@ -561,9 +578,9 @@ impl Vault {
                         u.cache_read,
                         u.cache_write,
                         u.reasoning,
-                        native.or(u.native_cost),
-                        estimated,
-                        price_id,
+                        native2.or(u.native_cost),
+                        estimated2.or(estimated),
+                        price_id2.or(price_id),
                         raw_id,
                         meta.to_string()
                     ],

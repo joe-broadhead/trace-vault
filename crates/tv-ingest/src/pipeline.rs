@@ -2,7 +2,8 @@ use crate::config::IngestConfig;
 use crate::discover::discover_sources;
 use crate::jsonl::{file_fingerprint, JsonlReader};
 use crate::sqlite_snap::{
-    cleanup_snapshot, compose_content_fingerprint, hwm_sample_mutated, snapshot_sqlite,
+    cleanup_snapshot, compose_content_fingerprint, compose_fp_full, compose_fp_with_cb,
+    extract_tag, hwm_sample_mutated, scavenge_stale_snapshots, snapshot_sqlite,
     split_content_fingerprint, sqlite_hwm_content_sample,
 };
 use tv_adapters::{registry, AdapterContext, JsonlLine};
@@ -196,13 +197,14 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             vault.get_cursor(&src.id).map_err(|e| e.to_string())?
         };
 
-        // Fingerprint JSONL and SQLite sources. Replacement/rewrite resets generation
-        // and cursor so lower rowids / rewritten files are not permanently skipped.
-        // Fingerprint v2: size:mtime_ns:dev:inode:head:tail (+ optional #rs: row sample).
+        // File identity fingerprint from the live path (size/mtime/inode/head/tail).
+        // SQLite HWM row samples MUST come from the snapshot we actually ingest
+        // (audit re-P0-1: never sample live path after snapshot).
+        let mut file_fp_opt: Option<String> = None;
         if matches!(src.kind, SourceKind::JsonlFile | SourceKind::SqliteDb) {
             match file_fingerprint(&src.path) {
                 Ok(file_fp) => {
-                    let (prev_file, prev_rs) = cursor
+                    let (prev_file, _) = cursor
                         .content_fingerprint
                         .as_deref()
                         .map(split_content_fingerprint)
@@ -215,23 +217,23 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                             reset = true;
                         }
                     }
-                    // Mutable SQLite: sample HWM row content even when file_fp is stable.
-                    let mut row_parts = String::new();
-                    if matches!(src.kind, SourceKind::SqliteDb) && !reset {
-                        match sqlite_hwm_content_sample(&src.path, &cursor.position) {
-                            Ok(s) => {
-                                if let Some(prev) = prev_rs {
-                                    if hwm_sample_mutated(prev, &s) {
+                    // JSONL append-only: prove consumed prefix boundary unchanged (P0-6).
+                    if !reset && matches!(src.kind, SourceKind::JsonlFile) {
+                        if let Some(prev_cb) = extract_tag(
+                            cursor.content_fingerprint.as_deref().unwrap_or(""),
+                            "cb",
+                        ) {
+                            let pos: u64 = cursor.position.parse().unwrap_or(0);
+                            if pos > 0 {
+                                match crate::jsonl::cursor_boundary_digest(&src.path, pos) {
+                                    Ok(now_cb) if !now_cb.is_empty() && now_cb != prev_cb => {
                                         reset = true;
                                     }
+                                    Err(_) => {
+                                        reset = true;
+                                    }
+                                    _ => {}
                                 }
-                                row_parts = s;
-                            }
-                            Err(e) => {
-                                errors.push(format!(
-                                    "hwm sample {}: {e}",
-                                    src.path.display()
-                                ));
                             }
                         }
                     }
@@ -244,16 +246,12 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                         cursor = SourceCursor {
                             position: reset_pos,
                             generation: cursor.generation.saturating_add(1),
-                            content_fingerprint: Some(compose_content_fingerprint(
-                                &file_fp, "",
-                            )),
+                            content_fingerprint: Some(compose_content_fingerprint(&file_fp, "")),
                         };
                         src.generation = cursor.generation;
                         let _ = vault.upsert_source(&src);
-                    } else {
-                        cursor.content_fingerprint =
-                            Some(compose_content_fingerprint(&file_fp, &row_parts));
                     }
+                    file_fp_opt = Some(file_fp);
                 }
                 Err(e) => {
                     errors.push(format!("fingerprint {}: {e}", src.path.display()));
@@ -263,8 +261,11 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             }
         }
 
+        // Snapshot first, then sample HWM content exclusively from the snapshot.
         let snap_path = if matches!(src.kind, SourceKind::SqliteDb) {
             let snap_dir = vault.root.join("snapshots");
+            // Scavenge stale snapshots from prior crashes (audit P1-7).
+            scavenge_stale_snapshots(&snap_dir);
             match snapshot_sqlite(&src.path, &snap_dir) {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -279,6 +280,61 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         } else {
             None
         };
+
+        // Mutable SQLite sample from SNAPSHOT only (audit re-P0-1).
+        if let (Some(snap), Some(file_fp)) = (snap_path.as_ref(), file_fp_opt.as_ref()) {
+            let prev_rs = cursor
+                .content_fingerprint
+                .as_deref()
+                .and_then(|fp| extract_tag(fp, "rs"));
+            match sqlite_hwm_content_sample(snap, &cursor.position) {
+                Ok(s) => {
+                    if let Some(prev) = prev_rs {
+                        if hwm_sample_mutated(&prev, &s) {
+                            cursor = SourceCursor {
+                                position: sqlite_reset_position(&cursor),
+                                generation: cursor.generation.saturating_add(1),
+                                content_fingerprint: Some(compose_content_fingerprint(
+                                    file_fp, "",
+                                )),
+                            };
+                            src.generation = cursor.generation;
+                            let _ = vault.upsert_source(&src);
+                        } else {
+                            cursor.content_fingerprint =
+                                Some(compose_content_fingerprint(file_fp, &s));
+                        }
+                    } else {
+                        cursor.content_fingerprint =
+                            Some(compose_content_fingerprint(file_fp, &s));
+                    }
+                }
+                Err(e) => {
+                    // Cannot establish mutation state → conservative rescan.
+                    errors.push(format!("hwm sample (snapshot) {}: {e}", snap.display()));
+                    cursor = SourceCursor {
+                        position: sqlite_reset_position(&cursor),
+                        generation: cursor.generation.saturating_add(1),
+                        content_fingerprint: Some(compose_content_fingerprint(file_fp, "")),
+                    };
+                    src.generation = cursor.generation;
+                    let _ = vault.upsert_source(&src);
+                }
+            }
+        } else if let Some(file_fp) = &file_fp_opt {
+            // JSONL: attach cursor-boundary digest for next-run prefix proof.
+            let pos: u64 = cursor.position.parse().unwrap_or(0);
+            let cb = crate::jsonl::cursor_boundary_digest(&src.path, pos).unwrap_or_default();
+            cursor.content_fingerprint = Some(compose_fp_with_cb(file_fp, "", &cb));
+            // Restore process-local Pi/Codex session from persisted cursor tag (P1-2).
+            if let Some(sess) = extract_tag(
+                cursor.content_fingerprint.as_deref().unwrap_or(""),
+                "sess",
+            ) {
+                let sk = format!("{}:{}", src.id, src.path.display());
+                tv_adapters::providers::common::remember_file_session(&sk, &sess);
+            }
+        }
 
         let read_path = snap_path.as_ref().unwrap_or(&src.path);
         // Keep generation on the source object so raw coordinates include :gN,
@@ -472,36 +528,50 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             }
         }
 
-        // Drop temporary SQLite snapshot (+ wal/shm) after the source is done.
-        if let Some(ref snap) = snap_path {
-            // Refresh HWM content sample into cursor fingerprint for next run when
-            // we successfully advanced (so mutation checks use the final HWM).
-            if !source_error {
-                if let Some(file_fp) = cursor
-                    .content_fingerprint
-                    .as_deref()
-                    .map(split_content_fingerprint)
-                    .map(|(f, _)| f.to_string())
-                {
-                    if let Ok(parts) = sqlite_hwm_content_sample(&src.path, &cursor.position) {
-                        let composed = compose_content_fingerprint(&file_fp, &parts);
-                        if cursor.content_fingerprint.as_deref() != Some(composed.as_str()) {
-                            cursor.content_fingerprint = Some(composed);
-                            // Persist via a no-op cursor-only batch so next run sees the sample.
-                            let _ = vault.commit_batch(
-                                &run_id,
-                                &src.id,
-                                batch_index,
-                                &cursor,
-                                &cursor,
-                                &[],
-                                &[],
-                                cfg.inline_threshold,
-                            );
-                        }
-                    }
+        // Persist fingerprint / session context from the exact snapshot (or JSONL path)
+        // that was ingested — never re-sample the live SQLite path (audit re-P0-1).
+        if !source_error {
+            let file_fp = cursor
+                .content_fingerprint
+                .as_deref()
+                .map(split_content_fingerprint)
+                .map(|(f, _)| f.to_string())
+                .or(file_fp_opt.clone())
+                .unwrap_or_default();
+            if !file_fp.is_empty() {
+                let row_parts = if let Some(ref snap) = snap_path {
+                    sqlite_hwm_content_sample(snap, &cursor.position).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let cb = if matches!(src.kind, SourceKind::JsonlFile) {
+                    let pos: u64 = cursor.position.parse().unwrap_or(0);
+                    crate::jsonl::cursor_boundary_digest(&src.path, pos).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let sk = format!("{}:{}", src.id, src.path.display());
+                let sess = tv_adapters::providers::common::recall_file_session(&sk)
+                    .unwrap_or_default();
+                let composed = compose_fp_full(&file_fp, &row_parts, &cb, &sess);
+                if cursor.content_fingerprint.as_deref() != Some(composed.as_str()) {
+                    let mut after = cursor.clone();
+                    after.content_fingerprint = Some(composed);
+                    let _ = vault.commit_batch(
+                        &run_id,
+                        &src.id,
+                        batch_index,
+                        &cursor,
+                        &after,
+                        &[],
+                        &[],
+                        cfg.inline_threshold,
+                    );
+                    cursor = after;
                 }
             }
+        }
+        if let Some(ref snap) = snap_path {
             cleanup_snapshot(snap);
         }
 

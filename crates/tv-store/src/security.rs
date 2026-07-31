@@ -435,9 +435,10 @@ impl Vault {
             [raw_record_id],
         )?;
 
-        // Drop blob catalog + on-disk content when this was the last live raw
-        // reference to the hash (audit re-P0-5: blob content must not survive).
-        let orphan_hashes: Vec<(String, Option<String>)> = {
+        // Blob deletion outbox (audit re-P0-4): never remove files before SQLite
+        // commit. Mark pending_delete, commit, then remove and finalize.
+        let ch = content_hash.clone().unwrap_or_default();
+        let orphan_blobs: Vec<(String, Option<String>)> = if !ch.is_empty() {
             let mut stmt = tx.prepare(
                 "SELECT b.hash_hex, b.path FROM blobs b
                  WHERE b.hash_hex = ?1
@@ -448,21 +449,65 @@ impl Vault {
                        AND r.parse_state != 'excluded'
                    )",
             )?;
-            let ch = content_hash.clone().unwrap_or_default();
             let rows = stmt.query_map(params![ch, raw_record_id], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
             })?;
             rows.filter_map(|x| x.ok()).collect()
+        } else {
+            vec![]
         };
-        for (hex, rel) in &orphan_hashes {
-            tx.execute("DELETE FROM blobs WHERE hash_hex=?1", [hex])?;
-            if let Some(rel) = rel {
-                let path = self.root.join("blobs").join(rel);
-                let _ = std::fs::remove_file(&path);
-            }
+        // Ensure outbox table exists (soft; formalized in v4 migration when present).
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS blob_delete_outbox (
+                hash_hex TEXT PRIMARY KEY NOT NULL,
+                path TEXT,
+                state TEXT NOT NULL,
+                enqueued_at TEXT NOT NULL,
+                last_error TEXT
+             );",
+        )?;
+        let now = now_utc().to_rfc3339();
+        for (hex, rel) in &orphan_blobs {
+            tx.execute(
+                "INSERT OR REPLACE INTO blob_delete_outbox(hash_hex, path, state, enqueued_at, last_error)
+                 VALUES (?1,?2,'pending_delete',?3,NULL)",
+                params![hex, rel, now],
+            )?;
+            // Keep catalog row until file is gone (recoverable if we crash).
+            tx.execute(
+                "UPDATE blobs SET compression=COALESCE(compression,'') || '' WHERE hash_hex=?1",
+                [hex],
+            )?;
         }
 
         tx.commit()?;
+
+        // Post-commit: confined file removal + catalog finalize.
+        let mut blobs_removed = 0usize;
+        let mut blob_errors: Vec<String> = Vec::new();
+        for (hex, rel) in &orphan_blobs {
+            match Self::finalize_blob_delete(&self.root, &hex, rel.as_deref()) {
+                Ok(()) => {
+                    let _ = self.conn().execute(
+                        "DELETE FROM blobs WHERE hash_hex=?1",
+                        [hex],
+                    );
+                    let _ = self.conn().execute(
+                        "DELETE FROM blob_delete_outbox WHERE hash_hex=?1",
+                        [hex],
+                    );
+                    blobs_removed += 1;
+                }
+                Err(e) => {
+                    let _ = self.conn().execute(
+                        "UPDATE blob_delete_outbox SET state='failed', last_error=?2 WHERE hash_hex=?1",
+                        params![hex, e.to_string()],
+                    );
+                    blob_errors.push(format!("{hex}: {e}"));
+                }
+            }
+        }
+
         self.audit(
             "delete_by_provenance",
             serde_json::json!({
@@ -470,10 +515,74 @@ impl Vault {
                 "events": events,
                 "redacted": true,
                 "scope": "raw_record_id_plus_derived_and_orphan_blobs",
-                "blobs_removed": orphan_hashes.len(),
+                "blobs_removed": blobs_removed,
+                "blob_delete_errors": blob_errors,
             }),
         )?;
         Ok(plan)
+    }
+
+    /// Resolve blob relative path under vault/blobs, remove file, fsync parent.
+    fn finalize_blob_delete(
+        root: &Path,
+        hash_hex: &str,
+        rel: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let blobs_root = root.join("blobs");
+        let rel = rel.unwrap_or("");
+        if rel.is_empty() || rel.contains("..") || Path::new(rel).is_absolute() {
+            return Err(StoreError::Invalid(format!(
+                "blob path not confined: {rel:?}"
+            )));
+        }
+        let path = blobs_root.join(rel);
+        // Canonicalize parent and ensure under blobs_root.
+        if let Ok(canon) = fs::canonicalize(&path) {
+            let blobs_canon = fs::canonicalize(&blobs_root).unwrap_or(blobs_root.clone());
+            if !canon.starts_with(&blobs_canon) {
+                return Err(StoreError::Invalid(format!(
+                    "blob path escapes blobs dir: {}",
+                    canon.display()
+                )));
+            }
+            fs::remove_file(&canon).map_err(|e| StoreError::Io(e))?;
+        } else if path.exists() {
+            fs::remove_file(&path).map_err(|e| StoreError::Io(e))?;
+        }
+        // Missing file is success (already gone).
+        let _ = hash_hex;
+        Ok(())
+    }
+
+    /// Retry pending blob deletions (call on vault open / support).
+    pub fn drain_blob_delete_outbox(&self) -> Result<usize, StoreError> {
+        self.conn().execute_batch(
+            "CREATE TABLE IF NOT EXISTS blob_delete_outbox (
+                hash_hex TEXT PRIMARY KEY NOT NULL,
+                path TEXT,
+                state TEXT NOT NULL,
+                enqueued_at TEXT NOT NULL,
+                last_error TEXT
+             );",
+        )?;
+        let rows: Vec<(String, Option<String>)> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT hash_hex, path FROM blob_delete_outbox WHERE state IN ('pending_delete','failed')",
+            )?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        let mut n = 0usize;
+        for (hex, rel) in rows {
+            if Self::finalize_blob_delete(&self.root, &hex, rel.as_deref()).is_ok() {
+                let _ = self.conn().execute("DELETE FROM blobs WHERE hash_hex=?1", [&hex]);
+                let _ = self
+                    .conn()
+                    .execute("DELETE FROM blob_delete_outbox WHERE hash_hex=?1", [&hex]);
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     pub fn support_bundle(&self, dest: &Path) -> Result<PathBuf, StoreError> {

@@ -116,6 +116,33 @@ impl JsonlReader {
     }
 }
 
+/// Digest of the consumed prefix boundary for append-only proof (audit re-P0-6).
+/// Hashes up to 256 bytes ending at `cursor_pos` (exclusive end). Empty if pos=0.
+pub fn cursor_boundary_digest(path: &Path, cursor_pos: u64) -> Result<String, JsonlError> {
+    if cursor_pos == 0 {
+        return Ok(String::new());
+    }
+    let mut f = File::open(path)?;
+    let window = 256u64.min(cursor_pos);
+    let start = cursor_pos - window;
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0u8; window as usize];
+    let mut got = 0usize;
+    while got < buf.len() {
+        match f.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    buf.truncate(got);
+    // Require we could read the full window up to the cursor.
+    if (got as u64) < window {
+        return Ok(String::new());
+    }
+    Ok(ContentHash::sha256_bytes(&buf).hex)
+}
+
 /// Fingerprint file for generation tracking.
 ///
 /// Format (v2): `size:mtime_ns:dev:inode:head64_sha256:tail64_sha256`

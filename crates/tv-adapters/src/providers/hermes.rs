@@ -1,6 +1,6 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
-    emit_event, emit_session, event_id, not_jsonl, raw_envelope, session_id,
+    emit_event, emit_session, event_id, not_jsonl, raw_envelope, rowid_coord, session_id,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use rusqlite::Connection;
@@ -102,7 +102,7 @@ impl Adapter for HermesAdapter {
                     ctx,
                     hash,
                     &bytes,
-                    format!("sessions:rowid:{rowid}"),
+                    rowid_coord("sessions", rowid, ctx.source.generation),
                     "session",
                     Some(id.clone()),
                     ParseState::Complete,
@@ -172,7 +172,7 @@ impl Adapter for HermesAdapter {
                     ctx,
                     hash.clone(),
                     &bytes,
-                    format!("messages:rowid:{rowid}"),
+                    rowid_coord("messages", rowid, ctx.source.generation),
                     "message",
                     Some(id.to_string()),
                     ParseState::Complete,

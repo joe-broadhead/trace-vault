@@ -1,6 +1,6 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
-    emit_event, emit_session, event_id, jsonl_base, raw_envelope, session_id,
+    emit_event, emit_session, event_id, jsonl_base, raw_envelope, rowid_coord, session_id,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use rusqlite::Connection;
@@ -159,7 +159,7 @@ impl Adapter for OpenClawAdapter {
                     ctx,
                     hash.clone(),
                     &bytes,
-                    format!("acp_replay:rowid:{rowid}"),
+                    rowid_coord("acp_replay", rowid, ctx.source.generation),
                     &ty,
                     Some(format!("{sess}:{seq}")),
                     ParseState::Complete,
@@ -218,7 +218,7 @@ impl Adapter for OpenClawAdapter {
                     ctx,
                     hash.clone(),
                     &bytes,
-                    format!("subagent:rowid:{rowid}"),
+                    rowid_coord("subagent", rowid, ctx.source.generation),
                     "subagent_run",
                     Some(id.clone()),
                     ParseState::Complete,

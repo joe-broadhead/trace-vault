@@ -13,14 +13,8 @@ pub enum MigrateError {
 }
 
 pub fn migrate(conn: &Connection) -> Result<(), MigrateError> {
-    conn.execute_batch(
-        "PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;
-         PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA trusted_schema = OFF;",
-    )?;
-
+    // Read user_version BEFORE any mutating pragma (audit re-P1-8).
+    // journal_mode=WAL can create sidecars and rewrite the header.
     let user_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if user_version > SCHEMA_USER_VERSION {
         return Err(MigrateError::NewerSchema {
@@ -28,6 +22,14 @@ pub fn migrate(conn: &Connection) -> Result<(), MigrateError> {
             supported: SCHEMA_USER_VERSION,
         });
     }
+
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA trusted_schema = OFF;",
+    )?;
 
     if user_version < 1 {
         let tx = conn.unchecked_transaction()?;
