@@ -39,9 +39,19 @@ STATE_DIR="${TV_STATE_DIR:-$VAULT/soak-state}"
 mkdir -p "$STATE_DIR" "$VAULT"
 METRICS="$STATE_DIR/metrics.ndjson"
 COUNTER="$STATE_DIR/run_count"
+LOCKFILE="$STATE_DIR/step.lock"
 TARGET="${TV_TARGET_RUNS:-500}"
 VERIFY_EVERY="${TV_VERIFY_EVERY:-10}"
 RUN_REBUILD="${TV_RUN_REBUILD:-0}"
+
+# Single-flight: skip if another step (manual or launchd) holds the lock.
+# Avoids vault.lock EAGAIN races when hourly agent fires during a long verify.
+exec 9>"$LOCKFILE"
+if ! flock -n 9; then
+  echo "{\"kind\":\"live_dogfood_step\",\"skipped\":true,\"reason\":\"step_lock_held\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" >>"$METRICS"
+  echo "soak skipped: another step holds $LOCKFILE" >&2
+  exit 0
+fi
 
 if [[ ! -f "$VAULT/vault.sqlite3" ]]; then
   "$BIN" --vault "$VAULT" init

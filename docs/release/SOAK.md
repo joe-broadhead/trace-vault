@@ -74,7 +74,22 @@ Cron alternative (hourly):
 ```bash
 wc -l ~/.trace-vault-dogfood/soak-state/metrics.ndjson
 tail -n 3 ~/.trace-vault-dogfood/soak-state/metrics.ndjson | python3 -m json.tool
+cat ~/.trace-vault-dogfood/soak-state/run_count
+du -sh ~/.trace-vault-dogfood
 ```
+
+## Concurrency
+
+Steps take a `flock` on `soak-state/step.lock`. If launchd fires while a prior step
+is still verifying, the new invocation **skips** (exit 0, metrics line
+`skipped:true`) instead of failing on vault lock.
+
+## First-run notes
+
+Run 1 is a cold multi-provider ingest and can take 1+ hours and produce
+`ingest_rc` non-zero if some sources report `completedwitherrors` (partial
+provider issues). Verify exit **2** means incompleteness only (open tools /
+sparse HWM); exit **3** is hard integrity failure.
 
 ## Verify exit codes (soak)
 
