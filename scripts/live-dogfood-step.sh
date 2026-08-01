@@ -44,10 +44,41 @@ TARGET="${TV_TARGET_RUNS:-500}"
 VERIFY_EVERY="${TV_VERIFY_EVERY:-10}"
 RUN_REBUILD="${TV_RUN_REBUILD:-0}"
 
-# Single-flight: skip if another step (manual or launchd) holds the lock.
-# Avoids vault.lock EAGAIN races when hourly agent fires during a long verify.
-exec 9>"$LOCKFILE"
-if ! flock -n 9; then
+# Single-flight: skip if another step holds the lock (macOS has no flock(1)).
+# Prefer util-linux flock when present; else mkdir-based lock with stale PID reclaim.
+acquire_step_lock() {
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LOCKFILE"
+    if ! flock -n 9; then
+      return 1
+    fi
+    return 0
+  fi
+  local lockdir="${LOCKFILE}.d"
+  if mkdir "$lockdir" 2>/dev/null; then
+    echo "$$" >"$lockdir/pid"
+    # shellcheck disable=SC2064
+    trap 'rm -rf "'"$lockdir"'"' EXIT INT TERM
+    return 0
+  fi
+  # Stale lock: reclaim if PID is dead
+  local oldpid=""
+  if [[ -f "$lockdir/pid" ]]; then
+    oldpid=$(cat "$lockdir/pid" 2>/dev/null || true)
+  fi
+  if [[ -n "$oldpid" ]] && ! kill -0 "$oldpid" 2>/dev/null; then
+    rm -rf "$lockdir"
+    if mkdir "$lockdir" 2>/dev/null; then
+      echo "$$" >"$lockdir/pid"
+      # shellcheck disable=SC2064
+      trap 'rm -rf "'"$lockdir"'"' EXIT INT TERM
+      return 0
+    fi
+  fi
+  return 1
+}
+
+if ! acquire_step_lock; then
   echo "{\"kind\":\"live_dogfood_step\",\"skipped\":true,\"reason\":\"step_lock_held\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" >>"$METRICS"
   echo "soak skipped: another step holds $LOCKFILE" >&2
   exit 0
