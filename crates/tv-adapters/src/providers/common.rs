@@ -88,6 +88,29 @@ pub fn tool_id(session: &str, call_id: &str) -> String {
     DeterministicId::from_parts("tool", &[session, call_id]).into_string()
 }
 
+/// Pair call/result when session resolution may drift mid-file (Codex rollouts).
+/// Native `call_id` is unique enough within an installation+provider.
+pub fn tool_id_by_call(installation_id: &str, provider: &str, call_id: &str) -> String {
+    DeterministicId::from_parts("tool", &[installation_id, provider, call_id]).into_string()
+}
+
+#[cfg(test)]
+mod tool_id_tests {
+    use super::*;
+
+    #[test]
+    fn tool_id_by_call_ignores_session_drift() {
+        let a = tool_id_by_call("inst1", "codex", "call_abc");
+        let b = tool_id_by_call("inst1", "codex", "call_abc");
+        assert_eq!(a, b);
+        // Different from session-scoped tool_id with drifting sessions
+        let s1 = tool_id("sess_one", "call_abc");
+        let s2 = tool_id("sess_two", "call_abc");
+        assert_ne!(s1, s2);
+        assert_ne!(a, s1);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn raw_envelope(
     ctx: &AdapterContext,

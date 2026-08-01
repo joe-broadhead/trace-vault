@@ -1,7 +1,7 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     emit_event, emit_session, emit_tool, event_id, file_session_key, jsonl_base,
-    recall_file_session, remember_file_session, session_id, tool_id,
+    recall_file_session, remember_file_session, session_id, tool_id_by_call,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use serde_json::json;
@@ -72,7 +72,7 @@ impl Adapter for CodexAdapter {
         "codex"
     }
     fn parser_version(&self) -> &str {
-        "0.2.0"
+        "0.2.1"
     }
     fn capabilities(&self) -> CapabilityManifest {
         CapabilityManifest {
@@ -167,6 +167,9 @@ impl Adapter for CodexAdapter {
                     v.clone(),
                     None,
                 ));
+                // Tool identity must be stable across call/result even when native
+                // session resolution drifts between lines (history.jsonl / multi-session
+                // rollouts). Pair on installation+provider+call_id, not session_id.
                 if inner == "function_call" {
                     if let Some(cid) = &call_id {
                         let name = payload
@@ -175,7 +178,7 @@ impl Adapter for CodexAdapter {
                             .map(|s| s.to_string());
                         emissions.push(emit_tool(
                             "",
-                            &tool_id(&sid, cid),
+                            &tool_id_by_call(&ctx.installation_id, provider, cid),
                             &sid,
                             Some(eid.clone()),
                             None,
@@ -189,7 +192,7 @@ impl Adapter for CodexAdapter {
                     if let Some(cid) = &call_id {
                         emissions.push(emit_tool(
                             "",
-                            &tool_id(&sid, cid),
+                            &tool_id_by_call(&ctx.installation_id, provider, cid),
                             &sid,
                             None,
                             Some(eid.clone()),

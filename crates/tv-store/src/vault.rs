@@ -622,6 +622,12 @@ impl Vault {
                          tool_name, status, metadata_json, raw_record_id)
                          VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
                          ON CONFLICT(id) DO UPDATE SET
+                           -- Prefer session from the call half when present (pairing).
+                           session_id=CASE
+                             WHEN excluded.call_event_id IS NOT NULL
+                                  AND TRIM(excluded.call_event_id) != ''
+                               THEN excluded.session_id
+                             ELSE tool_executions.session_id END,
                            call_event_id=COALESCE(excluded.call_event_id, tool_executions.call_event_id),
                            result_event_id=COALESCE(excluded.result_event_id, tool_executions.result_event_id),
                            tool_name=COALESCE(excluded.tool_name, tool_executions.tool_name),
