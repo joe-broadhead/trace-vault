@@ -152,7 +152,14 @@ impl Adapter for OpenClawAdapter {
                 hw.acp = rowid;
                 remaining = remaining.saturating_sub(1);
                 let data: Value = serde_json::from_str(&payload).unwrap_or(json!({"raw": payload}));
-                let full = json!({"session_id": sess, "seq": seq, "type": ty, "payload": data});
+                // Full native row projection including rowid (audit re-P0-13).
+                let full = json!({
+                    "rowid": rowid,
+                    "session_id": sess,
+                    "seq": seq,
+                    "type": ty,
+                    "payload": data
+                });
                 let bytes = full.to_string().into_bytes();
                 let hash = ContentHash::sha256_bytes(&bytes);
                 let (raw_id, env) = raw_envelope(
@@ -210,8 +217,13 @@ impl Adapter for OpenClawAdapter {
                 let (rowid, id, parent, status, meta) = row?;
                 hw.subagent = rowid;
                 remaining = remaining.saturating_sub(1);
-                let payload =
-                    json!({"id":id,"parent_session_id":parent,"status":status,"meta":meta});
+                let payload = json!({
+                    "rowid": rowid,
+                    "id": id,
+                    "parent_session_id": parent,
+                    "status": status,
+                    "meta": meta
+                });
                 let bytes = payload.to_string().into_bytes();
                 let hash = ContentHash::sha256_bytes(&bytes);
                 let (raw_id, env) = raw_envelope(

@@ -355,11 +355,15 @@ impl Adapter for OpenCodeAdapter {
                 hw.event = rowid;
                 remaining = remaining.saturating_sub(1);
                 let payload: Value = serde_json::from_str(&data).unwrap_or(json!({"raw": data}));
-                let mut full = payload;
-                if let Value::Object(ref mut m) = full {
-                    m.insert("type".into(), json!(ty));
-                    m.insert("aggregate_id".into(), json!(agg));
-                }
+                // Full native row projection including rowid (audit re-P0-13).
+                let full = json!({
+                    "rowid": rowid,
+                    "id": id,
+                    "aggregate_id": agg,
+                    "seq": seq,
+                    "type": ty,
+                    "data": payload,
+                });
                 let bytes = full.to_string().into_bytes();
                 let hash = ContentHash::sha256_bytes(&bytes);
                 let (raw_id, env) = raw_envelope(

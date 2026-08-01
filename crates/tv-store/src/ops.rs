@@ -52,11 +52,7 @@ impl Vault {
         // Key-aware checksummed backup manifest (audit re-P0-15).
         let bytes = fs::read(&dest)?;
         let sha = tv_domain::hash::ContentHash::sha256_bytes(&bytes);
-        let enc = self
-            .get_config("encryption_enabled")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "false".into());
+        let enc = self.encryption_enabled();
         let manifest = serde_json::json!({
             "kind": "vault_backup_manifest",
             "schema": 1,
@@ -125,23 +121,78 @@ impl Vault {
             let _ = fs::set_permissions(&dest_db, fs::Permissions::from_mode(0o600));
         }
 
-        // Open + migrate + full-integrity verify before adopt (audit re-P0-16).
-        // Restore must not rely on quick_check alone for large vaults.
+        // Verify backup manifest checksum when present (audit re-P0-15).
+        if let Some(name) = backup_sqlite.file_name().and_then(|s| s.to_str()) {
+            if let Some(id) = name
+                .strip_prefix("vault-backup-")
+                .and_then(|s| s.strip_suffix(".sqlite3"))
+            {
+                if let Some(bak_parent) = backup_sqlite.parent() {
+                    let man = bak_parent.join(format!("vault-backup-{id}.manifest.json"));
+                    if man.exists() {
+                        if let Ok(text) = fs::read_to_string(&man) {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                                if let Some(exp) = v.get("sqlite_sha256").and_then(|x| x.as_str()) {
+                                    let bytes = fs::read(backup_sqlite)?;
+                                    let got =
+                                        tv_domain::hash::ContentHash::sha256_bytes(&bytes).hex;
+                                    if got != exp {
+                                        let _ = fs::remove_dir_all(&staging);
+                                        return Err(crate::vault::StoreError::Invalid(format!(
+                                            "backup manifest sha256 mismatch: expected {exp}, got {got}"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Open + migrate + full-integrity verify + reproject gate before adopt
+        // (audit re-P0-2 / re-P0-5 / re-P0-16).
         {
             let prev = std::env::var("TRACE_VAULT_FULL_INTEGRITY").ok();
             std::env::set_var("TRACE_VAULT_FULL_INTEGRITY", "1");
             let staged = Vault::open(&staging)?;
             let rep = staged.verify()?;
-            match prev {
-                Some(v) => std::env::set_var("TRACE_VAULT_FULL_INTEGRITY", v),
-                None => std::env::remove_var("TRACE_VAULT_FULL_INTEGRITY"),
-            }
             if !rep.ok || rep.sqlite_hwm_issues > 0 || rep.raw_hash_mismatches > 0 {
+                match prev {
+                    Some(v) => std::env::set_var("TRACE_VAULT_FULL_INTEGRITY", v),
+                    None => std::env::remove_var("TRACE_VAULT_FULL_INTEGRITY"),
+                }
                 drop(staged);
                 let _ = fs::remove_dir_all(&staging);
                 return Err(crate::vault::StoreError::Invalid(format!(
                     "restore staging verify failed: ok={} hwm={} hash={} notes={:?}",
                     rep.ok, rep.sqlite_hwm_issues, rep.raw_hash_mismatches, rep.notes
+                )));
+            }
+            // Rebuild derived projections from sealed raw/canonical base and re-verify
+            // so restore adoption is not trust-on-stale search/usage graphs alone.
+            if let Err(e) = staged.rebuild_derived() {
+                match prev {
+                    Some(v) => std::env::set_var("TRACE_VAULT_FULL_INTEGRITY", v),
+                    None => std::env::remove_var("TRACE_VAULT_FULL_INTEGRITY"),
+                }
+                drop(staged);
+                let _ = fs::remove_dir_all(&staging);
+                return Err(crate::vault::StoreError::Invalid(format!(
+                    "restore staging reproject/rebuild failed: {e}"
+                )));
+            }
+            let rep2 = staged.verify()?;
+            match prev {
+                Some(v) => std::env::set_var("TRACE_VAULT_FULL_INTEGRITY", v),
+                None => std::env::remove_var("TRACE_VAULT_FULL_INTEGRITY"),
+            }
+            if !rep2.ok {
+                drop(staged);
+                let _ = fs::remove_dir_all(&staging);
+                return Err(crate::vault::StoreError::Invalid(format!(
+                    "restore staging post-reproject verify failed: notes={:?}",
+                    rep2.notes
                 )));
             }
         }

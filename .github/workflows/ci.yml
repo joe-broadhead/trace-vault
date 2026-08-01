@@ -56,6 +56,12 @@ jobs:
         run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/fixture-accounting.sh /tmp/fixture-accounting.json
       - name: process-kill harness
         run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/fault-kill-harness.sh
+      - name: rc drills (backup/restore/reingest)
+        run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/rc-drills.sh /tmp/rc-drills-report.json
+      - name: encrypted backup drill
+        run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/encrypted-backup-drill.sh /tmp/encrypted-backup-drill.json
+      - name: dual-build identity (hard gate)
+        run: ./scripts/dual-build-compare.sh /tmp/dual-build-report.json
 
   msrv:
     # Declared MSRV check (audit re-P0-19). Keep in sync with workspace rust-version.

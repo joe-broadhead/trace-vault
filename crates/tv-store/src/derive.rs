@@ -294,11 +294,15 @@ impl Vault {
 
     fn derive_branches(&self) -> Result<u64, crate::vault::StoreError> {
         let c = self.conn();
-        // Branch nodes = events that have children via parent_event_id fan-out
+        // Branch nodes = events that have children via parent_event_id fan-out.
+        // Exclude tombstoned/excluded raw (audit re-P0-12).
         let mut stmt = c.prepare(
             "SELECT e.session_id, e.id, e.parent_event_id
              FROM events e
+             JOIN raw_records r ON r.id = e.raw_record_id
              WHERE e.parent_event_id IS NOT NULL
+               AND r.parse_state != 'excluded'
+               AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
              ORDER BY e.session_id, e.id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -384,7 +388,12 @@ impl Vault {
             "SELECT a.id, b.id, a.content_hash_hex
              FROM events a
              JOIN events b ON a.content_hash_hex = b.content_hash_hex AND a.id < b.id
+             JOIN raw_records ra ON ra.id = a.raw_record_id
+             JOIN raw_records rb ON rb.id = b.raw_record_id
              WHERE a.session_id != b.session_id
+               AND ra.parse_state != 'excluded' AND rb.parse_state != 'excluded'
+               AND a.payload_json NOT LIKE '%\"tombstoned\":true%'
+               AND b.payload_json NOT LIKE '%\"tombstoned\":true%'
              LIMIT 5000",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -412,8 +421,10 @@ impl Vault {
         }
         // Tool call/result already paired at ingest; reinforce as correlation
         let mut tstmt = c.prepare(
-            "SELECT id, call_event_id, result_event_id FROM tool_executions
-             WHERE call_event_id IS NOT NULL AND result_event_id IS NOT NULL",
+            "SELECT t.id, t.call_event_id, t.result_event_id FROM tool_executions t
+             JOIN raw_records r ON r.id = t.raw_record_id
+             WHERE t.call_event_id IS NOT NULL AND t.result_event_id IS NOT NULL
+               AND r.parse_state != 'excluded'",
         )?;
         let trows = tstmt.query_map([], |r| {
             Ok((
@@ -551,6 +562,18 @@ impl Vault {
                     }
                 }
 
+                // Epoch + ordering for duplicate-projection reconciliation (audit re-P0-14).
+                // Epoch is wall-clock when present; otherwise stable event-id ordering.
+                let epoch = v
+                    .get("timestamp")
+                    .or_else(|| v.get("time"))
+                    .or_else(|| v.get("occurred_at"))
+                    .and_then(|x| {
+                        x.as_str()
+                            .map(|s| s.to_string())
+                            .or_else(|| x.as_i64().map(|n| n.to_string()))
+                    })
+                    .unwrap_or_else(|| format!("evt:{eid}"));
                 let mut meta = json!({
                     "source": "derive_usage",
                     "model_key": u.model,
@@ -558,6 +581,11 @@ impl Vault {
                     "cumulative": cumulative,
                     "estimated_cost_is_approximate": true,
                     "usage_scope": if cumulative { "session_cumulative" } else { "event" },
+                    "usage_epoch": epoch,
+                    "native_order": idx,
+                    "event_id": eid,
+                    "duplicate_policy": if cumulative { "componentwise_max_merge" } else { "replace_same_id" },
+                    "invoice_grade": false,
                 });
                 // Flag provisional tick conversion when native cost came from Grok ticks path.
                 if cumulative || u.provider.as_deref() == Some("grok") {

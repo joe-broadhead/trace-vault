@@ -922,6 +922,26 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         ));
     }
 
+    // SQLite raw rows must retain complete typed native_json objects (audit re-P0-13).
+    // Coordinate pattern `table:rowid:N` or with `:gG` suffix.
+    let sqlite_native_incomplete = count(
+        "SELECT COUNT(*) FROM raw_records r
+         WHERE r.parse_state NOT IN ('excluded')
+           AND r.coordinate LIKE '%:rowid:%'
+           AND (
+             r.native_json IS NULL
+             OR TRIM(r.native_json) = ''
+             OR json_valid(r.native_json) = 0
+             OR json_type(r.native_json) != 'object'
+             OR json_extract(r.native_json, '$.rowid') IS NULL
+           )",
+    )?;
+    if sqlite_native_incomplete > 0 {
+        notes.push(format!(
+            "sqlite_native_incomplete={sqlite_native_incomplete} (sqlite raw missing typed native_json.rowid object)"
+        ));
+    }
+
     if blob_hash_mismatches > 0 {
         notes.push(format!("blob_hash_mismatches={blob_hash_mismatches}"));
     }
@@ -1000,7 +1020,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         && search_payload_mismatches == 0
         && manifest_issues == 0
         && blob_outbox_pending == 0
-        && event_payload_mismatches == 0;
+        && event_payload_mismatches == 0
+        && sqlite_native_incomplete == 0;
 
     Ok(VerifyReport {
         ok,
