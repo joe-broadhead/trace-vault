@@ -266,6 +266,9 @@ fn delete_by_provenance_tombstones() {
         .unwrap();
     let plan = v.delete_by_provenance(&raw_id, true).unwrap();
     assert_eq!(plan["dry_run"], true);
+    assert!(plan.get("search_docs_affected").is_some());
+    assert!(plan.get("out_of_scope").is_some());
+    assert!(plan.get("orphan_blobs").is_some());
     v.delete_by_provenance(&raw_id, false).unwrap();
     let state: String = v
         .conn()

@@ -19,15 +19,48 @@
 
 ## Deletion scopes
 
-| Scope | Covered by `delete --raw-record-id` |
-|-------|--------------------------------------|
-| Active vault raw/canonical/FTS | Yes (soft exclude + tombstone) |
-| Blobs GC | Separate `gc` when unreferenced |
+| Scope | Covered by `delete` |
+|-------|---------------------|
+| Active vault raw/canonical/FTS | Yes (`--raw-record-id` or `--source-id`; soft exclude + tombstone) |
+| Shared blobs | Only when no non-excluded raw still references the hash (outbox + `gc`) |
 | Native provider stores | **Never** |
 | Prior backups/exports | **Not** automatic |
+
+### Dry-run plan fields
+
+`delete --dry-run` (JSON) lists: events/tools/edges/occurrences, search_docs/FTS counts,
+payload byte estimate, orphan blob candidates (hash/path/size), and `out_of_scope`
+(native path, exports, unmanaged backups).
+
+### Tombstones and reappearance
+
+- After delete, re-ingest of the same provenance stays excluded (anti-resurrection).
+- Optional `--expires-in-days N` stores `expires_at` on the tombstone; after expiry the
+  tombstone is inactive (`tombstones --purge-expired` cleans rows).
+- Explicit override: `ingest --force-rescan` lifts tombstones for re-observed raw ids
+  and restarts cursors (privacy-sensitive — operator intent required).
+
+### Pre-ingest exclusions
+
+Vault config keys (JSON array or comma-separated):
+
+- `exclude_providers` — skip provider at discovery
+- `exclude_path_substrings` — skip paths containing substring (case-insensitive)
+
+```bash
+trace-vault config --set exclude_providers --value '["openclaw"]'
+trace-vault config --set exclude_path_substrings --value '["/tmp/scratch"]'
+```
+
+### Crash / half-deletion
+
+Blob file removal is post-commit via `blob_delete_outbox` (`pending_delete` → remove →
+drop catalog, or `failed` with retry on next vault open). SQLite redaction commits
+atomically before any file delete.
 
 ## Operator hygiene
 
 - Do not commit live vaults or real sessions
 - Prefer redacted support bundles for bug reports
 - Schedule ingest only against roots you trust
+- Always prefer `--dry-run` on `delete` / `gc` / `retention` before applying

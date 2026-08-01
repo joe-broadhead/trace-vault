@@ -305,6 +305,32 @@ impl Vault {
         emissions: &[CanonicalEmission],
         inline_threshold: usize,
     ) -> Result<IngestStats, StoreError> {
+        self.commit_batch_with_opts(
+            run_id,
+            source_id,
+            batch_index,
+            cursor_before,
+            cursor_after,
+            records,
+            emissions,
+            inline_threshold,
+            false,
+        )
+    }
+
+    /// `force_rescan`: lift tombstones for re-observed raw ids (explicit privacy override).
+    pub fn commit_batch_with_opts(
+        &mut self,
+        run_id: &str,
+        source_id: &str,
+        batch_index: u32,
+        cursor_before: &SourceCursor,
+        cursor_after: &SourceCursor,
+        records: &[RawRecordEnvelope],
+        emissions: &[CanonicalEmission],
+        inline_threshold: usize,
+        force_rescan: bool,
+    ) -> Result<IngestStats, StoreError> {
         // Test-only fault injection (never set in production packaging).
         if std::env::var("TRACE_VAULT_INJECT_COMMIT_FAIL")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -473,6 +499,7 @@ impl Vault {
         }
 
         // Preload tombstoned raw ids for this batch so emissions cannot resurrect graph.
+        // force_rescan lifts tombstones (JOE-1422 explicit override).
         let mut tombstoned_raws: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         for rec in records {
@@ -483,14 +510,14 @@ impl Vault {
                 &rec.content_hash,
             )
             .into_string();
-            let tomb: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM tombstones WHERE entity_kind='raw_record' AND entity_id=?1",
+            if force_rescan {
+                let _ = tx.execute(
+                    "DELETE FROM tombstones WHERE entity_kind='raw_record' AND entity_id=?1",
                     params![raw_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            if tomb > 0 {
+                );
+                continue;
+            }
+            if Self::tx_active_tombstone(&tx, &raw_id)? {
                 tombstoned_raws.insert(raw_id);
             } else {
                 // Also treat excluded raw as non-resurrectable for emissions.
@@ -511,15 +538,8 @@ impl Vault {
             if tombstoned_raws.contains(&em.raw_record_id) {
                 continue;
             }
-            // Defense in depth: skip if DB already has a tombstone for this raw.
-            let tomb: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM tombstones WHERE entity_kind='raw_record' AND entity_id=?1",
-                    params![em.raw_record_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            if tomb > 0 {
+            // Defense in depth: skip if DB already has an *active* tombstone for this raw.
+            if !force_rescan && Self::tx_active_tombstone(&tx, &em.raw_record_id)? {
                 continue;
             }
             match &em.entity {
@@ -666,22 +686,18 @@ impl Vault {
         }
 
         // Enforce raw-id tombstones only (provenance-scoped anti-resurrection).
-        for rec in records {
-            let raw_id = tv_domain::ids::raw_record_id(
-                &rec.coordinate.installation_id,
-                &rec.coordinate.source_id,
-                &rec.coordinate.coordinate,
-                &rec.content_hash,
-            )
-            .into_string();
-            let tomb: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM tombstones WHERE entity_kind='raw_record' AND entity_id=?1",
-                    params![raw_id],
-                    |r| r.get(0),
+        if !force_rescan {
+            for rec in records {
+                let raw_id = tv_domain::ids::raw_record_id(
+                    &rec.coordinate.installation_id,
+                    &rec.coordinate.source_id,
+                    &rec.coordinate.coordinate,
+                    &rec.content_hash,
                 )
-                .unwrap_or(0);
-            if tomb > 0 {
+                .into_string();
+                if !Self::tx_active_tombstone(&tx, &raw_id)? {
+                    continue;
+                }
                 tx.execute(
                     "UPDATE raw_records SET parse_state='excluded', parse_reason='tombstone_anti_resurrection',
                      payload_json='{\"redacted\":true}', native_json=NULL
@@ -831,6 +847,28 @@ impl Vault {
             return self.put_blob_secure(bytes, compress);
         }
         Ok(self.blobs.put(&self.conn, bytes, compress)?)
+    }
+
+    /// Active (non-expired) raw_record tombstone within an open transaction.
+    fn tx_active_tombstone(
+        tx: &rusqlite::Transaction<'_>,
+        raw_id: &str,
+    ) -> Result<bool, StoreError> {
+        let prov: Option<String> = tx
+            .query_row(
+                "SELECT provenance_json FROM tombstones
+                 WHERE entity_kind='raw_record' AND entity_id=?1",
+                params![raw_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(prov_s) = prov else {
+            return Ok(false);
+        };
+        let prov: serde_json::Value =
+            serde_json::from_str(&prov_s).unwrap_or(serde_json::json!({}));
+        let expires = prov.get("expires_at").and_then(|x| x.as_str());
+        Ok(crate::security::tombstone_not_expired(expires))
     }
 }
 

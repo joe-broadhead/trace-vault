@@ -417,7 +417,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                     if records.is_empty() {
                         break;
                     }
-                    match vault.commit_batch(
+                    match vault.commit_batch_with_opts(
                         &run_id,
                         &src.id,
                         batch_index,
@@ -426,6 +426,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                         &records,
                         &emissions,
                         cfg.inline_threshold,
+                        cfg.force_rescan,
                     ) {
                         Ok(s) => {
                             total.merge(&s);
@@ -455,7 +456,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                             // (e.g. session→message). Commit cursor-only advances.
                             if raws.is_empty() {
                                 if new_cursor.position != cursor.position {
-                                    match vault.commit_batch(
+                                    match vault.commit_batch_with_opts(
                                         &run_id,
                                         &src.id,
                                         batch_index,
@@ -464,6 +465,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                                         &[],
                                         &[],
                                         cfg.inline_threshold,
+                                        cfg.force_rescan,
                                     ) {
                                         Ok(s) => {
                                             total.merge(&s);
@@ -487,7 +489,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                                 // True EOF: no unpaid work and no cursor motion.
                                 break;
                             }
-                            match vault.commit_batch(
+                            match vault.commit_batch_with_opts(
                                 &run_id,
                                 &src.id,
                                 batch_index,
@@ -496,6 +498,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                                 &raws,
                                 &ems,
                                 cfg.inline_threshold,
+                                cfg.force_rescan,
                             ) {
                                 Ok(s) => {
                                     total.merge(&s);
@@ -561,7 +564,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 if cursor.content_fingerprint.as_deref() != Some(composed.as_str()) {
                     let mut after = cursor.clone();
                     after.content_fingerprint = Some(composed);
-                    let _ = vault.commit_batch(
+                    let _ = vault.commit_batch_with_opts(
                         &run_id,
                         &src.id,
                         batch_index,
@@ -570,6 +573,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                         &[],
                         &[],
                         cfg.inline_threshold,
+                        cfg.force_rescan,
                     );
                     cursor = after;
                 }

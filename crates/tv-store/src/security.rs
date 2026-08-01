@@ -304,22 +304,34 @@ impl Vault {
     }
 
     /// Delete by provenance: tombstone + redact content + strip search/derived surfaces.
-    /// Native source stores are never modified. Content cannot reappear after rebuild.
+    /// Native source stores are never modified. Content cannot reappear after rebuild
+    /// unless the operator uses `force_rescan` (explicit override) or the tombstone expires.
     pub fn delete_by_provenance(
         &self,
         raw_record_id: &str,
         dry_run: bool,
     ) -> Result<serde_json::Value, StoreError> {
-        let row: Option<(String, Option<String>)> = self
-            .conn()
-            .query_row(
-                "SELECT id, content_hash_hex FROM raw_records WHERE id=?1",
-                [raw_record_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(StoreError::from)?;
-        let Some((_id, content_hash)) = row else {
+        self.delete_by_provenance_with_opts(raw_record_id, dry_run, None)
+    }
+
+    /// Same as [`delete_by_provenance`] with optional tombstone expiry (days from now).
+    pub fn delete_by_provenance_with_opts(
+        &self,
+        raw_record_id: &str,
+        dry_run: bool,
+        expires_in_days: Option<u64>,
+    ) -> Result<serde_json::Value, StoreError> {
+        let row: Option<(String, Option<String>, Option<String>, Option<String>, Option<i64>)> =
+            self.conn()
+                .query_row(
+                    "SELECT id, content_hash_hex, source_id, payload_json, length(payload_json)
+                     FROM raw_records WHERE id=?1",
+                    [raw_record_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(StoreError::from)?;
+        let Some((_id, content_hash, source_id, _payload, payload_len)) = row else {
             return Err(StoreError::NotFound(raw_record_id.into()));
         };
         let events: i64 = self.conn().query_row(
@@ -342,18 +354,86 @@ impl Vault {
             [raw_record_id],
             |r| r.get(0),
         )?;
+        let search_docs: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM search_docs WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
+            [raw_record_id],
+            |r| r.get(0),
+        )?;
+        let search_fts: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM search_fts WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
+            [raw_record_id],
+            |r| r.get(0),
+        )?;
+        let ch = content_hash.clone().unwrap_or_default();
+        let orphan_blobs: Vec<(String, Option<String>, i64)> = if !ch.is_empty() {
+            let mut stmt = self.conn().prepare(
+                "SELECT b.hash_hex, b.path, b.size_bytes FROM blobs b
+                 WHERE b.hash_hex = ?1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM raw_records r
+                     WHERE r.content_hash_hex = b.hash_hex
+                       AND r.id != ?2
+                       AND r.parse_state != 'excluded'
+                   )",
+            )?;
+            let rows = stmt.query_map(params![ch, raw_record_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            rows.filter_map(|x| x.ok()).collect()
+        } else {
+            vec![]
+        };
+        let blob_bytes: i64 = orphan_blobs.iter().map(|(_, _, s)| *s).sum();
+        let blob_list: Vec<serde_json::Value> = orphan_blobs
+            .iter()
+            .map(|(h, p, s)| {
+                serde_json::json!({"hash_hex": h, "path": p, "size_bytes": s})
+            })
+            .collect();
+        let expires_at = expires_in_days.map(|d| {
+            (now_utc() + chrono::Duration::days(d as i64)).to_rfc3339()
+        });
+        let native_path: Option<String> = source_id
+            .as_ref()
+            .and_then(|sid| {
+                self.conn()
+                    .query_row(
+                        "SELECT path FROM source_objects WHERE id=?1",
+                        [sid],
+                        |r| r.get(0),
+                    )
+                    .ok()
+            });
         let mut plan = serde_json::json!({
             "raw_record_id": raw_record_id,
+            "source_id": source_id,
             "content_hash": content_hash,
             "events_affected": events,
             "tools_affected": tools,
             "edges_affected": edges,
             "occurrences_affected": occs,
+            "search_docs_affected": search_docs,
+            "search_fts_affected": search_fts,
+            "payload_bytes_approx": payload_len.unwrap_or(0),
+            "orphan_blobs": blob_list,
+            "orphan_blob_bytes": blob_bytes,
             "dry_run": dry_run,
             "action": "tombstone_redact_strip_search_anti_resurrection",
-            "note": "native source stores are never modified; vault content redacted",
+            "expires_at": expires_at,
+            "out_of_scope": {
+                "native_source_path": native_path,
+                "native_source_stores": "never modified by trace-vault",
+                "user_exports": "not erased",
+                "unmanaged_backups": "not erased",
+                "vault_managed_backups": "not auto-erased; delete backup files separately"
+            },
+            "note": "native source stores are never modified; vault content redacted; shared blobs kept if still referenced",
             "deletion_state": if dry_run { "dry_run" } else { "pending" },
-            "blobs_pending": 0,
+            "blobs_pending": orphan_blobs.len(),
             "blobs_completed": 0,
             "blobs_failed": 0,
         });
@@ -362,6 +442,16 @@ impl Vault {
         }
         let tx = self.conn().unchecked_transaction()?;
         let tid = DeterministicId::from_parts("tomb", &["raw", raw_record_id]).into_string();
+        // Persist plan (without secrets) as provenance for audit + expiry.
+        let prov = serde_json::json!({
+            "raw_record_id": raw_record_id,
+            "source_id": source_id,
+            "content_hash": content_hash,
+            "expires_at": expires_at,
+            "events_affected": events,
+            "search_docs_affected": search_docs,
+            "orphan_blob_count": orphan_blobs.len(),
+        });
         tx.execute(
             "INSERT OR REPLACE INTO tombstones(id, entity_kind, entity_id, reason, deleted_at, provenance_json)
              VALUES (?1,'raw_record',?2,'delete_by_provenance',?3,?4)",
@@ -369,7 +459,7 @@ impl Vault {
                 tid,
                 raw_record_id,
                 now_utc().to_rfc3339(),
-                plan.to_string()
+                prov.to_string()
             ],
         )?;
         // Provenance-scoped only: do NOT tombstone by content_hash globally
@@ -457,25 +547,6 @@ impl Vault {
 
         // Blob deletion outbox (audit re-P0-4): never remove files before SQLite
         // commit. Mark pending_delete, commit, then remove and finalize.
-        let ch = content_hash.clone().unwrap_or_default();
-        let orphan_blobs: Vec<(String, Option<String>)> = if !ch.is_empty() {
-            let mut stmt = tx.prepare(
-                "SELECT b.hash_hex, b.path FROM blobs b
-                 WHERE b.hash_hex = ?1
-                   AND NOT EXISTS (
-                     SELECT 1 FROM raw_records r
-                     WHERE r.content_hash_hex = b.hash_hex
-                       AND r.id != ?2
-                       AND r.parse_state != 'excluded'
-                   )",
-            )?;
-            let rows = stmt.query_map(params![ch, raw_record_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-            })?;
-            rows.filter_map(|x| x.ok()).collect()
-        } else {
-            vec![]
-        };
         // Ensure outbox table exists (soft; formalized in v4 migration when present).
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS blob_delete_outbox (
@@ -487,7 +558,7 @@ impl Vault {
              );",
         )?;
         let now = now_utc().to_rfc3339();
-        for (hex, rel) in &orphan_blobs {
+        for (hex, rel, _size) in &orphan_blobs {
             tx.execute(
                 "INSERT OR REPLACE INTO blob_delete_outbox(hash_hex, path, state, enqueued_at, last_error)
                  VALUES (?1,?2,'pending_delete',?3,NULL)",
@@ -506,7 +577,7 @@ impl Vault {
         let mut blobs_completed = 0usize;
         let mut blobs_failed = 0usize;
         let mut blob_errors: Vec<String> = Vec::new();
-        for (hex, rel) in &orphan_blobs {
+        for (hex, rel, _size) in &orphan_blobs {
             match Self::finalize_blob_delete(&self.root, &hex, rel.as_deref()) {
                 Ok(()) => {
                     let _ = self.conn().execute("DELETE FROM blobs WHERE hash_hex=?1", [hex]);
@@ -684,18 +755,199 @@ impl Vault {
 
     pub fn list_tombstones(&self) -> Result<Vec<serde_json::Value>, StoreError> {
         let mut stmt = self.conn().prepare(
-            "SELECT id, entity_kind, entity_id, reason, deleted_at FROM tombstones ORDER BY deleted_at DESC LIMIT 500",
+            "SELECT id, entity_kind, entity_id, reason, deleted_at, provenance_json
+             FROM tombstones ORDER BY deleted_at DESC LIMIT 500",
         )?;
         let rows = stmt.query_map([], |r| {
+            let prov_s = r.get::<_, String>(5)?;
+            let prov: serde_json::Value =
+                serde_json::from_str(&prov_s).unwrap_or(serde_json::json!({}));
+            let expires = prov.get("expires_at").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let active = tombstone_not_expired(expires.as_deref());
             Ok(serde_json::json!({
                 "id": r.get::<_, String>(0)?,
                 "entity_kind": r.get::<_, String>(1)?,
                 "entity_id": r.get::<_, String>(2)?,
                 "reason": r.get::<_, String>(3)?,
                 "deleted_at": r.get::<_, String>(4)?,
+                "expires_at": expires,
+                "active": active,
             }))
         })?;
         Ok(rows.filter_map(|x| x.ok()).collect())
+    }
+
+    /// Delete every raw record for a source (dependency-closed). Dry-run returns a plan only.
+    pub fn delete_by_source(
+        &self,
+        source_id: &str,
+        dry_run: bool,
+        expires_in_days: Option<u64>,
+    ) -> Result<serde_json::Value, StoreError> {
+        let exists: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM source_objects WHERE id=?1",
+            [source_id],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            return Err(StoreError::NotFound(source_id.into()));
+        }
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT id FROM raw_records WHERE source_id=?1 ORDER BY id")?;
+        let ids: Vec<String> = stmt
+            .query_map([source_id], |r| r.get(0))?
+            .filter_map(|x| x.ok())
+            .collect();
+        if dry_run {
+            let mut plans = Vec::new();
+            let mut total_events = 0i64;
+            let mut total_docs = 0i64;
+            let mut total_blob_bytes = 0i64;
+            for id in &ids {
+                let p = self.delete_by_provenance_with_opts(id, true, expires_in_days)?;
+                total_events += p.get("events_affected").and_then(|x| x.as_i64()).unwrap_or(0);
+                total_docs += p
+                    .get("search_docs_affected")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0);
+                total_blob_bytes += p
+                    .get("orphan_blob_bytes")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0);
+                plans.push(p);
+            }
+            return Ok(serde_json::json!({
+                "source_id": source_id,
+                "dry_run": true,
+                "raw_records": ids.len(),
+                "events_affected": total_events,
+                "search_docs_affected": total_docs,
+                "orphan_blob_bytes": total_blob_bytes,
+                "records": plans,
+                "out_of_scope": {
+                    "native_source_stores": "never modified by trace-vault",
+                    "user_exports": "not erased",
+                    "unmanaged_backups": "not erased"
+                }
+            }));
+        }
+        let mut completed = 0usize;
+        let mut failed = 0usize;
+        let mut results = Vec::new();
+        for id in &ids {
+            match self.delete_by_provenance_with_opts(id, false, expires_in_days) {
+                Ok(p) => {
+                    let st = p
+                        .get("deletion_state")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("completed");
+                    if st == "failed" {
+                        failed += 1;
+                    } else {
+                        completed += 1;
+                    }
+                    results.push(p);
+                }
+                Err(e) => {
+                    failed += 1;
+                    results.push(serde_json::json!({"raw_record_id": id, "error": e.to_string()}));
+                }
+            }
+        }
+        self.audit(
+            "delete_by_source",
+            serde_json::json!({
+                "source_id": source_id,
+                "raw_records": ids.len(),
+                "completed": completed,
+                "failed": failed,
+            }),
+        )?;
+        Ok(serde_json::json!({
+            "source_id": source_id,
+            "dry_run": false,
+            "raw_records": ids.len(),
+            "completed": completed,
+            "failed": failed,
+            "deletion_state": if failed == 0 { "completed" } else { "failed" },
+            "records": results,
+        }))
+    }
+
+    /// True if a non-expired raw_record tombstone exists.
+    pub fn has_active_tombstone(&self, raw_record_id: &str) -> Result<bool, StoreError> {
+        let row: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT provenance_json FROM tombstones
+                 WHERE entity_kind='raw_record' AND entity_id=?1",
+                [raw_record_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(prov_s) = row else {
+            return Ok(false);
+        };
+        let prov: serde_json::Value =
+            serde_json::from_str(&prov_s).unwrap_or(serde_json::json!({}));
+        let expires = prov.get("expires_at").and_then(|x| x.as_str());
+        Ok(tombstone_not_expired(expires))
+    }
+
+    /// Drop tombstone for raw id (explicit rescan override).
+    pub fn lift_tombstone(&self, raw_record_id: &str) -> Result<bool, StoreError> {
+        let n = self.conn().execute(
+            "DELETE FROM tombstones WHERE entity_kind='raw_record' AND entity_id=?1",
+            [raw_record_id],
+        )?;
+        if n > 0 {
+            self.audit(
+                "lift_tombstone",
+                serde_json::json!({"raw_record_id": raw_record_id}),
+            )?;
+        }
+        Ok(n > 0)
+    }
+
+    /// Remove expired tombstones (returns count).
+    pub fn purge_expired_tombstones(&self) -> Result<u64, StoreError> {
+        let rows: Vec<(String, String)> = {
+            let mut stmt = self.conn().prepare(
+                "SELECT entity_id, provenance_json FROM tombstones WHERE entity_kind='raw_record'",
+            )?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.filter_map(|x| x.ok()).collect()
+        };
+        let mut n = 0u64;
+        for (entity_id, prov_s) in rows {
+            let prov: serde_json::Value =
+                serde_json::from_str(&prov_s).unwrap_or(serde_json::json!({}));
+            let expires = prov.get("expires_at").and_then(|x| x.as_str());
+            if !tombstone_not_expired(expires) && expires.is_some() {
+                self.conn().execute(
+                    "DELETE FROM tombstones WHERE entity_kind='raw_record' AND entity_id=?1",
+                    [&entity_id],
+                )?;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            self.audit("purge_expired_tombstones", serde_json::json!({"count": n}))?;
+        }
+        Ok(n)
+    }
+
+}
+
+/// True when tombstone has no expiry or expiry is still in the future.
+pub(crate) fn tombstone_not_expired(expires_at: Option<&str>) -> bool {
+    let Some(exp) = expires_at else {
+        return true; // no expiry ⇒ active forever until lifted
+    };
+    match chrono::DateTime::parse_from_rfc3339(exp) {
+        Ok(dt) => dt.with_timezone(&chrono::Utc) > now_utc(),
+        Err(_) => true, // unparseable ⇒ keep active (fail closed for privacy)
     }
 }
 

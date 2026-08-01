@@ -84,6 +84,14 @@ fn classify_file(
         });
     }
 
+    if let Some(reason) = cfg.path_excluded(path) {
+        return Some(DiscoveryResult {
+            source: None,
+            decision: DiscoveryDecision::Skipped,
+            reason,
+        });
+    }
+
     let path_l = path.to_string_lossy().to_ascii_lowercase();
     // Gzip JSONL is not yet streamed; do not claim support (audit re-P0-3).
     if name.ends_with(".jsonl.gz") || name.ends_with(".jsonl.zst") {
@@ -151,6 +159,14 @@ fn classify_file(
             source: None,
             decision: DiscoveryDecision::Skipped,
             reason: format!("hermes non-state db skipped: {}", path.display()),
+        });
+    }
+
+    if cfg.provider_excluded(provider) {
+        return Some(DiscoveryResult {
+            source: None,
+            decision: DiscoveryDecision::Skipped,
+            reason: format!("provider {provider} excluded by policy for {}", path.display()),
         });
     }
 

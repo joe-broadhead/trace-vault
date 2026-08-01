@@ -155,15 +155,26 @@ enum Command {
         #[arg(long)]
         force_dev_insecure: bool,
     },
-    /// Delete by raw-record provenance (tombstone; native sources untouched)
+    /// Delete by provenance (tombstone; native sources untouched)
     Delete {
+        /// Raw record id (mutually exclusive with --source-id)
         #[arg(long)]
-        raw_record_id: String,
+        raw_record_id: Option<String>,
+        /// Delete all raw records for a source object id
+        #[arg(long)]
+        source_id: Option<String>,
+        /// Optional tombstone auto-expiry in days (omit = permanent until force_rescan/lift)
+        #[arg(long)]
+        expires_in_days: Option<u64>,
         #[arg(long)]
         dry_run: bool,
     },
-    /// List tombstones
-    Tombstones,
+    /// List tombstones (includes active/expired)
+    Tombstones {
+        /// Remove expired tombstones
+        #[arg(long)]
+        purge_expired: bool,
+    },
 }
 
 #[derive(Clone, Debug, ValueEnum)]
@@ -306,6 +317,12 @@ fn run() -> Result<i32> {
             if !provider.is_empty() {
                 cfg.providers = Some(provider);
             }
+            // Optional exclusion policy from vault config when vault exists.
+            if let Ok(v) = Vault::open(&root) {
+                let ep = v.get_config("exclude_providers").ok().flatten();
+                let ex = v.get_config("exclude_path_substrings").ok().flatten();
+                cfg.merge_exclusions_from_vault(ep.as_deref(), ex.as_deref());
+            }
             let report = discover_sources(&cfg);
             let payload = serde_json::json!({
                 "installation": report.installation,
@@ -342,6 +359,12 @@ fn run() -> Result<i32> {
             };
             if !provider.is_empty() {
                 cfg.providers = Some(provider);
+            }
+            let ep = v.get_config("exclude_providers").ok().flatten();
+            let ex = v.get_config("exclude_path_substrings").ok().flatten();
+            cfg.merge_exclusions_from_vault(ep.as_deref(), ex.as_deref());
+            if force_rescan {
+                let _ = v.purge_expired_tombstones();
             }
             let out = ingest(&mut v, &cfg).map_err(|e| anyhow::anyhow!(e))?;
             let mut derive_stats = None;
@@ -765,10 +788,21 @@ fn run() -> Result<i32> {
         }
         Command::Delete {
             raw_record_id,
+            source_id,
+            expires_in_days,
             dry_run,
         } => {
             let v = Vault::open(&root)?;
-            let plan = v.delete_by_provenance(&raw_record_id, dry_run)?;
+            let plan = match (raw_record_id.as_deref(), source_id.as_deref()) {
+                (Some(rid), None) => {
+                    v.delete_by_provenance_with_opts(rid, dry_run, expires_in_days)?
+                }
+                (None, Some(sid)) => v.delete_by_source(sid, dry_run, expires_in_days)?,
+                (Some(_), Some(_)) => {
+                    bail!("pass either --raw-record-id or --source-id, not both")
+                }
+                (None, None) => bail!("require --raw-record-id or --source-id"),
+            };
             print_out(json, ndjson, &plan, || {
                 println!("{}", serde_json::to_string_pretty(&plan).unwrap());
             })?;
@@ -787,10 +821,22 @@ fn run() -> Result<i32> {
                 Ok(3) // pending
             }
         }
-        Command::Tombstones => {
+        Command::Tombstones { purge_expired } => {
             let v = Vault::open(&root)?;
+            let purged = if purge_expired {
+                v.purge_expired_tombstones()?
+            } else {
+                0
+            };
             let rows = v.list_tombstones()?;
-            print_out(json, ndjson, &rows, || {
+            let payload = serde_json::json!({
+                "purged_expired": purged,
+                "tombstones": rows,
+            });
+            print_out(json, ndjson, &payload, || {
+                if purged > 0 {
+                    println!("purged_expired={purged}");
+                }
                 if rows.is_empty() {
                     println!("(no tombstones)");
                 }

@@ -25,6 +25,10 @@ pub struct RetentionReport {
     pub raw_tombstoned: u64,
     pub dry_run: bool,
     pub older_than_days: u64,
+    /// Layer targeted by this retention action.
+    pub layer: String,
+    /// Operator note: what is not deleted.
+    pub out_of_scope: Vec<String>,
 }
 
 impl Vault {
@@ -206,6 +210,13 @@ impl Vault {
             raw_tombstoned: n as u64,
             dry_run,
             older_than_days,
+            layer: "quarantine_raw".into(),
+            out_of_scope: vec![
+                "native provider stores".into(),
+                "user exports".into(),
+                "unmanaged backups".into(),
+                "active non-quarantine raw (use delete --raw-record-id)".into(),
+            ],
         })
     }
 
