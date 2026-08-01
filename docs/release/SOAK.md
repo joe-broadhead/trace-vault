@@ -23,6 +23,9 @@ export TV_ROOTS="$HOME/.claude $HOME/.pi $HOME/.grok/memtrace $HOME/.local/share
 # optional: export TV_PROVIDERS="claude-code pi grok opencode"
 export TV_VERIFY_EVERY=10   # full verify every N steps (1 = every step)
 export TV_TARGET_RUNS=500
+export TV_STATUS_TIMEOUT_SEC=90   # status COUNT(*) holds vault.lock; cap wall time
+export TV_LOCK_RETRIES=6          # soft-skip after vault.lock EAGAIN retries (no run_count burn)
+# Keep ≥10–20 GiB free on the vault volume — SQLite fails hard with "database or disk is full".
 ```
 
 ## One step (manual or cron)

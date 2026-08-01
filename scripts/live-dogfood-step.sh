@@ -18,8 +18,12 @@
 #   TV_VERIFY_EVERY   verify every N steps (default: 10; 1 = every step)
 #   TV_RUN_REBUILD    1 = rebuild after ingest (default: 0)
 #   TV_TARGET_RUNS    goal counter for progress (default: 500)
+#   TV_LOCK_RETRIES   vault lock retries for ingest (default: 6)
+#   TV_LOCK_SLEEP_SEC sleep between lock retries (default: 10)
+#   TV_STATUS_TIMEOUT_SEC cap status CLI (default: 90; 0 = skip status)
 #
-# Exit: 0 ok, 2 verify warnings/incompleteness, 3 hard verify fail, 1 op fail
+# Exit: 0 ok or soft-skip (lock contention), 2 verify warnings/incompleteness,
+#       3 hard verify fail, 1 op fail
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -43,9 +47,57 @@ LOCKFILE="$STATE_DIR/step.lock"
 TARGET="${TV_TARGET_RUNS:-500}"
 VERIFY_EVERY="${TV_VERIFY_EVERY:-10}"
 RUN_REBUILD="${TV_RUN_REBUILD:-0}"
+LOCK_RETRIES="${TV_LOCK_RETRIES:-6}"
+LOCK_SLEEP="${TV_LOCK_SLEEP_SEC:-10}"
+STATUS_TIMEOUT="${TV_STATUS_TIMEOUT_SEC:-90}"
 
-# Single-flight: skip if another step holds the lock (macOS has no flock(1)).
+# Run a command with optional wall-clock timeout (macOS-friendly; no GNU timeout required).
+# Usage: run_with_timeout SECONDS outfile errfile -- cmd args...
+# Sets global _run_rc. On timeout: kills process group, _run_rc=124.
+_run_rc=0
+run_with_timeout() {
+  local secs="$1" out="$2" err="$3"
+  shift 3
+  if [[ "$1" == "--" ]]; then shift; fi
+  if [[ "$secs" -le 0 ]]; then
+    set +e
+    "$@" >"$out" 2>"$err"
+    _run_rc=$?
+    set -e
+    return 0
+  fi
+  set +e
+  "$@" >"$out" 2>"$err" &
+  local pid=$!
+  local elapsed=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if (( elapsed >= secs )); then
+      kill "$pid" 2>/dev/null
+      sleep 1
+      kill -9 "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      _run_rc=124
+      echo "error: timed out after ${secs}s: $*" >>"$err"
+      set -e
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  wait "$pid"
+  _run_rc=$?
+  set -e
+  return 0
+}
+
+is_vault_lock_err() {
+  local errf="$1"
+  [[ -f "$errf" ]] || return 1
+  grep -qiE 'lock:|Resource temporarily unavailable|os error 35|WouldBlock' "$errf" 2>/dev/null
+}
+
 # Prefer util-linux flock when present; else mkdir-based lock with stale PID reclaim.
+# Never leave a bare empty step.lock as the exclusive lock (macOS flock(1) absent).
 acquire_step_lock() {
   if command -v flock >/dev/null 2>&1; then
     exec 9>"$LOCKFILE"
@@ -61,7 +113,6 @@ acquire_step_lock() {
     trap 'rm -rf "'"$lockdir"'"' EXIT INT TERM
     return 0
   fi
-  # Stale lock: reclaim if PID is dead
   local oldpid=""
   if [[ -f "$lockdir/pid" ]]; then
     oldpid=$(cat "$lockdir/pid" 2>/dev/null || true)
@@ -78,9 +129,14 @@ acquire_step_lock() {
   return 1
 }
 
+record_skip() {
+  local reason="$1"
+  echo "{\"kind\":\"live_dogfood_step\",\"skipped\":true,\"reason\":\"${reason}\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" >>"$METRICS"
+  echo "soak skipped: ${reason}" >&2
+}
+
 if ! acquire_step_lock; then
-  echo "{\"kind\":\"live_dogfood_step\",\"skipped\":true,\"reason\":\"step_lock_held\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" >>"$METRICS"
-  echo "soak skipped: another step holds $LOCKFILE" >&2
+  record_skip "step_lock_held"
   exit 0
 fi
 
@@ -88,11 +144,22 @@ if [[ ! -f "$VAULT/vault.sqlite3" ]]; then
   "$BIN" --vault "$VAULT" init
 fi
 
-run=1
-if [[ -f "$COUNTER" ]]; then
-  run=$(( $(cat "$COUNTER") + 1 ))
+# Large dogfood vaults need headroom; SQLite fails with "database or disk is full".
+MIN_FREE_KB="${TV_MIN_FREE_KB:-5242880}" # 5 GiB default
+avail_kb=$(df -k "$VAULT" | awk 'NR==2 {print $4}')
+if [[ -n "$avail_kb" && "$avail_kb" =~ ^[0-9]+$ ]] && (( avail_kb < MIN_FREE_KB )); then
+  echo "error: free space ${avail_kb}KB on vault volume < ${MIN_FREE_KB}KB (TV_MIN_FREE_KB); free disk before soak" >&2
+  record_skip "disk_low_${avail_kb}kb"
+  exit 1
 fi
-echo "$run" >"$COUNTER"
+
+# Defer run_count bump until we know we are not soft-skipping on vault lock.
+prev_run=0
+if [[ -f "$COUNTER" ]]; then
+  prev_run=$(cat "$COUNTER" 2>/dev/null || echo 0)
+  [[ "$prev_run" =~ ^[0-9]+$ ]] || prev_run=0
+fi
+run=$((prev_run + 1))
 
 ROOT_ARGS=()
 # shellcheck disable=SC2206
@@ -111,11 +178,32 @@ start_ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 start_s=$(date +%s)
 
 ingest_rc=0
-set +e
-"$BIN" --json --vault "$VAULT" ingest "${INGEST_ARGS[@]}" \
-  >"$STATE_DIR/last-ingest.json" 2>"$STATE_DIR/last-ingest.err"
-ingest_rc=$?
-set -e
+attempt=1
+while true; do
+  set +e
+  "$BIN" --json --vault "$VAULT" ingest "${INGEST_ARGS[@]}" \
+    >"$STATE_DIR/last-ingest.json" 2>"$STATE_DIR/last-ingest.err"
+  ingest_rc=$?
+  set -e
+  if [[ "$ingest_rc" -eq 0 ]]; then
+    break
+  fi
+  if is_vault_lock_err "$STATE_DIR/last-ingest.err" && (( attempt < LOCK_RETRIES )); then
+    echo "soak: vault lock busy (attempt ${attempt}/${LOCK_RETRIES}), sleep ${LOCK_SLEEP}s" >&2
+    sleep "$LOCK_SLEEP"
+    attempt=$((attempt + 1))
+    continue
+  fi
+  break
+done
+
+# Soft-skip: lock still held after retries — do not burn run_count or fail launchd.
+if [[ "$ingest_rc" -ne 0 ]] && is_vault_lock_err "$STATE_DIR/last-ingest.err"; then
+  record_skip "vault_lock_busy"
+  exit 0
+fi
+
+echo "$run" >"$COUNTER"
 
 rebuild_rc=0
 if [[ "$RUN_REBUILD" == "1" ]]; then
@@ -140,9 +228,18 @@ else
   rm -f "$STATE_DIR/last-verify.json"
 fi
 
-set +e
-"$BIN" --json --vault "$VAULT" status >"$STATE_DIR/last-status.json" 2>/dev/null
-set -e
+# Status does COUNT(*) over large tables and holds exclusive vault.lock.
+# Cap wall time so the next hourly tick is not blocked for hours.
+rm -f "$STATE_DIR/last-status.json"
+if [[ "$STATUS_TIMEOUT" -gt 0 ]]; then
+  run_with_timeout "$STATUS_TIMEOUT" "$STATE_DIR/last-status.json" "$STATE_DIR/last-status.err" -- \
+    "$BIN" --json --vault "$VAULT" status
+  # On timeout/empty, leave last-status empty; metrics tolerates nulls.
+  if [[ "$_run_rc" -ne 0 ]] || [[ ! -s "$STATE_DIR/last-status.json" ]]; then
+    : >"$STATE_DIR/last-status.json"
+  fi
+fi
+
 end_s=$(date +%s)
 
 export TV_STEP_RUN="$run"
@@ -176,13 +273,11 @@ status = load("last-status.json") or {}
 verify = load("last-verify.json") or {}
 ingest = load("last-ingest.json") or {}
 
-# Prefer aggregate counts only from ingest if present
 ingest_summary = {}
 if isinstance(ingest, dict):
     for k in ("sources_processed", "errors", "stats", "total"):
         if k in ingest:
             ingest_summary[k] = ingest[k]
-    # nested common shape
     if "stats" in ingest and isinstance(ingest["stats"], dict):
         ingest_summary["stats"] = {
             sk: ingest["stats"].get(sk)
