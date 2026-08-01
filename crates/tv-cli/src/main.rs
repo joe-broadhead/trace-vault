@@ -67,7 +67,7 @@ enum Command {
         #[arg(long, default_value_t = true)]
         rebuild: bool,
     },
-    /// Verify raw/canonical integrity
+    /// Verify raw/canonical integrity (read-only; exit 0 clean, 2 warnings, 3 integrity fail)
     Verify,
     /// Doctor: health + adapter matrix
     Doctor,

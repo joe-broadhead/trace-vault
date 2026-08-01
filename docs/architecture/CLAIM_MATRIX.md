@@ -15,6 +15,7 @@ Machine-oriented companion to `docs/release/RC_GATE.md`. Severity: **B** = relea
 | Conservative dedup | B | `same_content` correlations | M3 |
 | Redaction before FTS | B | `derive::redact_text`, search tests | M3/M4 |
 | Deletion by provenance | B | `delete_by_provenance_tombstones` | M4 |
+| Zero-drop verify | A | `verify` JSON: parse_state_counts, raw/blob hashes, FK, manifests, HWM/ranges; exit 0/2/3 | M1 |
 | Schema drift visibility | B | fingerprints, doctor, quarantine | M2 |
 | Bounded resources | B | max_record_bytes, batch_size, scale_budgets | M4 |
 | Deterministic exports | B | `export` + deterministic JSON encoding | M3 |

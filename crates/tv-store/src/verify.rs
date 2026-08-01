@@ -64,6 +64,13 @@ pub struct VerifyReport {
     pub event_raw_hash_mismatches: i64,
     /// FTS body/title does not match search_docs redacted fields
     pub fts_content_mismatches: i64,
+    /// Per-parse_state raw counts (complete/partial/unknown/excluded/quarantined/failed).
+    pub parse_state_counts: serde_json::Map<String, serde_json::Value>,
+    /// Canonical surface counts for zero-drop accounting.
+    pub event_count: i64,
+    pub session_count: i64,
+    pub occurrence_count: i64,
+    pub blob_count: i64,
     pub notes: Vec<String>,
 }
 
@@ -128,6 +135,28 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
     )?;
     let quarantine_count = count("SELECT COUNT(*) FROM quarantine")?;
     let raw_count = count("SELECT COUNT(*) FROM raw_records")?;
+    let event_count = count("SELECT COUNT(*) FROM events")?;
+    let session_count = count("SELECT COUNT(*) FROM sessions")?;
+    let occurrence_count = count("SELECT COUNT(*) FROM occurrences")?;
+    let blob_count = count("SELECT COUNT(*) FROM blobs")?;
+    let mut parse_state_counts = serde_json::Map::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT COALESCE(parse_state,'unknown'), COUNT(*) FROM raw_records GROUP BY parse_state",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (state, n) = row.map_err(|e| e.to_string())?;
+            parse_state_counts.insert(state, serde_json::json!(n));
+        }
+    }
+    notes.push(
+        "verify is read-only: does not repair evidence, cursors, or blobs".into(),
+    );
 
     // Soft graph integrity (no FK on these)
     // An edge is orphaned if EITHER endpoint is missing from events and sessions.
@@ -972,6 +1001,11 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         sqlite_hwm_issues,
         event_raw_hash_mismatches,
         fts_content_mismatches,
+        parse_state_counts,
+        event_count,
+        session_count,
+        occurrence_count,
+        blob_count,
         notes,
     })
 }
