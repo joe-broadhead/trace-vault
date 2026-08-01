@@ -208,10 +208,7 @@ impl Adapter for OpenCodeAdapter {
                     json!({}),
                 ));
                 // Event payload prefers the native data blob for usage derivation.
-                let event_payload = payload
-                    .get("data")
-                    .cloned()
-                    .unwrap_or(payload.clone());
+                let event_payload = payload.get("data").cloned().unwrap_or(payload.clone());
                 ems.push(emit_event(
                     &raw_id,
                     &event_id(&sid, &["message", &id]),
@@ -478,7 +475,10 @@ fn parse_hw_cursor(cursor: &SourceCursor, _conn: &Connection) -> HwCursor {
     // Legacy stage:offset — only trust the named stage's offset; other tables rescan from 0.
     let mut parts = pos.splitn(2, ':');
     let stage = parts.next().unwrap_or("session");
-    let off = parts.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+    let off = parts
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
     if stage == "done" {
         // Full rescan; previously_seen raw coordinates make this safe.
         return HwCursor::default();

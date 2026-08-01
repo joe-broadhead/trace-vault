@@ -285,9 +285,7 @@ fn delete_by_provenance_tombstones() {
 /// Tombstoned raw must not resurrect tools/edges on re-commit of same emissions.
 #[test]
 fn tombstone_blocks_tool_resurrection_on_reingest() {
-    use tv_domain::canonical::{
-        CanonicalEmission, CanonicalEntity, ToolExecutionEntity,
-    };
+    use tv_domain::canonical::{CanonicalEmission, CanonicalEntity, ToolExecutionEntity};
     let dir = tempdir().unwrap();
     let mut v = Vault::init(dir.path()).unwrap();
     let inst = tv_domain::source::make_installation(vec![dir.path().to_path_buf()]);
@@ -327,13 +325,8 @@ fn tombstone_blocks_tool_resurrection_on_reingest() {
         parse_reason: None,
         native_json: Some(serde_json::from_slice(bytes).unwrap()),
     };
-    let raw_id = tv_domain::ids::raw_record_id(
-        &inst.id,
-        &src.id,
-        "byte:0-20:g1",
-        &hash,
-    )
-    .into_string();
+    let raw_id =
+        tv_domain::ids::raw_record_id(&inst.id, &src.id, "byte:0-20:g1", &hash).into_string();
     // Need session for tool FK soft checks on verify
     let sess_em = CanonicalEmission {
         raw_record_id: raw_id.clone(),
@@ -512,7 +505,8 @@ fn support_bundle_has_no_raw_payload_field() {
     let dir = tempdir().unwrap();
     let out = tempdir().unwrap();
     let v = Vault::init(dir.path()).unwrap();
-    v.set_config("api_token", "super-secret-token-value").unwrap();
+    v.set_config("api_token", "super-secret-token-value")
+        .unwrap();
     v.set_config("theme", "dark").unwrap();
     let path = v.support_bundle(out.path()).unwrap();
     let body = fs::read_to_string(path).unwrap();

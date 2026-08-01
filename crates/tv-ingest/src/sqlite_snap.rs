@@ -117,7 +117,7 @@ pub fn split_content_fingerprint(fp: &str) -> (&str, Option<String>) {
 }
 
 /// Extract a `#tag:value` segment (value ends at next `#` or EOS).
-pub fn extract_tag<'a>(fp: &'a str, tag: &str) -> Option<String> {
+pub fn extract_tag(fp: &str, tag: &str) -> Option<String> {
     let needle = format!("#{tag}:");
     let rest = fp.split_once(&needle)?.1;
     let val = rest.split('#').next().unwrap_or(rest);
@@ -245,7 +245,7 @@ pub fn sqlite_hwm_content_parts(path: &Path, position: &str) -> Result<String, S
                 rids.push(rid);
             }
             // Stride so mid-table mutations are still likely caught.
-            let stride = ((hwm / 512).max(1)).min(1024);
+            let stride = (hwm / 512).clamp(1, 1024);
             let mut rid = first_n + stride;
             while rid < hwm - HWM_SAMPLE_WINDOW {
                 rids.push(rid);
@@ -302,7 +302,7 @@ pub fn hwm_sample_mutated(prev_parts: &str, new_parts: &str) -> bool {
     let new = parse(new_parts);
     // Max rid sampled per key in new (acts as HWM proxy).
     let mut new_max: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
-    for ((k, rid), _) in &new {
+    for (k, rid) in new.keys() {
         let e = new_max.entry(k.clone()).or_insert(0);
         if *rid > *e {
             *e = *rid;
@@ -317,7 +317,7 @@ pub fn hwm_sample_mutated(prev_parts: &str, new_parts: &str) -> bool {
         }
         // Missing from new sample.
         match new_max.get(key) {
-            None => return true, // table key gone
+            None => return true,                   // table key gone
             Some(&nh) if nh < *rid => return true, // cursor went backwards past this rid
             Some(&nh) => {
                 // Missing while still in the sampled regions (first 8 + trailing window).

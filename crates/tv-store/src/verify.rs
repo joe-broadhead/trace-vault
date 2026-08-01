@@ -154,9 +154,7 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
             parse_state_counts.insert(state, serde_json::json!(n));
         }
     }
-    notes.push(
-        "verify is read-only: does not repair evidence, cursors, or blobs".into(),
-    );
+    notes.push("verify is read-only: does not repair evidence, cursors, or blobs".into());
 
     // Soft graph integrity (no FK on these)
     // An edge is orphaned if EITHER endpoint is missing from events and sessions.
@@ -349,9 +347,7 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                     if hash.hex != expected {
                         raw_hash_mismatches += 1;
                         if raw_hash_mismatches <= 5 {
-                            notes.push(format!(
-                                "raw content_hash != payload blob hash id={id}"
-                            ));
+                            notes.push(format!("raw content_hash != payload blob hash id={id}"));
                         }
                     }
                     match blob_catalog.get(&hash.hex) {
@@ -483,7 +479,9 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                     // Recover plaintext for hash check when we can.
                     let plaintext: Result<Vec<u8>, String> = match compression.as_deref() {
                         Some("aes-gcm") => match resolve_key_material(root) {
-                            Ok(Some(key)) => decrypt_blob(&key, &on_disk).map_err(|e| e.to_string()),
+                            Ok(Some(key)) => {
+                                decrypt_blob(&key, &on_disk).map_err(|e| e.to_string())
+                            }
                             Ok(None) => {
                                 // Encryption used but no key available — fail closed.
                                 notes.push(format!(
@@ -777,10 +775,9 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                             )
                             .ok()
                             .and_then(|mut s| {
-                                s.query_map(
-                                    rusqlite::params![sid, format!("%:g{gen}")],
-                                    |r| r.get(0),
-                                )
+                                s.query_map(rusqlite::params![sid, format!("%:g{gen}")], |r| {
+                                    r.get(0)
+                                })
                                 .ok()
                                 .map(|rows| rows.filter_map(|x| x.ok()).collect())
                             })
@@ -861,9 +858,7 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| e.to_string())?;
         for row in rows {
             let (payload, native) = row.map_err(|e| e.to_string())?;
@@ -1230,9 +1225,7 @@ pub(crate) fn check_jsonl_ranges(
             } else if w[1].start < w[0].end {
                 issues += 1;
                 if *note_budget > 0 {
-                    notes.push(format!(
-                        "jsonl_range source={source_id}: gen={g} overlap"
-                    ));
+                    notes.push(format!("jsonl_range source={source_id}: gen={g} overlap"));
                     *note_budget -= 1;
                 }
             }
@@ -1464,9 +1457,7 @@ fn reconcile_source_cursors_and_ranges(
             .prepare("SELECT source_id, coordinate FROM raw_records")
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| e.to_string())?;
         for row in rows {
             let (sid, coord) = row.map_err(|e| e.to_string())?;
@@ -1499,9 +1490,7 @@ fn reconcile_source_cursors_and_ranges(
         let cursor_gen = cursor_gen.unwrap_or(src_gen).max(0) as u64;
         let pos = cursor_pos.unwrap_or_default();
 
-        let coords = coords_by_source
-            .remove(&source_id)
-            .unwrap_or_default();
+        let coords = coords_by_source.remove(&source_id).unwrap_or_default();
 
         let mut byte_ranges: Vec<ByteRange> = Vec::new();
         let mut rowid_max: std::collections::BTreeMap<String, i64> =
@@ -1668,8 +1657,8 @@ fn reconcile_source_cursors_and_ranges(
                             // session#meta cursor keys require corresponding raw evidence.
                             let meta_key = format!("{sid}#meta");
                             if map.contains_key(&meta_key) {
-                                let has_meta_raw = meta_coord_needles.contains(sid)
-                                    || has_any_meta_marker;
+                                let has_meta_raw =
+                                    meta_coord_needles.contains(sid) || has_any_meta_marker;
                                 if !has_meta_raw {
                                     sqlite_issues += 1;
                                     if note_budget > 0 {
@@ -1905,6 +1894,7 @@ mod range_tests {
 }
 
 /// Validate ingest_batches form a continuous cursor chain per source.
+#[allow(clippy::items_after_test_module)]
 fn check_batch_chains(conn: &Connection, notes: &mut Vec<String>) -> Result<i64, String> {
     let mut issues = 0i64;
     let mut note_budget = 20i64;
@@ -1926,9 +1916,7 @@ fn check_batch_chains(conn: &Connection, notes: &mut Vec<String>) -> Result<i64,
             )
             .map_err(|e| e.to_string())?;
         let batches: Vec<(i64, String, String)> = stmt
-            .query_map([&source_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
+            .query_map([&source_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(|e| e.to_string())?
             .filter_map(|x| x.ok())
             .collect();
@@ -1964,6 +1952,7 @@ fn check_batch_chains(conn: &Connection, notes: &mut Vec<String>) -> Result<i64,
     Ok(issues)
 }
 
+#[allow(clippy::items_after_test_module)]
 fn json_cursor_position(cursor_json: &str) -> String {
     serde_json::from_str::<serde_json::Value>(cursor_json)
         .ok()
@@ -1975,6 +1964,7 @@ fn json_cursor_position(cursor_json: &str) -> String {
         .unwrap_or_else(|| cursor_json.to_string())
 }
 
+#[allow(clippy::items_after_test_module)]
 fn json_cursor_generation(cursor_json: &str) -> u64 {
     serde_json::from_str::<serde_json::Value>(cursor_json)
         .ok()

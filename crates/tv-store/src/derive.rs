@@ -74,9 +74,9 @@ impl Vault {
 
         match result {
             Ok(s) => {
-                self.conn()
-                    .execute_batch("COMMIT")
-                    .map_err(|e| crate::vault::StoreError::Invalid(format!("rebuild commit: {e}")))?;
+                self.conn().execute_batch("COMMIT").map_err(|e| {
+                    crate::vault::StoreError::Invalid(format!("rebuild commit: {e}"))
+                })?;
                 self.conn().execute(
                     "UPDATE derivation_runs SET finished_at=?1, status='completed', stats_json=?2 WHERE id=?3",
                     params![
@@ -488,10 +488,11 @@ impl Vault {
                     u.provider = session_provider.clone();
                 }
                 // Prefer session provider for grok cumulative so pricing matches.
-                if cumulative && u.provider.as_deref() != Some("grok") {
-                    if session_provider.as_deref() == Some("grok") {
-                        u.provider = Some("grok".into());
-                    }
+                if cumulative
+                    && u.provider.as_deref() != Some("grok")
+                    && session_provider.as_deref() == Some("grok")
+                {
+                    u.provider = Some("grok".into());
                 }
                 let (est, price_id) = estimate_cost(c, &u)?;
                 // Prefer native cost when positive; still fill estimated for comparison.
@@ -511,6 +512,7 @@ impl Vault {
                 if cumulative {
                     // Monotonic per-component merge (audit re-P0-5): a partial later
                     // snapshot must not erase complete fields by treating null as 0.
+                    #[allow(clippy::type_complexity)]
                     let existing: Option<(
                         Option<i64>,
                         Option<i64>,
@@ -561,10 +563,7 @@ impl Vault {
                             "native_cost_scale".into(),
                             json!(GROK_TICK_SCALE_PROVISIONAL),
                         );
-                        obj.insert(
-                            "native_cost_confidence".into(),
-                            json!("provisional"),
-                        );
+                        obj.insert("native_cost_confidence".into(), json!("provisional"));
                     }
                 }
                 // Recompute estimate after merge.
@@ -926,8 +925,7 @@ fn extract_usage_records(root: &Value) -> Vec<UsageExtract> {
     }
 
     // OpenCode: tokens live next to cost/modelID on the message payload itself.
-    if root.get("tokens").is_some()
-        || (root.get("input").is_some() && root.get("output").is_some())
+    if root.get("tokens").is_some() || (root.get("input").is_some() && root.get("output").is_some())
     {
         seen_blobs.push(root.clone());
     }
@@ -1039,7 +1037,12 @@ fn parse_usage_blob(blob: &Value, root: &Value) -> UsageExtract {
             "promptTokens",
         ],
     )
-    .or_else(|| num_field(blob, &["input_tokens", "inputTokens", "input", "prompt_tokens"]));
+    .or_else(|| {
+        num_field(
+            blob,
+            &["input_tokens", "inputTokens", "input", "prompt_tokens"],
+        )
+    });
 
     let output = num_field(
         tokens,
@@ -1051,7 +1054,17 @@ fn parse_usage_blob(blob: &Value, root: &Value) -> UsageExtract {
             "completionTokens",
         ],
     )
-    .or_else(|| num_field(blob, &["output_tokens", "outputTokens", "output", "completion_tokens"]));
+    .or_else(|| {
+        num_field(
+            blob,
+            &[
+                "output_tokens",
+                "outputTokens",
+                "output",
+                "completion_tokens",
+            ],
+        )
+    });
 
     let cache_read = num_field(
         tokens,
@@ -1110,16 +1123,15 @@ fn parse_usage_blob(blob: &Value, root: &Value) -> UsageExtract {
     })
     .or_else(|| {
         // Claude nested cache_creation totals
-        blob.pointer("/cache_creation")
-            .and_then(|cc| {
-                let a = num_field(cc, &["ephemeral_1h_input_tokens"]).unwrap_or(0);
-                let b = num_field(cc, &["ephemeral_5m_input_tokens"]).unwrap_or(0);
-                if a + b > 0 {
-                    Some(a + b)
-                } else {
-                    None
-                }
-            })
+        blob.pointer("/cache_creation").and_then(|cc| {
+            let a = num_field(cc, &["ephemeral_1h_input_tokens"]).unwrap_or(0);
+            let b = num_field(cc, &["ephemeral_5m_input_tokens"]).unwrap_or(0);
+            if a + b > 0 {
+                Some(a + b)
+            } else {
+                None
+            }
+        })
     });
 
     let reasoning = num_field(
@@ -1141,12 +1153,7 @@ fn parse_usage_blob(blob: &Value, root: &Value) -> UsageExtract {
         blob,
         &["model", "modelID", "model_id", "modelName", "model_name"],
     )
-    .or_else(|| {
-        str_field(
-            root,
-            &["model", "modelID", "model_id", "modelName"],
-        )
-    })
+    .or_else(|| str_field(root, &["model", "modelID", "model_id", "modelName"]))
     .or_else(|| {
         root.pointer("/message/model")
             .and_then(|x| x.as_str())
@@ -1218,15 +1225,7 @@ fn seed_pricing_snapshots(c: &rusqlite::Connection) -> Result<(), crate::vault::
     // Rates are approximate operator defaults — override via future pricing CLI/import.
     let rows: &[(&str, &str, &str, f64, f64, f64, f64)] = &[
         // id, provider, model, in, out, cache_read, cache_write
-        (
-            "price_generic_star",
-            "generic",
-            "*",
-            1.0,
-            3.0,
-            0.1,
-            1.25,
-        ),
+        ("price_generic_star", "generic", "*", 1.0, 3.0, 0.1, 1.25),
         (
             "price_claude_sonnet",
             "anthropic",
@@ -1273,15 +1272,7 @@ fn seed_pricing_snapshots(c: &rusqlite::Connection) -> Result<(), crate::vault::
             3.75,
         ),
         ("price_grok_star", "grok", "*", 3.0, 15.0, 0.75, 3.75),
-        (
-            "price_gpt_55",
-            "openai",
-            "gpt-5.5",
-            2.5,
-            10.0,
-            0.625,
-            3.125,
-        ),
+        ("price_gpt_55", "openai", "gpt-5.5", 2.5, 10.0, 0.625, 3.125),
         ("price_gpt_4o", "openai", "gpt-4o", 2.5, 10.0, 1.25, 6.25),
         ("price_openai_star", "openai", "*", 2.5, 10.0, 0.625, 3.125),
         (
@@ -1293,7 +1284,15 @@ fn seed_pricing_snapshots(c: &rusqlite::Connection) -> Result<(), crate::vault::
             0.05,
             0.5,
         ),
-        ("price_openrouter_star", "openrouter", "*", 1.0, 3.0, 0.1, 1.0),
+        (
+            "price_openrouter_star",
+            "openrouter",
+            "*",
+            1.0,
+            3.0,
+            0.1,
+            1.0,
+        ),
         // legacy default id kept for older vaults
         ("price_default", "generic", "*", 1.0, 3.0, 0.1, 1.25),
     ];
@@ -1326,6 +1325,7 @@ fn estimate_cost(
     let provider = u.provider.as_deref().unwrap_or("generic");
 
     // Prefer exact model match, then provider+*, then generic+*.
+    #[allow(clippy::type_complexity)]
     let row: Option<(String, f64, f64, Option<f64>, Option<f64>)> = c
         .query_row(
             "SELECT id, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok
@@ -1340,15 +1340,7 @@ fn estimate_cost(
                effective_from DESC
              LIMIT 1",
             params![provider, model],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                ))
-            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .ok();
 
@@ -1541,12 +1533,12 @@ fn redact_json_secrets(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Vault;
     use tempfile::tempdir;
     use tv_domain::hash::ContentHash;
     use tv_domain::raw::{ParseState, ProvenanceCoordinate, RawPayload, RawRecordEnvelope};
     use tv_domain::source::{SourceCursor, SourceKind, SourceObject};
     use tv_domain::time::now_utc;
-    use crate::Vault;
 
     #[test]
     fn rebuild_failure_rolls_back_previous_projections() {
@@ -1646,12 +1638,19 @@ mod tests {
         assert_eq!(models.len(), 2);
         // Must not inherit aggregate reasoning/cost onto each model.
         for m in &models {
-            assert!(m.reasoning.is_none(), "multi-model must not inherit reasoning");
-            assert!(m.native_cost.is_none(), "multi-model must not inherit native_cost");
+            assert!(
+                m.reasoning.is_none(),
+                "multi-model must not inherit reasoning"
+            );
+            assert!(
+                m.native_cost.is_none(),
+                "multi-model must not inherit native_cost"
+            );
         }
         assert!(
-            rows.iter()
-                .any(|r| r.model.as_deref() == Some("_session_aggregate") && r.reasoning == Some(50)),
+            rows.iter().any(
+                |r| r.model.as_deref() == Some("_session_aggregate") && r.reasoning == Some(50)
+            ),
             "session aggregate should retain reasoning"
         );
     }
@@ -1769,7 +1768,8 @@ mod tests {
 
     #[test]
     fn redacts_json_secret_fields() {
-        let s = redact_text(r#"{"password":"hunter2","api_key":"ordinary-non-sk-secret","ok":"keep"}"#);
+        let s =
+            redact_text(r#"{"password":"hunter2","api_key":"ordinary-non-sk-secret","ok":"keep"}"#);
         assert!(s.contains("[REDACTED]"), "{s}");
         assert!(!s.contains("hunter2"), "{s}");
         assert!(!s.contains("ordinary-non-sk-secret"), "{s}");

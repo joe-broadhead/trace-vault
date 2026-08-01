@@ -263,7 +263,7 @@ mod tests {
     fn partial_final_line_does_not_advance() {
         let mut f = NamedTempFile::new().unwrap();
         write!(f, r#"{{"id":1}}"#).unwrap();
-        write!(f, "\n").unwrap();
+        writeln!(f).unwrap();
         write!(f, r#"{{"id":2,"partial":"#).unwrap(); // incomplete at EOF
         f.flush().unwrap();
         let mut r = JsonlReader::open(f.path(), &SourceCursor::start(), 1024 * 1024).unwrap();
@@ -282,7 +282,7 @@ mod tests {
     fn complete_final_record_without_newline_is_ingested() {
         let mut f = NamedTempFile::new().unwrap();
         write!(f, r#"{{"id":1}}"#).unwrap();
-        write!(f, "\n").unwrap();
+        writeln!(f).unwrap();
         write!(f, r#"{{"id":2,"done":true}}"#).unwrap(); // valid JSON, no trailing \n
         f.flush().unwrap();
         let mut r = JsonlReader::open(f.path(), &SourceCursor::start(), 1024 * 1024).unwrap();

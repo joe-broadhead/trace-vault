@@ -166,7 +166,10 @@ fn classify_file(
         return Some(DiscoveryResult {
             source: None,
             decision: DiscoveryDecision::Skipped,
-            reason: format!("provider {provider} excluded by policy for {}", path.display()),
+            reason: format!(
+                "provider {provider} excluded by policy for {}",
+                path.display()
+            ),
         });
     }
 
@@ -194,13 +197,7 @@ fn classify_file(
     // same home-relative source is stable across machines/renames of the absolute
     // root (audit re-P0: path/placeholder-derived identity).
     let portable = path_portable(path);
-    let sid = source_id(
-        &installation.id,
-        provider,
-        &portable,
-        &format!("{kind:?}"),
-    )
-    .into_string();
+    let sid = source_id(&installation.id, provider, &portable, &format!("{kind:?}")).into_string();
 
     let src = SourceObject {
         id: sid,

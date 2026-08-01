@@ -146,11 +146,7 @@ fn open_tool_half_is_incompleteness_not_verify_or_restore_failure() {
         .unwrap();
 
     let rep = v.verify().unwrap();
-    assert!(
-        rep.ok,
-        "open tool must not fail hard integrity: {:?}",
-        rep
-    );
+    assert!(rep.ok, "open tool must not fail hard integrity: {:?}", rep);
     assert_eq!(rep.tool_ref_orphans, 0);
     assert_eq!(rep.tool_half_orphans, 1);
     assert!(

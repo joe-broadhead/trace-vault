@@ -177,7 +177,7 @@ impl Adapter for GrokAdapter {
                     ));
                 }
             }
-            (ty, ParseState::Complete, None, Some(sess.into()), emissions)
+            (ty, ParseState::Complete, None, Some(sess), emissions)
         })
     }
     fn read_sqlite_batch(

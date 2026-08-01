@@ -304,9 +304,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                             cursor = SourceCursor {
                                 position: sqlite_reset_position(&cursor),
                                 generation: cursor.generation.saturating_add(1),
-                                content_fingerprint: Some(compose_content_fingerprint(
-                                    file_fp, "",
-                                )),
+                                content_fingerprint: Some(compose_content_fingerprint(file_fp, "")),
                             };
                             src.generation = cursor.generation;
                             let _ = vault.upsert_source(&src);
@@ -315,8 +313,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                                 Some(compose_content_fingerprint(file_fp, &s));
                         }
                     } else {
-                        cursor.content_fingerprint =
-                            Some(compose_content_fingerprint(file_fp, &s));
+                        cursor.content_fingerprint = Some(compose_content_fingerprint(file_fp, &s));
                     }
                 }
                 Err(e) => {
@@ -336,8 +333,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             let pos: u64 = cursor.position.parse().unwrap_or(0);
             let cb = crate::jsonl::cursor_boundary_digest(&src.path, pos).unwrap_or_default();
             let sess = prior_sess.clone().unwrap_or_default();
-            cursor.content_fingerprint =
-                Some(compose_fp_full(file_fp, "", &cb, &sess));
+            cursor.content_fingerprint = Some(compose_fp_full(file_fp, "", &cb, &sess));
         }
 
         let read_path = snap_path.as_ref().unwrap_or(&src.path);
@@ -558,8 +554,8 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                     String::new()
                 };
                 let sk = format!("{}:{}", src.id, src.path.display());
-                let sess = tv_adapters::providers::common::recall_file_session(&sk)
-                    .unwrap_or_default();
+                let sess =
+                    tv_adapters::providers::common::recall_file_session(&sk).unwrap_or_default();
                 let composed = compose_fp_full(&file_fp, &row_parts, &cb, &sess);
                 if cursor.content_fingerprint.as_deref() != Some(composed.as_str()) {
                     let mut after = cursor.clone();
@@ -615,18 +611,14 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 ContentHash::sha256_bytes(coords.join("\n").as_bytes()).hex
             };
             let manifest = if let Some(ref snap) = snap_path {
-                let mut m = sqlite_observation_manifest(
-                    snap,
-                    &cursor.position,
-                    gen,
-                )
-                .unwrap_or_else(|_| {
-                    serde_json::json!({
-                        "kind": "sqlite",
-                        "generation": gen,
-                        "position": cursor.position,
-                    })
-                });
+                let mut m = sqlite_observation_manifest(snap, &cursor.position, gen)
+                    .unwrap_or_else(|_| {
+                        serde_json::json!({
+                            "kind": "sqlite",
+                            "generation": gen,
+                            "position": cursor.position,
+                        })
+                    });
                 if let Some(obj) = m.as_object_mut() {
                     obj.insert("raw_count".into(), serde_json::json!(raw_count));
                     obj.insert("file_fp".into(), serde_json::json!(file_fp_opt.clone()));

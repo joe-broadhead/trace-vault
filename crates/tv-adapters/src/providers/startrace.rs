@@ -170,6 +170,7 @@ fn read_binary_batch(
         let head_key = format!("{sid}#head");
         let head_err = validate_session_head(conn, sid).err();
         if let Some(ref note) = head_err {
+            #[allow(clippy::map_entry)]
             if !curs.contains_key(&head_key) {
                 let bytes = note.clone().into_bytes();
                 let hash = ContentHash::sha256_bytes(&bytes);
@@ -392,8 +393,18 @@ fn load_session_meta_if_new(
     curs: &BTreeMap<String, i64>,
 ) -> Result<Option<(i64, RawRecordEnvelope, CanonicalEmission)>, AdapterError> {
     let meta_key = format!("{sid}#meta");
-    let row: Option<(i64, i64, Option<String>, Option<Vec<u8>>, i64, i64, Option<String>, i64)> =
-        conn.query_row(
+    #[allow(clippy::type_complexity)]
+    let row: Option<(
+        i64,
+        i64,
+        Option<String>,
+        Option<Vec<u8>>,
+        i64,
+        i64,
+        Option<String>,
+        i64,
+    )> = conn
+        .query_row(
             "SELECT created_ts_ms, updated_ts_ms, head_entry_id, head_hash,
                     event_count, byte_count, parent_session_id, has_plan
              FROM sessions WHERE session_id=?1",

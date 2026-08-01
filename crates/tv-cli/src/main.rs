@@ -637,7 +637,10 @@ fn run() -> Result<i32> {
                     totals.get("estimated_cost_usd").and_then(|x| x.as_f64()),
                 );
                 // Surface pricing confidence / provisional conversion (audit re-P0).
-                if let Some(conf) = totals.get("native_cost_confidence").and_then(|x| x.as_str()) {
+                if let Some(conf) = totals
+                    .get("native_cost_confidence")
+                    .and_then(|x| x.as_str())
+                {
                     println!(
                         "pricing: estimated_cost is approximate; native_cost_confidence={conf}"
                     );
@@ -811,9 +814,7 @@ fn run() -> Result<i32> {
                 .get("deletion_state")
                 .and_then(|x| x.as_str())
                 .unwrap_or("completed");
-            if dry_run {
-                Ok(0)
-            } else if state == "completed" {
+            if dry_run || state == "completed" {
                 Ok(0)
             } else if state == "failed" {
                 Ok(2)

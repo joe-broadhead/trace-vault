@@ -205,7 +205,7 @@ impl Adapter for CodexAdapter {
                     None,
                     call_id.or_else(|| {
                         if outer == "session_meta" {
-                            Some(sess.into())
+                            Some(sess)
                         } else {
                             None
                         }

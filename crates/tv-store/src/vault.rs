@@ -319,6 +319,7 @@ impl Vault {
     }
 
     /// `force_rescan`: lift tombstones for re-observed raw ids (explicit privacy override).
+    #[allow(clippy::too_many_arguments)]
     pub fn commit_batch_with_opts(
         &mut self,
         run_id: &str,

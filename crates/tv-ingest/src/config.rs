@@ -91,7 +91,6 @@ fn parse_string_list(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     #[test]
     fn path_and_provider_exclusions() {

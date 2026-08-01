@@ -321,16 +321,23 @@ impl Vault {
         dry_run: bool,
         expires_in_days: Option<u64>,
     ) -> Result<serde_json::Value, StoreError> {
-        let row: Option<(String, Option<String>, Option<String>, Option<String>, Option<i64>)> =
-            self.conn()
-                .query_row(
-                    "SELECT id, content_hash_hex, source_id, payload_json, length(payload_json)
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+        )> = self
+            .conn()
+            .query_row(
+                "SELECT id, content_hash_hex, source_id, payload_json, length(payload_json)
                      FROM raw_records WHERE id=?1",
-                    [raw_record_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .optional()
-                .map_err(StoreError::from)?;
+                [raw_record_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(StoreError::from)?;
         let Some((_id, content_hash, source_id, _payload, payload_len)) = row else {
             return Err(StoreError::NotFound(raw_record_id.into()));
         };
@@ -390,24 +397,17 @@ impl Vault {
         let blob_bytes: i64 = orphan_blobs.iter().map(|(_, _, s)| *s).sum();
         let blob_list: Vec<serde_json::Value> = orphan_blobs
             .iter()
-            .map(|(h, p, s)| {
-                serde_json::json!({"hash_hex": h, "path": p, "size_bytes": s})
-            })
+            .map(|(h, p, s)| serde_json::json!({"hash_hex": h, "path": p, "size_bytes": s}))
             .collect();
-        let expires_at = expires_in_days.map(|d| {
-            (now_utc() + chrono::Duration::days(d as i64)).to_rfc3339()
+        let expires_at =
+            expires_in_days.map(|d| (now_utc() + chrono::Duration::days(d as i64)).to_rfc3339());
+        let native_path: Option<String> = source_id.as_ref().and_then(|sid| {
+            self.conn()
+                .query_row("SELECT path FROM source_objects WHERE id=?1", [sid], |r| {
+                    r.get(0)
+                })
+                .ok()
         });
-        let native_path: Option<String> = source_id
-            .as_ref()
-            .and_then(|sid| {
-                self.conn()
-                    .query_row(
-                        "SELECT path FROM source_objects WHERE id=?1",
-                        [sid],
-                        |r| r.get(0),
-                    )
-                    .ok()
-            });
         let mut plan = serde_json::json!({
             "raw_record_id": raw_record_id,
             "source_id": source_id,
@@ -578,9 +578,11 @@ impl Vault {
         let mut blobs_failed = 0usize;
         let mut blob_errors: Vec<String> = Vec::new();
         for (hex, rel, _size) in &orphan_blobs {
-            match Self::finalize_blob_delete(&self.root, &hex, rel.as_deref()) {
+            match Self::finalize_blob_delete(&self.root, hex, rel.as_deref()) {
                 Ok(()) => {
-                    let _ = self.conn().execute("DELETE FROM blobs WHERE hash_hex=?1", [hex]);
+                    let _ = self
+                        .conn()
+                        .execute("DELETE FROM blobs WHERE hash_hex=?1", [hex]);
                     let _ = self
                         .conn()
                         .execute("DELETE FROM blob_delete_outbox WHERE hash_hex=?1", [hex]);
@@ -608,7 +610,9 @@ impl Vault {
             obj.insert("deletion_state".into(), serde_json::json!(deletion_state));
             obj.insert(
                 "blobs_pending".into(),
-                serde_json::json!(orphan_blobs.len().saturating_sub(blobs_completed + blobs_failed)),
+                serde_json::json!(orphan_blobs
+                    .len()
+                    .saturating_sub(blobs_completed + blobs_failed)),
             );
             obj.insert("blobs_completed".into(), serde_json::json!(blobs_completed));
             obj.insert("blobs_failed".into(), serde_json::json!(blobs_failed));
@@ -658,9 +662,9 @@ impl Vault {
                     canon.display()
                 )));
             }
-            fs::remove_file(&canon).map_err(|e| StoreError::Io(e))?;
+            fs::remove_file(&canon).map_err(StoreError::Io)?;
         } else if path.exists() {
-            fs::remove_file(&path).map_err(|e| StoreError::Io(e))?;
+            fs::remove_file(&path).map_err(StoreError::Io)?;
         }
         // Missing file is success (already gone).
         let _ = hash_hex;
@@ -688,7 +692,9 @@ impl Vault {
         let mut n = 0usize;
         for (hex, rel) in rows {
             if Self::finalize_blob_delete(&self.root, &hex, rel.as_deref()).is_ok() {
-                let _ = self.conn().execute("DELETE FROM blobs WHERE hash_hex=?1", [&hex]);
+                let _ = self
+                    .conn()
+                    .execute("DELETE FROM blobs WHERE hash_hex=?1", [&hex]);
                 let _ = self
                     .conn()
                     .execute("DELETE FROM blob_delete_outbox WHERE hash_hex=?1", [&hex]);
@@ -762,7 +768,10 @@ impl Vault {
             let prov_s = r.get::<_, String>(5)?;
             let prov: serde_json::Value =
                 serde_json::from_str(&prov_s).unwrap_or(serde_json::json!({}));
-            let expires = prov.get("expires_at").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let expires = prov
+                .get("expires_at")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
             let active = tombstone_not_expired(expires.as_deref());
             Ok(serde_json::json!({
                 "id": r.get::<_, String>(0)?,
@@ -806,7 +815,10 @@ impl Vault {
             let mut total_blob_bytes = 0i64;
             for id in &ids {
                 let p = self.delete_by_provenance_with_opts(id, true, expires_in_days)?;
-                total_events += p.get("events_affected").and_then(|x| x.as_i64()).unwrap_or(0);
+                total_events += p
+                    .get("events_affected")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0);
                 total_docs += p
                     .get("search_docs_affected")
                     .and_then(|x| x.as_i64())
@@ -937,7 +949,6 @@ impl Vault {
         }
         Ok(n)
     }
-
 }
 
 /// True when tombstone has no expiry or expiry is still in the future.
