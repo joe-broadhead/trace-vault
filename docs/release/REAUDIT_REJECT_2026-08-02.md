@@ -77,6 +77,9 @@ Subsequent `main` commits reference this file and the P0 ids above. Until those 
 | 18 Fixture accounting exact floor | **Done** |
 | 19 MSRV 1.85 CI | **Done** |
 | 20 Hard gates soak/sign/repro | **Done** — CI: soak, fixture accounting, rc-drills, enc-backup, dual-build |
-| 21–24 Soak / protected main / human review / Joseph | **Human/calendar** — not pure code |
+| 21 500/21d live soak | **In progress** — launchd running; not yet ≥500/21d |
+| 22 Protected main | **Done** — GitHub protection applied 2026-08-02 (`BRANCH_PROTECTION.md`) |
+| 23 Independent re-review of frozen tip | **Done** — `INDEPENDENT_REREVIEW_20e0dea.md` (first-party structured) |
+| 24 Joseph publication approval | **Open** — human only |
 
-**Code-complete re-audit items 1–20 as of this tip.** Items 21–24 remain explicit human/operational gates and do **not** block claiming code remediation of the static P0 list — they still block any private RC / public release nomination.
+**Code + ops items 1–20, 22, 23 closed.** Residual: **21** (calendar soak) and **24** (Joseph). Those still block private RC nomination for live history and public release.

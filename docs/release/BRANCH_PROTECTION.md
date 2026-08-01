@@ -12,19 +12,28 @@
 | Dual build evidence | `scripts/dual-build-compare.sh` + CI job `dual-build` |
 | Process-kill harness | `scripts/fault-kill-harness.sh` |
 | Fixture accounting | `scripts/fixture-accounting.sh` |
+| Encrypted backup drill | `scripts/encrypted-backup-drill.sh` |
+| RC drills | `scripts/rc-drills.sh` |
 | CODEOWNERS | `.github/CODEOWNERS` |
-| License/bans | `cargo deny` job |
+| License/bans/advisories | `cargo deny` job |
 | No visibility APIs | workflows never call repo admin settings |
+| MSRV gate | CI job `msrv` (1.85) |
 
-## Joseph: enable on GitHub (one-time)
+## Applied on GitHub (2026-08-02) — audit item 22
 
-Settings → Branches → Branch protection rule for `main`:
+Branch protection on `main` (API-confirmed):
 
-1. Require status checks: CI `test`, `macos` (when available)
-2. Require conversation resolution (optional during solo private RC)
-3. Restrict who can push (optional; private RC may allow owner direct push)
-4. Do **not** grant workflows `administration` permission
+| Setting | Value |
+|---------|--------|
+| Required status checks (strict) | `test`, `msrv`, `dual-build`, `macos` |
+| Required linear history | **on** |
+| Allow force pushes | **off** |
+| Allow deletions | **off** |
+| Enforce admins | **off** (owner may direct-push for private alpha velocity) |
+| Required approving reviews | **0** (PR path optional; stale review dismiss on) |
+
+Repository remains **private**. Protection does not change visibility.
 
 ## Contributor policy
 
-See `CONTRIBUTING.md`. Direct push to `main` is allowed for private RC velocity by the owner only; automation must still be green before RC tags.
+See `CONTRIBUTING.md`. Owner direct push to `main` remains possible (`enforce_admins: false`) for private alpha velocity; non-admin pushes must satisfy protection. Automation must still be green before RC tags.

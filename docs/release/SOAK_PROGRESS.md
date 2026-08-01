@@ -71,6 +71,12 @@ Live dogfood full-file backup requires external storage with ≥ vault size + he
 3. Optional: external-disk backup of live dogfood + restore drill log.
 4. Keep free space ≥10–20 GiB (or move vault volume).
 
-## Remaining for public RC (JOE-1449)
+## Ops note 2026-08-02
 
-Private artifact gate already **PASS** (`docs/release/RC_GATE_RESULT.md`). Public publication still **HOLD** until Joseph sign-off + multi-day soak complete.
+- Disk reclaimed when free space fell near the min-free soak gate (aurum cache cleared).
+- launchd multi-hour ingest observed running; `run_count` still early vs 500/21d.
+- Re-audit code items + branch protection + structured re-review closed; soak is the calendar gate.
+
+## Remaining for public / live-history RC (JOE-1449)
+
+Code remediations + protected `main` + re-review of tip: done. Still **HOLD** until soak (JOE-1428) and Joseph explicit approval.
