@@ -1,0 +1,115 @@
+{
+  "kind": "private_dogfood_qualification",
+  "issue": "JOE-1428",
+  "generated_at": "2026-08-01T12:07:27Z",
+  "environment": {
+    "hostname": "Joes-Mac-mini-2.local",
+    "os": "macOS-26.6-arm64-arm-64bit",
+    "arch": "arm64",
+    "python": "3.12.8"
+  },
+  "artifact": {
+    "git_head": "046fac121b0f1290fbbe304595b382bf084bfa07",
+    "package": "0.1.0-alpha.4",
+    "binary": "/Users/joe/trace-vault/target/release/trace-vault"
+  },
+  "vault": {
+    "path_redacted": "/tmp/tv-live-dogfood-*",
+    "present": true
+  },
+  "providers_ingested": {
+    "claude-code": {
+      "sources_processed": 669,
+      "errors": 0,
+      "observed": 120999,
+      "inserted": 120999,
+      "normalized": 114093,
+      "excluded": 0,
+      "quarantined": 0,
+      "failed": 0,
+      "unknown": 6906,
+      "previously_seen": 0
+    },
+    "pi": {
+      "sources_processed": 39,
+      "errors": 0,
+      "observed": 2912,
+      "inserted": 2912,
+      "normalized": 2912,
+      "excluded": 0,
+      "quarantined": 0,
+      "failed": 0,
+      "unknown": 0,
+      "previously_seen": 0
+    },
+    "grok": {
+      "sources_processed": 8,
+      "errors": 0,
+      "observed": 8092,
+      "inserted": 8092,
+      "normalized": 8092,
+      "excluded": 0,
+      "quarantined": 0,
+      "failed": 0,
+      "unknown": 0,
+      "previously_seen": 0
+    },
+    "opencode": {
+      "sources_processed": 1,
+      "errors": 0,
+      "observed": 213483,
+      "inserted": 213483,
+      "normalized": 213483,
+      "excluded": 0,
+      "quarantined": 0,
+      "failed": 0,
+      "unknown": 0,
+      "previously_seen": 0
+    }
+  },
+  "verify": {
+    "ok": false,
+    "raw_count": 345486,
+    "integrity_check_ok": true,
+    "raw_hash_mismatches": 0,
+    "foreign_key_violations": 0,
+    "blob_missing": 0,
+    "blob_hash_mismatches": 0,
+    "fts_orphan_rows": 0,
+    "search_docs_missing_fts": 0,
+    "tool_half_orphans": 1,
+    "jsonl_range_issues": 0,
+    "sqlite_hwm_issues": 2,
+    "parse_state_counts": null,
+    "event_count": null,
+    "session_count": null,
+    "wall_seconds_approx": 922,
+    "notes": [
+      "integrity: using quick_check (page_count=1650521; set TRACE_VAULT_FULL_INTEGRITY=1 for full integrity_check)",
+      "sqlite_hwm source=src_ac64d62b4d1795fe020afa1b6d498495 table=message: missing middle rowids (have 33746 of hwm=33750)",
+      "sqlite_hwm source=src_ac64d62b4d1795fe020afa1b6d498495 table=part: missing middle rowids (have 172060 of hwm=172065)",
+      "sqlite_hwm_issues=2",
+      "incompleteness: tool_half_orphans=1 (open tool call/result pair \u2014 not structural corruption)"
+    ]
+  },
+  "limitations": [
+    "Sustained 21-day / 500-run soak not completed in this checkpoint (single-machine multi-provider ingest + one full verify).",
+    "OpenCode HWM density: verify reports 2 sqlite_hwm_issues (missing middle rowids) \u2014 treated as hard integrity findings, not silent success.",
+    "Full TRACE_VAULT_FULL_INTEGRITY=1 not re-run (quick_check used for multi-GB DB).",
+    "Package remains 0.1.0-alpha; not public RC.",
+    "Providers without local stores (e.g. StarTrace journals) not live-ingested."
+  ],
+  "privacy": "no raw payloads, no session text, no paths under home except redacted patterns",
+  "vault_counts": {
+    "sources": 717,
+    "raw_records": 345486,
+    "schema_user_version": 4,
+    "contract_version": "0.3.1"
+  },
+  "acceptance_snapshot": {
+    "native_source_mutation": "none observed (adapters read-only / snapshot)",
+    "unexplained_raw_gap": "none in rehash (raw_hash_mismatches=0); HWM density gaps explained in notes",
+    "privacy_canary": "verify/support paths do not emit raw payloads by default",
+    "critical_unresolved": "OpenCode HWM density hard-fails remain operator-visible"
+  }
+}
