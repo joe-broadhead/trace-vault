@@ -52,3 +52,29 @@ This re-audit **REJECTS private RC nomination** of `cd7009ce…` until the P0 re
 ## Remediation commits after this document
 
 Subsequent `main` commits reference this file and the P0 ids above. Until those land and a new review accepts a frozen tip, **do not** treat `verify.ok` as a complete integrity certificate, and **do not** dogfood irreplaceable live histories as sole archive.
+
+### Implementation progress (post-`f9382a4`)
+
+| # | Status |
+|---|--------|
+| 1 Native SQLite row-key manifests | **Done** — `sqlite_native_rowid_sets` in observation manifest; verify uses native sets |
+| 2 Middle-row hard fail without proof | **Done** — hard fail unless native set proves absence |
+| 3 Mutable row capture | **Partial** — full HWM sample to 100k; denser strides; event/session upsert on change |
+| 4 JSONL full prefix commitment | **Done** — `v3` chunked Merkle over entire prefix |
+| 5 Full reproject on restore | **Partial** — expanded payload/native equality + invalid payload hard fail; full adapter reproject still open |
+| 6 StarTrace meta exact | **Done** (prior commit) |
+| 7 GC outbox | **Done** (prior commit) |
+| 8 Codex session id | **Done** (prior commit) |
+| 9 Mutable canonical versions | **Partial** — event/session upsert; other graphs still insert-or-ignore |
+| 10 Mandatory native manifests | **Done** — missing advanced-cursor manifests hard-fail |
+| 11 Force-rescan lifts excluded | **Done** |
+| 12 Tombstone filter consistency | **Partial** — usage + file_effects join raw exclude |
+| 13 Complete typed native rows | **Open** (adapter payload completeness) |
+| 14 Usage epochs | **Open** |
+| 15 Backup manifests / encrypted backup | **Partial** — sqlite sha256 + encryption flag manifest on backup_to |
+| 16 Full-integrity restore | **Done** — restore forces `TRACE_VAULT_FULL_INTEGRITY=1` |
+| 17 Upstream StarTrace fixtures | **Open** |
+| 18 Fixture accounting exact floor | **Done** — 100% inventory min |
+| 19 MSRV 1.85 CI | **Done** — `msrv` job |
+| 20 Hard gates soak/sign/repro | **Partial** — fixture/soak already in CI; more packaging gates open |
+| 21–24 Soak / protected main / human review / Joseph | **Human/calendar** — not pure code |

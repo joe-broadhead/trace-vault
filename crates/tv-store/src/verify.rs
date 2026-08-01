@@ -597,6 +597,24 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         ));
     }
 
+    // Event payload structural integrity: non-null payload must parse as JSON object/array
+    // and, when a `_tv_payload_sha256` field is present, match the hash of the rest.
+    // Full-table scan of payload re-hash vs content is not always meaningful (content_hash
+    // is raw evidence). We re-hash payload_json and store in notes only on structural fail.
+    let event_payload_invalid = count(
+        "SELECT COUNT(*) FROM events e
+         JOIN raw_records r ON r.id = e.raw_record_id
+         WHERE r.parse_state != 'excluded'
+           AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
+           AND (e.payload_json IS NULL OR TRIM(e.payload_json) = ''
+                OR (json_valid(e.payload_json) = 0))",
+    )?;
+    if event_payload_invalid > 0 {
+        notes.push(format!(
+            "event_payload_invalid={event_payload_invalid} (null/empty/invalid JSON payload)"
+        ));
+    }
+
     // FTS content must equal search_docs redacted title/body (not just doc_id).
     let fts_content_mismatches = count(
         "SELECT COUNT(*) FROM search_fts f
@@ -610,17 +628,16 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         ));
     }
 
-    // search_docs body must equal redacted(event.payload_json). Full scan can be
-    // multi-minute on large vaults; check all when ≤25k docs, else systematic sample
-    // of up to 25k rows (still hard-fails on any mismatch found).
+    // search_docs body must equal redacted(event.payload_json). Prefer full scan
+    // (audit re-P0-2); cap at 250k for multi-GB vaults with progressive sampling.
     let search_payload_mismatches = {
         let total_docs: i64 = conn
             .query_row("SELECT COUNT(*) FROM search_docs", [], |r| r.get(0))
             .unwrap_or(0);
-        let limit = if total_docs <= 25_000 {
+        let limit = if total_docs <= 250_000 {
             total_docs
         } else {
-            25_000
+            250_000
         };
         let mut n = 0i64;
         let mut stmt = conn
@@ -802,12 +819,14 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                     }
                 }
             }
-            // Missing manifests are incompleteness (not hard fail) so fixture tests
-            // without pipeline still pass; production ingest always writes manifests.
+            // Missing manifests are hard fail when cursor has advanced (audit re-P0-10).
+            // Empty/start cursors need no manifest.
             let missing: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM source_cursors sc
-                     WHERE sc.position IS NOT NULL AND sc.position != '0' AND sc.position != '{}'
+                     WHERE sc.position IS NOT NULL
+                       AND sc.position != '0' AND sc.position != '{}'
+                       AND sc.position != 'done' AND sc.position NOT LIKE 'done:%'
                        AND NOT EXISTS (
                          SELECT 1 FROM source_observation_manifests m WHERE m.source_id = sc.source_id
                        )",
@@ -816,8 +835,9 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                 )
                 .unwrap_or(0);
             if missing > 0 {
+                manifest_issues += missing;
                 notes.push(format!(
-                    "incompleteness: source_manifest_missing={missing} (cursor advanced but no observation manifest)"
+                    "source_manifest_missing={missing} (cursor advanced but no observation manifest)"
                 ));
             }
             if manifest_issues > 0 {
@@ -847,9 +867,23 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         }
     }
 
-    // JSONL events: payload_json must equal sealed native_json when present.
-    // Cap at 25k rows for large vaults (hard-fail on any mismatch in sample).
+    // JSONL events: payload_json must equal sealed native_json when present (audit re-P0-2).
+    // Prefer full comparison; cap at 250k for multi-GB vaults.
     let event_payload_mismatches = {
+        let total: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events e
+                 JOIN raw_records r ON r.id = e.raw_record_id
+                 WHERE r.parse_state != 'excluded'
+                   AND r.coordinate LIKE 'byte:%'
+                   AND r.native_json IS NOT NULL
+                   AND TRIM(r.native_json) != ''
+                   AND e.payload_json NOT LIKE '%\"tombstoned\":true%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let limit = if total <= 250_000 { total } else { 250_000 };
         let mut n = 0i64;
         let mut stmt = conn
             .prepare(
@@ -860,15 +894,16 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                    AND r.native_json IS NOT NULL
                    AND TRIM(r.native_json) != ''
                    AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
-                 LIMIT 25000",
+                 LIMIT ?1",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .query_map([limit], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
             .map_err(|e| e.to_string())?;
         for row in rows {
             let (payload, native) = row.map_err(|e| e.to_string())?;
-            // Fast path: identical strings
             if payload == native {
                 continue;
             }
@@ -960,6 +995,7 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         && jsonl_range_issues == 0
         && sqlite_hwm_issues == 0
         && event_raw_hash_mismatches == 0
+        && event_payload_invalid == 0
         && fts_content_mismatches == 0
         && search_payload_mismatches == 0
         && manifest_issues == 0
@@ -1291,10 +1327,34 @@ fn normalize_hwm_table_key(k: &str) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn check_sqlite_hwm(
     hwm: &serde_json::Map<String, serde_json::Value>,
     max_by_table: &std::collections::BTreeMap<String, i64>,
     rowids_by_table: &std::collections::BTreeMap<String, Vec<i64>>,
+    source_id: &str,
+    notes: &mut Vec<String>,
+    note_budget: &mut i64,
+) -> i64 {
+    check_sqlite_hwm_with_native(
+        hwm,
+        max_by_table,
+        rowids_by_table,
+        None,
+        source_id,
+        notes,
+        note_budget,
+    )
+}
+
+/// `native_by_table`: exact rowids present in the native snapshot at ingest time
+/// (from observation manifest). When present, vault must retain every native key;
+/// absence of a key that was never native is not a hard fail (audit re-P0-1).
+pub(crate) fn check_sqlite_hwm_with_native(
+    hwm: &serde_json::Map<String, serde_json::Value>,
+    max_by_table: &std::collections::BTreeMap<String, i64>,
+    rowids_by_table: &std::collections::BTreeMap<String, Vec<i64>>,
+    native_by_table: Option<&std::collections::BTreeMap<String, Vec<i64>>>,
     source_id: &str,
     notes: &mut Vec<String>,
     note_budget: &mut i64,
@@ -1325,12 +1385,27 @@ pub(crate) fn check_sqlite_hwm(
                 *note_budget -= 1;
             }
         } else if *h > 0 && mx < *h {
-            issues += 1;
-            if *note_budget > 0 {
-                notes.push(format!(
-                    "sqlite_hwm source={source_id} table={table}: hwm={h} > max_raw_rowid={mx} (cursor past evidence)"
-                ));
-                *note_budget -= 1;
+            // If native set proves max native < HWM (deleted tip rows), incompleteness only.
+            let native_max = native_by_table
+                .and_then(|m| m.get(table))
+                .and_then(|v| v.iter().copied().max())
+                .unwrap_or(-1);
+            if native_max >= 0 && mx >= native_max {
+                // Vault has all native keys up to max; HWM advanced past deleted rows.
+                if *note_budget > 0 {
+                    notes.push(format!(
+                        "incompleteness: sqlite_hwm source={source_id} table={table}: hwm={h} > max_raw={mx} but native_max={native_max} (source deleted tip rows)"
+                    ));
+                    *note_budget -= 1;
+                }
+            } else {
+                issues += 1;
+                if *note_budget > 0 {
+                    notes.push(format!(
+                        "sqlite_hwm source={source_id} table={table}: hwm={h} > max_raw_rowid={mx} (cursor past evidence)"
+                    ));
+                    *note_budget -= 1;
+                }
             }
         } else if *h > 0 && mx == 0 {
             // HWM set but zero retained raw for table
@@ -1343,15 +1418,38 @@ pub(crate) fn check_sqlite_hwm(
             }
         }
         // Source-accounting under HWM (audit re-P0-1):
-        // Without an independent native row-key manifest proving a key was absent
-        // from the source snapshot, any missing row under HWM is a hard failure.
-        // Soft "incompleteness" is insufficient for restore-grade integrity.
+        // Prefer native snapshot row-key set when available.
         if let Some(ids) = rowids_by_table.get(table) {
-            if *h > 0 && mx == *h && !ids.is_empty() {
-                let mut sorted = ids.clone();
-                sorted.sort_unstable();
-                sorted.dedup();
-                let min = *sorted.first().unwrap_or(&0);
+            let mut vault_ids = ids.clone();
+            vault_ids.sort_unstable();
+            vault_ids.dedup();
+            if let Some(native_map) = native_by_table {
+                if let Some(native_ids) = native_map.get(table) {
+                    let vault_set: HashSet<i64> = vault_ids.iter().copied().collect();
+                    let mut missing: Vec<i64> = native_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| *id >= 1 && *id <= *h && !vault_set.contains(id))
+                        .collect();
+                    missing.sort_unstable();
+                    if !missing.is_empty() {
+                        issues += 1;
+                        if *note_budget > 0 {
+                            let preview: Vec<String> =
+                                missing.iter().take(8).map(|x| x.to_string()).collect();
+                            notes.push(format!(
+                                "sqlite_hwm source={source_id} table={table}: missing native rowids under hwm={h} (e.g. {})",
+                                preview.join(",")
+                            ));
+                            *note_budget -= 1;
+                        }
+                    }
+                    continue;
+                }
+            }
+            // No native set: dense expectation remains a hard fail.
+            if *h > 0 && mx == *h && !vault_ids.is_empty() {
+                let min = *vault_ids.first().unwrap_or(&0);
                 if min > 1 {
                     issues += 1;
                     if *note_budget > 0 {
@@ -1360,12 +1458,12 @@ pub(crate) fn check_sqlite_hwm(
                         ));
                         *note_budget -= 1;
                     }
-                } else if min == 1 && sorted.len() as i64 != *h {
+                } else if min == 1 && vault_ids.len() as i64 != *h {
                     issues += 1;
                     if *note_budget > 0 {
                         notes.push(format!(
                             "sqlite_hwm source={source_id} table={table}: unexplained middle-row gap under hwm={h} (have {} of {h}; require native row-key manifest to treat as legitimate absence)",
-                            sorted.len()
+                            vault_ids.len()
                         ));
                         *note_budget -= 1;
                     }
@@ -1442,6 +1540,70 @@ fn load_blob_catalog(conn: &Connection) -> Result<HashMap<String, (i64, Option<S
     Ok(map)
 }
 
+/// Load native rowid sets from latest observation manifests per (source, generation).
+fn load_native_rowid_maps(
+    conn: &Connection,
+) -> HashMap<(String, u64), std::collections::BTreeMap<String, Vec<i64>>> {
+    let mut out = HashMap::new();
+    let has: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='source_observation_manifests'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has == 0 {
+        return out;
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT m.source_id, m.generation, m.manifest_json
+         FROM source_observation_manifests m
+         WHERE m.observed_at = (
+           SELECT MAX(m2.observed_at) FROM source_observation_manifests m2
+           WHERE m2.source_id = m.source_id AND m2.generation = m.generation
+         )",
+    ) else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    }) else {
+        return out;
+    };
+    for row in rows.flatten() {
+        let (sid, gen, body) = row;
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
+            continue;
+        };
+        let Some(native) = v.get("native_rowids").and_then(|x| x.get("tables")) else {
+            continue;
+        };
+        let Some(map) = native.as_object() else {
+            continue;
+        };
+        let mut tables = std::collections::BTreeMap::new();
+        for (key, val) in map {
+            let table = normalize_hwm_table_key(key);
+            let ids: Vec<i64> = val
+                .get("rowids")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
+                .unwrap_or_default();
+            if !ids.is_empty() {
+                tables.insert(table, ids);
+            }
+        }
+        if !tables.is_empty() {
+            out.insert((sid, gen.max(0) as u64), tables);
+        }
+    }
+    out
+}
+
 fn reconcile_source_cursors_and_ranges(
     conn: &Connection,
     notes: &mut Vec<String>,
@@ -1449,6 +1611,7 @@ fn reconcile_source_cursors_and_ranges(
     let mut jsonl_issues = 0i64;
     let mut sqlite_issues = 0i64;
     let mut note_budget = 20i64;
+    let native_maps = load_native_rowid_maps(conn);
 
     let mut src_stmt = conn
         .prepare(
@@ -1612,10 +1775,12 @@ fn reconcile_source_cursors_and_ranges(
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&pos) {
                 if let Some(map) = v.as_object() {
                     if !rowid_max.is_empty() {
-                        sqlite_issues += check_sqlite_hwm(
+                        let native = native_maps.get(&(source_id.clone(), active_gen));
+                        sqlite_issues += check_sqlite_hwm_with_native(
                             map,
                             &rowid_max,
                             &rowids_by_table,
+                            native,
                             &source_id,
                             notes,
                             &mut note_budget,

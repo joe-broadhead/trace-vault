@@ -125,9 +125,17 @@ impl JsonlReader {
     }
 }
 
-/// Multi-window digest of the consumed prefix for append-only proof (audit re-P0-3).
-/// Samples deterministic 256-byte windows at 0%, 25%, 50%, 75%, and at the cursor
-/// boundary; concatenates their hashes. Empty if pos=0.
+/// Chunk size for full consumed-prefix commitment (audit re-P0-4).
+/// Entire prefix `[0, cursor_pos)` is hashed as consecutive chunks — not samples.
+pub const PREFIX_CHUNK_BYTES: u64 = 65_536;
+
+/// Cryptographic commitment over the entire consumed JSONL prefix.
+///
+/// Format: `v3:{cursor_pos}:{n_chunks}:{root_hex}` where `root_hex` is
+/// SHA-256 of `chunk0_hash || chunk1_hash || …` (each chunk SHA-256 of raw bytes).
+/// Empty string if `cursor_pos == 0`.
+///
+/// Any rewrite in the consumed range changes a chunk hash and thus the root.
 pub fn cursor_boundary_digest(path: &Path, cursor_pos: u64) -> Result<String, JsonlError> {
     if cursor_pos == 0 {
         return Ok(String::new());
@@ -140,8 +148,54 @@ pub fn cursor_boundary_digest(path: &Path, cursor_pos: u64) -> Result<String, Js
             "file shorter than cursor",
         )));
     }
+    f.seek(SeekFrom::Start(0))?;
+    let mut remaining = cursor_pos;
+    let mut chunk_hashes: Vec<u8> = Vec::new();
+    let mut n_chunks = 0u64;
+    let mut buf = vec![0u8; PREFIX_CHUNK_BYTES as usize];
+    while remaining > 0 {
+        let want = remaining.min(PREFIX_CHUNK_BYTES) as usize;
+        let mut got = 0usize;
+        while got < want {
+            match f.read(&mut buf[got..want]) {
+                Ok(0) => {
+                    return Err(JsonlError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "short read building prefix commitment",
+                    )));
+                }
+                Ok(n) => got += n,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let h = ContentHash::sha256_bytes(&buf[..got]);
+        // Fold hex into binary via hash of hex for stable length; use raw hex bytes.
+        chunk_hashes.extend_from_slice(h.hex.as_bytes());
+        n_chunks += 1;
+        remaining -= got as u64;
+    }
+    let root = ContentHash::sha256_bytes(&chunk_hashes);
+    Ok(format!("v3:{cursor_pos}:{n_chunks}:{}", root.hex))
+}
+
+/// Legacy multi-window digest (pre-v3). Kept for reading old cursor fingerprints
+/// during one transition cycle; new commits always write v3.
+pub fn cursor_boundary_digest_v2_sample(
+    path: &Path,
+    cursor_pos: u64,
+) -> Result<String, JsonlError> {
+    if cursor_pos == 0 {
+        return Ok(String::new());
+    }
+    let mut f = File::open(path)?;
+    let meta = f.metadata()?;
+    if meta.len() < cursor_pos {
+        return Err(JsonlError::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "file shorter than cursor",
+        )));
+    }
     let window = 256u64.min(cursor_pos);
-    // Offsets: start of windows within [0, cursor_pos).
     let mut offsets = vec![0u64];
     if cursor_pos > window {
         offsets.push(cursor_pos / 4);
@@ -151,7 +205,6 @@ pub fn cursor_boundary_digest(path: &Path, cursor_pos: u64) -> Result<String, Js
     }
     offsets.sort_unstable();
     offsets.dedup();
-    // Clamp so each window ends at or before cursor_pos.
     let mut parts = Vec::new();
     for off in offsets {
         let start = off.min(cursor_pos.saturating_sub(window));
@@ -290,5 +343,26 @@ mod tests {
         let b = r.next_record().unwrap().unwrap();
         assert_eq!(b.json.unwrap()["id"], 2);
         assert!(r.next_record().unwrap().is_none());
+    }
+
+    #[test]
+    fn prefix_commitment_changes_when_middle_rewritten() {
+        let mut f = NamedTempFile::new().unwrap();
+        // Build a multi-chunk prefix with deterministic content.
+        let chunk = vec![b'A'; PREFIX_CHUNK_BYTES as usize];
+        f.write_all(&chunk).unwrap();
+        f.write_all(&chunk).unwrap();
+        f.write_all(b"{\"tail\":1}\n").unwrap();
+        f.flush().unwrap();
+        let pos = f.as_file().metadata().unwrap().len();
+        let d1 = cursor_boundary_digest(f.path(), pos).unwrap();
+        assert!(d1.starts_with("v3:"), "{d1}");
+        // Rewrite middle of first chunk only.
+        use std::io::{Seek, SeekFrom};
+        f.as_file_mut().seek(SeekFrom::Start(100)).unwrap();
+        f.write_all(b"Z").unwrap();
+        f.flush().unwrap();
+        let d2 = cursor_boundary_digest(f.path(), pos).unwrap();
+        assert_ne!(d1, d2, "middle rewrite must change prefix commitment");
     }
 }

@@ -512,8 +512,14 @@ impl Vault {
             )
             .into_string();
             if force_rescan {
+                // Lift tombstone and restore excluded raw for re-observation (audit re-P0-11).
                 let _ = tx.execute(
                     "DELETE FROM tombstones WHERE entity_kind='raw_record' AND entity_id=?1",
+                    params![raw_id],
+                );
+                let _ = tx.execute(
+                    "UPDATE raw_records SET parse_state='normalized', parse_reason=NULL
+                     WHERE id=?1 AND parse_state IN ('excluded','tombstoned')",
                     params![raw_id],
                 );
                 continue;
@@ -545,10 +551,22 @@ impl Vault {
             }
             match &em.entity {
                 tv_domain::canonical::CanonicalEntity::Session(s) => {
+                    let meta_s = serde_json::to_string(&s.metadata).unwrap();
                     tx.execute(
-                        "INSERT OR IGNORE INTO sessions(id, provider, native_session_id, parent_session_id,
+                        "INSERT INTO sessions(id, provider, native_session_id, parent_session_id,
                          started_at, ended_at, metadata_json, raw_record_id)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                         ON CONFLICT(id) DO UPDATE SET
+                           provider=excluded.provider,
+                           native_session_id=COALESCE(excluded.native_session_id, sessions.native_session_id),
+                           parent_session_id=COALESCE(excluded.parent_session_id, sessions.parent_session_id),
+                           started_at=COALESCE(excluded.started_at, sessions.started_at),
+                           ended_at=COALESCE(excluded.ended_at, sessions.ended_at),
+                           metadata_json=CASE
+                             WHEN sessions.metadata_json LIKE '%\"tombstoned\":true%'
+                               THEN sessions.metadata_json
+                             ELSE excluded.metadata_json END,
+                           raw_record_id=COALESCE(sessions.raw_record_id, excluded.raw_record_id)",
                         params![
                             s.id,
                             s.provider,
@@ -556,16 +574,36 @@ impl Vault {
                             s.parent_session_id,
                             s.started_at,
                             s.ended_at,
-                            serde_json::to_string(&s.metadata).unwrap(),
+                            meta_s,
                             em.raw_record_id
                         ],
                     )?;
                 }
                 tv_domain::canonical::CanonicalEntity::Event(e) => {
+                    // Upsert when content changes so mutable SQLite re-ingest refreshes
+                    // the searchable projection (audit re-P0-3 / re-P0-9).
+                    let payload_s = serde_json::to_string(&e.payload).unwrap();
                     tx.execute(
-                        "INSERT OR IGNORE INTO events(id, session_id, sequence, event_type, native_type,
+                        "INSERT INTO events(id, session_id, sequence, event_type, native_type,
                          occurred_at, content_hash_algo, content_hash_hex, payload_json, parent_event_id, raw_record_id)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                         ON CONFLICT(id) DO UPDATE SET
+                           session_id=excluded.session_id,
+                           sequence=COALESCE(excluded.sequence, events.sequence),
+                           event_type=excluded.event_type,
+                           native_type=COALESCE(excluded.native_type, events.native_type),
+                           occurred_at=COALESCE(excluded.occurred_at, events.occurred_at),
+                           content_hash_algo=excluded.content_hash_algo,
+                           content_hash_hex=excluded.content_hash_hex,
+                           payload_json=excluded.payload_json,
+                           parent_event_id=COALESCE(excluded.parent_event_id, events.parent_event_id),
+                           raw_record_id=CASE
+                             WHEN events.raw_record_id IS NULL OR events.raw_record_id=''
+                               THEN excluded.raw_record_id
+                             ELSE events.raw_record_id END
+                         WHERE events.content_hash_hex IS NULL
+                            OR events.content_hash_hex != excluded.content_hash_hex
+                            OR events.payload_json != excluded.payload_json",
                         params![
                             e.id,
                             e.session_id,
@@ -575,7 +613,7 @@ impl Vault {
                             e.occurred_at,
                             "sha256",
                             e.content_hash.hex,
-                            serde_json::to_string(&e.payload).unwrap(),
+                            payload_s,
                             e.parent_event_id,
                             em.raw_record_id
                         ],
@@ -772,6 +810,64 @@ impl Vault {
         )?;
 
         tx.commit()?;
+
+        // Ensure a minimal observation manifest exists whenever the cursor leaves
+        // start (audit re-P0-10). Pipeline replaces with a full native-derived
+        // manifest after the source finishes.
+        let advanced = cursor_after.position != "0"
+            && cursor_after.position != "{}"
+            && !cursor_after.position.is_empty()
+            && cursor_after.position != "done"
+            && !cursor_after.position.starts_with("done:");
+        if advanced {
+            let gen = cursor_after.generation.max(1);
+            let has: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='source_observation_manifests'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let missing = if has == 0 {
+                true
+            } else {
+                let n: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM source_observation_manifests
+                         WHERE source_id=?1 AND generation=?2",
+                        params![source_id, gen as i64],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                n == 0
+            };
+            if missing {
+                let raw_count: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM raw_records WHERE source_id=?1",
+                        [source_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let _ = self.record_source_observation_manifest(
+                    source_id,
+                    gen,
+                    "provisional",
+                    &serde_json::json!({
+                        "kind": "provisional",
+                        "generation": gen,
+                        "raw_count": raw_count,
+                        "provisional": true,
+                        "coordinates_truncated": true,
+                        "note": "auto-stub after batch commit; pipeline replaces with native-derived manifest"
+                    }),
+                );
+            }
+        }
+
         Ok(stats)
     }
 

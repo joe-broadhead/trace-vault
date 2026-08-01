@@ -110,6 +110,20 @@ fn open_tool_half_is_incompleteness_not_verify_or_restore_failure() {
         1024,
     )
     .unwrap();
+    // Production pipeline always writes an observation manifest; unit tests must too
+    // (audit re-P0-10: missing manifest is a hard fail when cursor advanced).
+    // raw_count omitted so gen-scoped count floor is not applied (test coords lack :gN).
+    v.record_source_observation_manifest(
+        &src_obj.id,
+        1,
+        "jsonl",
+        &serde_json::json!({
+            "kind": "jsonl",
+            "generation": 1,
+            "coordinates_truncated": true
+        }),
+    )
+    .unwrap();
 
     let raw_id: String = v
         .conn()

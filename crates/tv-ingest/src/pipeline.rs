@@ -230,19 +230,26 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                             reset = true;
                         }
                     }
-                    // JSONL append-only: multi-window consumed-prefix digest (P0-3).
+                    // JSONL append-only: full consumed-prefix commitment (audit re-P0-4).
+                    // v3 root covers every byte in [0, cursor); mismatch → generation reset.
+                    // Legacy non-v3 cb tags force one-time reset to rebind to v3.
                     if !reset && matches!(src.kind, SourceKind::JsonlFile) {
                         if let Some(prev_cb) = extract_tag(&prev_fp_full, "cb") {
                             let pos: u64 = cursor.position.parse().unwrap_or(0);
                             if pos > 0 {
-                                match crate::jsonl::cursor_boundary_digest(&src.path, pos) {
-                                    Ok(now_cb) if !now_cb.is_empty() && now_cb != prev_cb => {
-                                        reset = true;
+                                if !prev_cb.starts_with("v3:") {
+                                    // Upgrade path: rebind to full prefix commitment.
+                                    reset = true;
+                                } else {
+                                    match crate::jsonl::cursor_boundary_digest(&src.path, pos) {
+                                        Ok(now_cb) if !now_cb.is_empty() && now_cb != prev_cb => {
+                                            reset = true;
+                                        }
+                                        Err(_) => {
+                                            reset = true;
+                                        }
+                                        _ => {}
                                     }
-                                    Err(_) => {
-                                        reset = true;
-                                    }
-                                    _ => {}
                                 }
                             }
                         }

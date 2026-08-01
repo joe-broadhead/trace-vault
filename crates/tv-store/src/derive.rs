@@ -450,14 +450,17 @@ impl Vault {
         let mut stmt = c.prepare(
             "SELECT e.id, e.session_id, e.payload_json, e.raw_record_id, s.provider
              FROM events e
+             JOIN raw_records r ON r.id = e.raw_record_id
              LEFT JOIN sessions s ON s.id = e.session_id
-             WHERE e.payload_json LIKE '%inputTokens%'
+             WHERE r.parse_state != 'excluded'
+               AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
+               AND (e.payload_json LIKE '%inputTokens%'
                 OR e.payload_json LIKE '%input_tokens%'
                 OR e.payload_json LIKE '%\"tokens\"%'
                 OR e.payload_json LIKE '%\"usage\"%'
                 OR e.payload_json LIKE '%prompt_tokens%'
                 OR e.payload_json LIKE '%costUsdTicks%'
-                OR e.native_type LIKE '%Usage%'",
+                OR e.native_type LIKE '%Usage%')",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -602,9 +605,14 @@ impl Vault {
 
     fn derive_file_effects(&self) -> Result<u64, crate::vault::StoreError> {
         let c = self.conn();
+        // Skip tombstoned/excluded raw (audit re-P0-12).
         let mut stmt = c.prepare(
-            "SELECT id, session_id, payload_json, raw_record_id FROM events
-             WHERE payload_json LIKE '%\"path\"%' OR payload_json LIKE '%patch%' OR native_type LIKE '%File%' OR event_type='file_effect'",
+            "SELECT e.id, e.session_id, e.payload_json, e.raw_record_id FROM events e
+             JOIN raw_records r ON r.id = e.raw_record_id
+             WHERE r.parse_state != 'excluded'
+               AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
+               AND (e.payload_json LIKE '%\"path\"%' OR e.payload_json LIKE '%patch%'
+                    OR e.native_type LIKE '%File%' OR e.event_type='file_effect')",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((

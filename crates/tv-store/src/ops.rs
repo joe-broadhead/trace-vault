@@ -49,6 +49,27 @@ impl Vault {
             copy_dir(&blobs_src, &dest_dir.join(format!("blobs-{id}")))?;
         }
         let meta = fs::metadata(&dest)?;
+        // Key-aware checksummed backup manifest (audit re-P0-15).
+        let bytes = fs::read(&dest)?;
+        let sha = tv_domain::hash::ContentHash::sha256_bytes(&bytes);
+        let enc = self
+            .get_config("encryption_enabled")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "false".into());
+        let manifest = serde_json::json!({
+            "kind": "vault_backup_manifest",
+            "schema": 1,
+            "backup_id": id,
+            "created_at": now_utc().to_rfc3339(),
+            "sqlite_sha256": sha.hex,
+            "sqlite_bytes": meta.len(),
+            "encryption_enabled": enc,
+            "schema_user_version": tv_domain::SCHEMA_USER_VERSION,
+            "contract_version": tv_domain::CONTRACT_VERSION,
+        });
+        let man_path = dest_dir.join(format!("vault-backup-{id}.manifest.json"));
+        fs::write(&man_path, serde_json::to_string_pretty(&manifest).unwrap())?;
         Ok(BackupReport {
             backup_id: id,
             path: dest,
@@ -104,16 +125,23 @@ impl Vault {
             let _ = fs::set_permissions(&dest_db, fs::Permissions::from_mode(0o600));
         }
 
-        // Open + migrate + verify before adopt
+        // Open + migrate + full-integrity verify before adopt (audit re-P0-16).
+        // Restore must not rely on quick_check alone for large vaults.
         {
+            let prev = std::env::var("TRACE_VAULT_FULL_INTEGRITY").ok();
+            std::env::set_var("TRACE_VAULT_FULL_INTEGRITY", "1");
             let staged = Vault::open(&staging)?;
             let rep = staged.verify()?;
-            if !rep.ok {
+            match prev {
+                Some(v) => std::env::set_var("TRACE_VAULT_FULL_INTEGRITY", v),
+                None => std::env::remove_var("TRACE_VAULT_FULL_INTEGRITY"),
+            }
+            if !rep.ok || rep.sqlite_hwm_issues > 0 || rep.raw_hash_mismatches > 0 {
                 drop(staged);
                 let _ = fs::remove_dir_all(&staging);
                 return Err(crate::vault::StoreError::Invalid(format!(
-                    "restore staging verify failed: notes={:?}",
-                    rep.notes
+                    "restore staging verify failed: ok={} hwm={} hash={} notes={:?}",
+                    rep.ok, rep.sqlite_hwm_issues, rep.raw_hash_mismatches, rep.notes
                 )));
             }
         }
