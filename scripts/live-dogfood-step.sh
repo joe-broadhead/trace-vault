@@ -58,11 +58,11 @@ ROOT_ARGS=()
 for r in $ROOTS_RAW; do
   ROOT_ARGS+=(--root "$r")
 done
-PROV_ARGS=()
+INGEST_ARGS=("${ROOT_ARGS[@]}")
 if [[ -n "${TV_PROVIDERS:-}" ]]; then
   # shellcheck disable=SC2206
   for p in $TV_PROVIDERS; do
-    PROV_ARGS+=(--provider "$p")
+    INGEST_ARGS+=(--provider "$p")
   done
 fi
 
@@ -71,7 +71,7 @@ start_s=$(date +%s)
 
 ingest_rc=0
 set +e
-"$BIN" --json --vault "$VAULT" ingest "${ROOT_ARGS[@]}" "${PROV_ARGS[@]}" \
+"$BIN" --json --vault "$VAULT" ingest "${INGEST_ARGS[@]}" \
   >"$STATE_DIR/last-ingest.json" 2>"$STATE_DIR/last-ingest.err"
 ingest_rc=$?
 set -e

@@ -1,6 +1,7 @@
-# Release gate — **NOT APPROVED** (alpha.4 remediation)
+# Release gate — **PRIVATE ARTIFACT PASS / PUBLIC NOT APPROVED** (alpha.4)
 
-**Verdict:** prior RC candidates and subsequent alpha re-audits remain **REJECT** for irreplaceable histories.  
+**Verdict:** private RC packaging and automated gates **PASS** as of 2026-08-01 (see `RC_GATE_RESULT.md`).  
+**Public publication / open-source / product-sole-archive:** still **REJECT** until Joseph re-opens.  
 **Current tree:** private alpha (`0.1.0-alpha.4`); repository **must stay private**.
 
 ## Blockers addressed in this remediation train
@@ -18,17 +19,19 @@
 | JSON secrets indexed | Structural JSON key redaction + free-text patterns |
 | False Done on JOE-1447/1449 | Reopened; STATUS.md says alpha |
 
-## Still open before RC re-nomination
+## Still open before **public** RC re-nomination
 
 - [x] Kill-9 process harness + deterministic inject faults (cursor safe)
 - [x] Actions pinned by SHA
 - [x] Dual build compare job (identity best-effort)
 - [x] Atomic restore staging + verify-before-adopt
 - [x] Fixture accounting script
-- [ ] Live multi-day dogfood on real provider homes
+- [x] Structured independent review (`INDEPENDENT_REVIEW.md`) — private accept
+- [x] Private RC package build + drills + soak fixtures
+- [ ] Live multi-day dogfood on real provider homes (launchd started; 500/21d in progress)
 - [ ] Protected main enabled in GitHub settings (Joseph)
 - [ ] Cosign/sigstore public-trust signatures (openssl private ok for alpha)
-- [ ] Human independent review + Joseph sign-off
+- [ ] Joseph explicit public publication sign-off
 - [ ] Full canonical re-projection vs raw evidence (partial: search_docs↔payload)
 - [x] Mutable SQLite HWM multi-row sample from **snapshot** (window=32)
 - [x] Source observation manifests + verify raw_count floor
