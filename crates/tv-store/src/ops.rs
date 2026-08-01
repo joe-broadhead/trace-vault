@@ -137,49 +137,70 @@ impl Vault {
     }
 
     pub fn gc(&self, dry_run: bool) -> Result<GcReport, crate::vault::StoreError> {
+        // Audit re-P0-5: never LIKE-scan or delete files before outbox commit.
+        // Liveness from parsed RawPayload::Blob refs; file removal via confined outbox.
+        let live = Self::live_blob_hashes(self.conn())?;
+        let candidates: Vec<(String, Option<String>)> = {
+            let mut stmt = self.conn().prepare("SELECT hash_hex, path FROM blobs")?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            mapped
+                .filter_map(|x| x.ok())
+                .filter(|(hex, _)| !live.contains(hex))
+                .collect()
+        };
         if dry_run {
-            let n: i64 = self.conn().query_row(
-                "SELECT COUNT(*) FROM blobs b
-                 WHERE NOT EXISTS (
-                   SELECT 1 FROM raw_records r WHERE r.payload_json LIKE '%' || b.hash_hex || '%'
-                 )",
-                [],
-                |r| r.get(0),
-            )?;
             return Ok(GcReport {
-                blobs_removed: n as u64,
+                blobs_removed: candidates.len() as u64,
                 dry_run: true,
             });
         }
-        // use blob store helper via re-open path
-        let removed = {
-            // inline simple GC using conn
-            let mut stmt = self.conn().prepare(
-                "SELECT hash_hex, path FROM blobs b
-                 WHERE NOT EXISTS (
-                   SELECT 1 FROM raw_records r WHERE r.payload_json LIKE '%' || b.hash_hex || '%'
-                 )",
-            )?;
-            let rows: Vec<(String, String)> = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .filter_map(|x| x.ok())
-                .collect();
-            let mut removed = 0u64;
-            for (hex, rel) in rows {
-                let path = self.root.join("blobs").join(&rel);
-                if path.exists() {
-                    let _ = fs::remove_file(path);
-                }
-                self.conn()
-                    .execute("DELETE FROM blobs WHERE hash_hex=?1", [&hex])?;
-                removed += 1;
+        let now = now_utc().to_rfc3339();
+        self.conn().execute_batch(
+            "CREATE TABLE IF NOT EXISTS blob_delete_outbox (
+                hash_hex TEXT PRIMARY KEY NOT NULL,
+                path TEXT,
+                state TEXT NOT NULL,
+                enqueued_at TEXT NOT NULL,
+                last_error TEXT
+             );",
+        )?;
+        {
+            let tx = self.conn().unchecked_transaction()?;
+            for (hex, rel) in &candidates {
+                tx.execute(
+                    "INSERT OR REPLACE INTO blob_delete_outbox(hash_hex, path, state, enqueued_at, last_error)
+                     VALUES (?1,?2,'pending_delete',?3,NULL)",
+                    rusqlite::params![hex, rel, now],
+                )?;
             }
-            removed
-        };
+            tx.commit()?;
+        }
+        // Post-commit drain (same state machine as provenance deletion).
+        let completed = self.drain_blob_delete_outbox()? as u64;
         Ok(GcReport {
-            blobs_removed: removed,
+            blobs_removed: completed,
             dry_run: false,
         })
+    }
+
+    /// Hashes referenced by sealed raw payloads (`RawPayload::Blob` only — not substring).
+    fn live_blob_hashes(
+        conn: &rusqlite::Connection,
+    ) -> Result<std::collections::HashSet<String>, crate::vault::StoreError> {
+        use tv_domain::raw::RawPayload;
+        let mut live = std::collections::HashSet::new();
+        let mut stmt =
+            conn.prepare("SELECT payload_json FROM raw_records WHERE payload_json IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let pj = row?;
+            if let Ok(RawPayload::Blob { hash, .. }) = serde_json::from_str::<RawPayload>(&pj) {
+                live.insert(hash.hex);
+            }
+        }
+        Ok(live)
     }
 
     /// Soft retention: mark old quarantined raw as excluded (does not delete evidence by default).

@@ -1,9 +1,10 @@
 # Release status (honest)
 
-**Status:** **alpha** — **not** a public-release candidate.  
+**Status:** **alpha** — **not** a public-release candidate; **not** a private RC for live/irreplaceable histories.  
 **Repository:** remains **private**. Do not publish.  
-**Linear (trace-vault open):** JOE-1428 soak (in progress), JOE-1449 public HOLD, epics JOE-1307 / JOE-1309 open until children close.  
-**Evidence:** `docs/release/SOAK_PROGRESS.md`, `RC_GATE_RESULT.md`, `INDEPENDENT_REVIEW.md`.
+**Re-audit 2026-08-02:** **REJECT** private RC nomination of `cd7009ce…` — see `REAUDIT_REJECT_2026-08-02.md`.  
+**Linear (trace-vault open):** JOE-1428 soak (in progress), JOE-1449 HOLD/REJECT until P0 train + re-review, epics JOE-1307 / JOE-1309 open until children close.  
+**Evidence:** `docs/release/SOAK_PROGRESS.md`, `RC_GATE_RESULT.md`, `INDEPENDENT_REVIEW.md`, `REAUDIT_REJECT_2026-08-02.md`.
 
 ## Why alpha (not RC)
 

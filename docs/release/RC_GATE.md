@@ -1,7 +1,7 @@
-# Release gate — **PRIVATE ARTIFACT PASS / PUBLIC NOT APPROVED** (alpha.4)
+# Release gate — **PRIVATE ENGINEERING ONLY** (alpha.4)
 
-**Verdict:** private RC packaging and automated gates **PASS** as of 2026-08-01 (see `RC_GATE_RESULT.md`).  
-**Public publication / open-source / product-sole-archive:** still **REJECT** until Joseph re-opens.  
+**Verdict (amended 2026-08-02):** mechanical packaging/fixture drills may pass; **private RC nomination of audited head `cd7009ce…` is REJECTED** for live/irreplaceable histories (see `REAUDIT_REJECT_2026-08-02.md`, `RC_GATE_RESULT.md`).  
+**Public publication / open-source / product-sole-archive:** **REJECT**.  
 **Current tree:** private alpha (`0.1.0-alpha.4`); repository **must stay private**.
 
 ## Blockers addressed in this remediation train

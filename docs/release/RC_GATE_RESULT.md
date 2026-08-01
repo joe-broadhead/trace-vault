@@ -1,10 +1,12 @@
-# Private RC gate result (JOE-1449) — 2026-08-01
+# Private RC gate result (JOE-1449) — 2026-08-01 / amended 2026-08-02
 
 ## Publication decision
 
 | Channel | Decision |
 |---------|----------|
-| Private local RC artifact | **PASS** (built, checksummed, openssl-signed) |
+| Packaging scripts + signed local tarball (fixture evidence) | **Mechanical PASS** (built, checksummed, openssl-signed) — *not* a product integrity certificate |
+| Private RC **nomination** of audited head `cd7009ce…` | **REJECTED** by static re-audit 2026-08-02 (`REAUDIT_REJECT_2026-08-02.md`) |
+| Live irreplaceable histories / sole archive | **REJECTED** |
 | GitHub public / crates / open-source | **NOT APPROVED** |
 | Product sole archive claim | **NOT APPROVED** |
 
@@ -46,5 +48,6 @@
 
 | Role | Decision |
 |------|----------|
-| Gate runner (agent) | Private artifact **PASS**; public **HOLD** |
-| Joseph Broadhead | _Required for any public publication_ |
+| Gate runner (agent) | Mechanical package build **PASS**; product RC nomination **superseded REJECT** (re-audit) |
+| Static re-audit 2026-08-02 | **REJECT** private RC of `cd7009ce…` for live/irreplaceable use |
+| Joseph Broadhead | _Required for any public publication and for accepting a future private RC_ |

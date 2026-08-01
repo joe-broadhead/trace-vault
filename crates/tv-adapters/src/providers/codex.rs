@@ -13,7 +13,8 @@ use tv_domain::source::SourceCursor;
 pub struct CodexAdapter;
 
 /// Resolve native session for a Codex rollout line.
-/// Uses stateful file session context after session_meta (audit re-P1).
+/// Uses stateful file session context after session_meta (audit re-P1 / re-P0-8).
+/// Never treat ordinary event/message `payload.id` as a session id.
 fn codex_native_session(
     v: &serde_json::Value,
     payload: &serde_json::Value,
@@ -29,13 +30,19 @@ fn codex_native_session(
                 return s.to_string();
             }
         }
+        if let Some(s) = payload.get("session_id").and_then(|x| x.as_str()) {
+            if !s.is_empty() {
+                remember_file_session(&sk, s);
+                return s.to_string();
+            }
+        }
     }
+    // Explicit session fields only — not /payload/id (message/tool ids).
     for path in [
         "/session_id",
         "/sessionId",
         "/payload/session_id",
         "/payload/sessionId",
-        "/payload/id",
     ] {
         if let Some(s) = v.pointer(path).and_then(|x| x.as_str()) {
             if !s.is_empty() && s != "default" {

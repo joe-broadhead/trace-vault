@@ -33,9 +33,9 @@
 |----|---------|----------|
 | S1 | Ingest does not advance cursors past failed batches | Pipeline + `cursor_atomicity` tests |
 | S2 | Provenance-scoped deletion + anti-resurrection + FTS strip | `delete_by_provenance*`, fault_injection tests |
-| S3 | Shared blob GC only when unreferenced; post-commit outbox | Blob outbox + verify pending note |
-| S4 | Multi-GB verify finishes with quick_check + set-diff FTS | Live ~15m verify; `918eff6` / FTS id-set |
-| S5 | Sparse OpenCode HWM middle gaps are incompleteness not silent green | Live re-verify `ok=true`, exit 2; unit test |
+| S3 | Provenance deletion uses post-commit blob outbox (GC path historically did not) | `delete_by_provenance` + outbox |
+| S4 | Multi-GB verify finishes with quick_check + set-diff FTS | Live ~15m verify; FTS id-set |
+| S5 | _(superseded 2026-08-02)_ Sparse HWM gaps as soft incompleteness is **not** sufficient for RC — re-audit P0-1 | `REAUDIT_REJECT_2026-08-02.md` |
 | S6 | Private defaults (0600/0700), path confinement, no network in product surface | Security docs + confine helpers |
 | S7 | Redacted FTS / support bundle redaction | PRIVACY + support_bundle tests |
 | S8 | StarTrace hash-chain + corrupt quarantine | Adapter unit + conformance |
@@ -92,3 +92,13 @@
 | Product owner | Joseph Broadhead | _Pending explicit signature for public RC_ | — |
 
 **This document does not authorize changing repository visibility or publishing packages.**
+
+---
+
+## Addendum — static re-audit 2026-08-02
+
+A follow-on **static** re-audit of `cd7009ce…` **REJECTED** private RC nomination for live/irreplaceable histories. See `REAUDIT_REJECT_2026-08-02.md`.
+
+This document’s earlier “accept private alpha engineering” stance remains: continue private engineering and fixtures. It does **not** authorize treating the audited tip as a private RC, sole archive, or restore-grade integrity certificate.
+
+Key re-opened trust boundaries: native source accounting, mutable SQLite versions, full canonical reproject, GC safety, StarTrace meta exactness, Codex session identity, JSONL prefix commitments.

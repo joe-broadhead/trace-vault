@@ -104,31 +104,38 @@ impl BlobStore {
         Ok(bytes)
     }
 
-    /// Remove blobs not referenced by raw_records payload or blobs table usage.
-    pub fn gc_unreferenced(&self, conn: &Connection) -> Result<u64, BlobError> {
-        // Conservative: only remove blob files whose hash is not in blobs table
-        // and not referenced. For M1: delete blob rows with zero references from raw_records.
-        let mut stmt = conn.prepare(
-            "SELECT b.hash_hex, b.path FROM blobs b
-             WHERE NOT EXISTS (
-               SELECT 1 FROM raw_records r
-               WHERE r.payload_json LIKE '%' || b.hash_hex || '%'
-             )",
-        )?;
+    /// Enumerate unreferenced blob catalog rows (parsed `RawPayload::Blob` liveness only).
+    /// Callers must delete via the confined blob-deletion outbox (audit re-P0-5).
+    pub fn unreferenced_blobs(
+        &self,
+        conn: &Connection,
+    ) -> Result<Vec<(String, String)>, BlobError> {
+        use tv_domain::raw::RawPayload;
+        let mut live = std::collections::HashSet::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT payload_json FROM raw_records WHERE payload_json IS NOT NULL")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let pj = row?;
+                if let Ok(RawPayload::Blob { hash, .. }) = serde_json::from_str::<RawPayload>(&pj) {
+                    live.insert(hash.hex);
+                }
+            }
+        }
+        let mut stmt = conn.prepare("SELECT hash_hex, path FROM blobs")?;
         let rows: Vec<(String, String)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .filter_map(|x| x.ok())
+            .filter(|(hex, _)| !live.contains(hex))
             .collect();
-        let mut removed = 0u64;
-        for (hex, rel) in rows {
-            let path = self.root.join(&rel);
-            if path.exists() {
-                fs::remove_file(path)?;
-            }
-            conn.execute("DELETE FROM blobs WHERE hash_hex = ?1", [&hex])?;
-            removed += 1;
-        }
-        Ok(removed)
+        Ok(rows)
+    }
+
+    /// Deprecated path: do not remove files here. Prefer `Vault::gc` outbox.
+    pub fn gc_unreferenced(&self, conn: &Connection) -> Result<u64, BlobError> {
+        // Count-only for API compatibility — no filesystem mutation (re-P0-5).
+        Ok(self.unreferenced_blobs(conn)?.len() as u64)
     }
 }
 

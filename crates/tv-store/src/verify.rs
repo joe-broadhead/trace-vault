@@ -1108,6 +1108,24 @@ pub fn parse_startrace_seq_coordinate_gen(coord: &str) -> Option<(String, i64, u
     Some((sid.to_string(), n, gen))
 }
 
+/// Optional trailing `:gN` generation tag on a coordinate string.
+fn coord_generation_tag(coord: &str) -> Option<u64> {
+    if let Some((table, _n, gen)) = parse_rowid_coordinate_gen(coord) {
+        let _ = table;
+        return Some(gen);
+    }
+    if let Some((_sid, _n, gen)) = parse_startrace_seq_coordinate_gen(coord) {
+        return Some(gen);
+    }
+    // Generic trailing :gN
+    if let Some(rest) = coord.rsplit_once(":g") {
+        if let Ok(g) = rest.1.parse::<u64>() {
+            return Some(g);
+        }
+    }
+    None
+}
+
 /// Check JSONL ranges for one generation: invalid, overlap, gap, cursor mismatch.
 /// Returns number of issues (and appends notes via callback-style list).
 pub(crate) fn check_jsonl_ranges(
@@ -1324,12 +1342,10 @@ pub(crate) fn check_sqlite_hwm(
                 *note_budget -= 1;
             }
         }
-        // Source-accounting under HWM:
-        // - missing first row (min>1) with max==HWM is a silent-drop (hard fail, audit re-P0-3)
-        // - middle gaps with min==1 and max==HWM are common for providers that delete
-        //   rows while advancing autoincrement (e.g. OpenCode). Treat as incompleteness
-        //   (operator-visible) not structural vault corruption — vault retained what the
-        //   source still had.
+        // Source-accounting under HWM (audit re-P0-1):
+        // Without an independent native row-key manifest proving a key was absent
+        // from the source snapshot, any missing row under HWM is a hard failure.
+        // Soft "incompleteness" is insufficient for restore-grade integrity.
         if let Some(ids) = rowids_by_table.get(table) {
             if *h > 0 && mx == *h && !ids.is_empty() {
                 let mut sorted = ids.clone();
@@ -1345,10 +1361,10 @@ pub(crate) fn check_sqlite_hwm(
                         *note_budget -= 1;
                     }
                 } else if min == 1 && sorted.len() as i64 != *h {
-                    // Soft: incompleteness prefix so CLI exit 2, not hard fail exit 3.
+                    issues += 1;
                     if *note_budget > 0 {
                         notes.push(format!(
-                            "incompleteness: sqlite_hwm source={source_id} table={table}: sparse middle rowids (have {} of hwm={h}; source may delete/skip ids)",
+                            "sqlite_hwm source={source_id} table={table}: unexplained middle-row gap under hwm={h} (have {} of {h}; require native row-key manifest to treat as legitimate absence)",
                             sorted.len()
                         ));
                         *note_budget -= 1;
@@ -1510,13 +1526,10 @@ fn reconcile_source_cursors_and_ranges(
         // Active generation for cursor HWM comparison (audit re-P0-2: do not pool
         // evidence across generations).
         let active_gen = cursor_gen.max(1);
-        // Pre-index meta-ish coordinates once (avoid O(sessions × coords) scans).
-        let mut has_any_meta_marker = false;
+        // Meta presence is per-session for the *active* generation only (audit re-P0-6).
+        // Never use a global "any meta anywhere" fallback.
         let mut meta_coord_needles: HashSet<String> = HashSet::new();
         for c in &coords {
-            if c.contains("#meta") || c.contains(":meta:") {
-                has_any_meta_marker = true;
-            }
             if let Some(br) = parse_byte_coordinate(c) {
                 byte_ranges.push(br);
             }
@@ -1541,10 +1554,22 @@ fn reconcile_source_cursors_and_ranges(
                 }
                 star_seqs_by_session.entry(sid).or_default().push(n);
             }
-            // Capture sess:<id>:meta markers for O(1) session meta presence.
-            if let Some(rest) = c.strip_prefix("sess:") {
-                if let Some((sid, tail)) = rest.split_once(':') {
-                    if tail.starts_with("meta") {
+            // Capture sess:<id>:meta markers for O(1) session meta presence (active gen only).
+            // Generation tag `:gN` when present must match active_gen; untagged → assume active.
+            let gen_ok = coord_generation_tag(c)
+                .map(|g| g == active_gen)
+                .unwrap_or(true);
+            if gen_ok {
+                if let Some(rest) = c.strip_prefix("sess:") {
+                    if let Some((sid, tail)) = rest.split_once(':') {
+                        if tail.starts_with("meta") {
+                            meta_coord_needles.insert(sid.to_string());
+                        }
+                    }
+                }
+                // Also accept sid#meta style coordinate fragments.
+                if let Some((sid, _tail)) = c.split_once("#meta") {
+                    if !sid.is_empty() && !sid.contains(':') {
                         meta_coord_needles.insert(sid.to_string());
                     }
                 }
@@ -1620,7 +1645,9 @@ fn reconcile_source_cursors_and_ranges(
                                     ));
                                     note_budget -= 1;
                                 }
-                            } else if h >= 0 && *mx == 0 {
+                            } else if h > 0 && *mx == 0 {
+                                // h==0 with mx==0 is a valid single-event session at seq 0
+                                // (audit re-P0-6 false-positive).
                                 sqlite_issues += 1;
                                 if note_budget > 0 {
                                     notes.push(format!(
@@ -1660,16 +1687,16 @@ fn reconcile_source_cursors_and_ranges(
                                     }
                                 }
                             }
-                            // session#meta cursor keys require corresponding raw evidence.
+                            // session#meta cursor keys require exact session meta raw evidence
+                            // for this source's active generation (no global fallback).
                             let meta_key = format!("{sid}#meta");
                             if map.contains_key(&meta_key) {
-                                let has_meta_raw =
-                                    meta_coord_needles.contains(sid) || has_any_meta_marker;
+                                let has_meta_raw = meta_coord_needles.contains(sid);
                                 if !has_meta_raw {
                                     sqlite_issues += 1;
                                     if note_budget > 0 {
                                         notes.push(format!(
-                                            "startrace_meta source={source_id} session={sid}: cursor has {meta_key} but no raw session meta observation"
+                                            "startrace_meta source={source_id} session={sid} gen={active_gen}: cursor has {meta_key} but no raw session meta observation"
                                         ));
                                         note_budget -= 1;
                                     }
@@ -1827,7 +1854,7 @@ mod range_tests {
     }
 
     #[test]
-    fn sqlite_hwm_middle_gap_is_incompleteness_not_hard_fail() {
+    fn sqlite_hwm_middle_gap_is_hard_fail_without_native_manifest() {
         let mut notes = vec![];
         let mut budget = 10;
         let mut map = serde_json::Map::new();
@@ -1835,13 +1862,16 @@ mod range_tests {
         let mut max = std::collections::BTreeMap::new();
         max.insert("message".into(), 3i64);
         let mut rowids = std::collections::BTreeMap::new();
-        rowids.insert("message".into(), vec![1, 3]); // missing 2 — provider-side sparse ids
+        rowids.insert("message".into(), vec![1, 3]); // missing 2 — unexplained without native proof
         let issues = check_sqlite_hwm(&map, &max, &rowids, "src", &mut notes, &mut budget);
-        assert_eq!(issues, 0, "middle gaps must not hard-fail: {notes:?}");
+        assert!(
+            issues >= 1,
+            "middle gaps hard-fail without native manifest: {notes:?}"
+        );
         assert!(
             notes
                 .iter()
-                .any(|n| n.starts_with("incompleteness:") && n.contains("sparse middle")),
+                .any(|n| n.contains("unexplained middle-row gap")),
             "{notes:?}"
         );
     }
