@@ -271,13 +271,20 @@ def load(name):
 
 status = load("last-status.json") or {}
 verify = load("last-verify.json") or {}
-ingest = load("last-ingest.json") or {}
+ingest_root = load("last-ingest.json") or {}
+# CLI wraps payload as {"ingest": {...}, "derived": {...}}
+ingest = ingest_root
+if isinstance(ingest_root, dict) and isinstance(ingest_root.get("ingest"), dict):
+    ingest = ingest_root["ingest"]
 
 ingest_summary = {}
 if isinstance(ingest, dict):
-    for k in ("sources_processed", "errors", "stats", "total"):
+    for k in ("sources_processed", "errors", "stats", "total", "run_id"):
         if k in ingest:
-            ingest_summary[k] = ingest[k]
+            if k == "errors" and isinstance(ingest[k], list):
+                ingest_summary["error_count"] = len(ingest[k])
+            else:
+                ingest_summary[k] = ingest[k]
     if "stats" in ingest and isinstance(ingest["stats"], dict):
         ingest_summary["stats"] = {
             sk: ingest["stats"].get(sk)
