@@ -34,10 +34,11 @@ This report contains **no raw trace content**, session text, or absolute home pa
 
 ## Limitations
 
-- Sustained 21-day / 500-run soak: use `scripts/live-dogfood-step.sh` + `docs/release/SOAK.md` (not yet complete).
+- Sustained 21-day / 500-run soak: use `scripts/live-dogfood-step.sh` + `docs/release/SOAK.md` — **in progress** (see `SOAK_PROGRESS.md`; launchd loaded; manual green step proven).
 - Full TRACE_VAULT_FULL_INTEGRITY=1 not re-run (quick_check used for multi-GB DB).
 - Package remains 0.1.0-alpha; not public RC.
 - Providers without local stores (e.g. StarTrace journals) not live-ingested.
+- Live vault full backup/restore deferred until external disk has ≥ vault size free (fixture drills green).
 
 ## Acceptance snapshot
 

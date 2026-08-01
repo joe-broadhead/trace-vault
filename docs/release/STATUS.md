@@ -1,7 +1,9 @@
 # Release status (honest)
 
 **Status:** **alpha** — **not** a public-release candidate.  
-**Repository:** remains **private**. Do not publish.
+**Repository:** remains **private**. Do not publish.  
+**Linear (trace-vault open):** JOE-1428 soak (in progress), JOE-1449 public HOLD, epics JOE-1307 / JOE-1309 open until children close.  
+**Evidence:** `docs/release/SOAK_PROGRESS.md`, `RC_GATE_RESULT.md`, `INDEPENDENT_REVIEW.md`.
 
 ## Why alpha (not RC)
 

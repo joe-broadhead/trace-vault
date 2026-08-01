@@ -1,0 +1,23 @@
+{
+  "kind": "accelerated_soak",
+  "vault": "/tmp/tv-soak.S2OVlg",
+  "cycles": 50,
+  "failures": 0,
+  "duration_sec": 1,
+  "status": {
+    "root": "/tmp/tv-soak.S2OVlg",
+    "contract_version": "0.3.1",
+    "schema_user_version": 4,
+    "installations": 1,
+    "sources": 10,
+    "raw_records": 75,
+    "sessions": 12,
+    "events": 53,
+    "blobs": 0,
+    "quarantine": 2,
+    "last_run_id": "1032872d-fc03-479d-a080-5d67573e23f1",
+    "last_run_state": "completed"
+  },
+  "passed": true,
+  "note": "Fixture-backed accelerated soak; not a multi-week human dogfood log."
+}
