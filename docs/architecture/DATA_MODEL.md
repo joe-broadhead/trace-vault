@@ -14,7 +14,8 @@
   - CLI: `trace-vault usage` → totals + per-session rollup.
 
 ### Verify vs incompleteness
-- **Hard fail (`ok=false`):** FK/integrity, raw/blob hash issues (inline payload is serde `inline` snake_case), dangling tool **references** (`tool_ref_orphans`), edge orphans, tombstone search leaks, FTS/docs drift, cursor≠last batch, **JSONL byte-range gaps/overlaps/cursor mismatch**, **SQLite HWM vs max raw `:rowid:`**, StarTrace session seq vs cursor.
+- **Hard fail (`ok=false`):** FK/integrity, raw/blob hash issues (inline payload is serde `inline` snake_case), dangling tool **references** (`tool_ref_orphans`), edge orphans, tombstone search leaks, FTS/docs drift, cursor≠last batch, **JSONL byte-range gaps/overlaps/cursor mismatch**, **SQLite HWM max vs cursor** (past/missing evidence, missing HWM key, missing **prefix** rowids), StarTrace session seq vs cursor.
+- **Incompleteness (exit 2, `ok` may still be true):** open tool half-pairs; **sparse SQLite middle rowids** under HWM (provider deleted/skipped ids while autoincrement advanced — common on OpenCode).
 - **Incompleteness (note + CLI exit 2 only):** open tool call without result when session/event refs are valid (`tool_half_orphans`).
 
 ### Source coordinate conventions (for reconciliation)

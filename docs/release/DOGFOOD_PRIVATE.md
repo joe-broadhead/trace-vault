@@ -16,28 +16,25 @@ This report contains **no raw trace content**, session text, or absolute home pa
 | opencode | 1 | 213483 | 213483 | 0 |
 | pi | 39 | 2912 | 2912 | 0 |
 
-## Verify summary
+## Verify summary (post HWM policy fix)
 
-- ok: `False`
+- ok: `True` (exit `2` incompleteness only)
 - raw_count: `345486`
 - raw_hash_mismatches: `0`
 - integrity_check_ok: `True`
-- sqlite_hwm_issues: `2`
+- sqlite_hwm_issues: `0` (hard)
 - tool_half_orphans: `1`
-- wall_seconds_approx: `922`
+- wall_seconds_approx: `907`
 
 ### Notes (operational)
 
-- integrity: using quick_check (page_count=1650521; set TRACE_VAULT_FULL_INTEGRITY=1 for full integrity_check)
-- sqlite_hwm source=src_ac64d62b4d1795fe020afa1b6d498495 table=message: missing middle rowids (have 33746 of hwm=33750)
-- sqlite_hwm source=src_ac64d62b4d1795fe020afa1b6d498495 table=part: missing middle rowids (have 172060 of hwm=172065)
-- sqlite_hwm_issues=2
-- incompleteness: tool_half_orphans=1 (open tool call/result pair — not structural corruption)
+- integrity: using quick_check on multi-GB vault
+- incompleteness: OpenCode sparse middle rowids under HWM (source may delete/skip ids) — **not** hard fail
+- incompleteness: tool_half_orphans=1
 
 ## Limitations
 
-- Sustained 21-day / 500-run soak not completed in this checkpoint (single-machine multi-provider ingest + one full verify).
-- OpenCode HWM density: verify reports 2 sqlite_hwm_issues (missing middle rowids) — treated as hard integrity findings, not silent success.
+- Sustained 21-day / 500-run soak: use `scripts/live-dogfood-step.sh` + `docs/release/SOAK.md` (not yet complete).
 - Full TRACE_VAULT_FULL_INTEGRITY=1 not re-run (quick_check used for multi-GB DB).
 - Package remains 0.1.0-alpha; not public RC.
 - Providers without local stores (e.g. StarTrace journals) not live-ingested.

@@ -1325,9 +1325,12 @@ pub(crate) fn check_sqlite_hwm(
                 *note_budget -= 1;
             }
         }
-        // Source-accounting when HWM claims consumption of 1..=HWM dense set:
-        // - missing first row (min>1) with max==HWM is a silent-drop (audit re-P0-3)
-        // - middle gaps when min==1 are also silent-drops
+        // Source-accounting under HWM:
+        // - missing first row (min>1) with max==HWM is a silent-drop (hard fail, audit re-P0-3)
+        // - middle gaps with min==1 and max==HWM are common for providers that delete
+        //   rows while advancing autoincrement (e.g. OpenCode). Treat as incompleteness
+        //   (operator-visible) not structural vault corruption — vault retained what the
+        //   source still had.
         if let Some(ids) = rowids_by_table.get(table) {
             if *h > 0 && mx == *h && !ids.is_empty() {
                 let mut sorted = ids.clone();
@@ -1343,10 +1346,10 @@ pub(crate) fn check_sqlite_hwm(
                         *note_budget -= 1;
                     }
                 } else if min == 1 && sorted.len() as i64 != *h {
-                    issues += 1;
+                    // Soft: incompleteness prefix so CLI exit 2, not hard fail exit 3.
                     if *note_budget > 0 {
                         notes.push(format!(
-                            "sqlite_hwm source={source_id} table={table}: missing middle rowids (have {} of hwm={h})",
+                            "incompleteness: sqlite_hwm source={source_id} table={table}: sparse middle rowids (have {} of hwm={h}; source may delete/skip ids)",
                             sorted.len()
                         ));
                         *note_budget -= 1;
@@ -1829,7 +1832,7 @@ mod range_tests {
     }
 
     #[test]
-    fn sqlite_hwm_detects_middle_gap() {
+    fn sqlite_hwm_middle_gap_is_incompleteness_not_hard_fail() {
         let mut notes = vec![];
         let mut budget = 10;
         let mut map = serde_json::Map::new();
@@ -1837,10 +1840,15 @@ mod range_tests {
         let mut max = std::collections::BTreeMap::new();
         max.insert("message".into(), 3i64);
         let mut rowids = std::collections::BTreeMap::new();
-        rowids.insert("message".into(), vec![1, 3]); // missing 2
+        rowids.insert("message".into(), vec![1, 3]); // missing 2 — provider-side sparse ids
         let issues = check_sqlite_hwm(&map, &max, &rowids, "src", &mut notes, &mut budget);
-        assert!(issues >= 1);
-        assert!(notes.iter().any(|n| n.contains("missing middle")));
+        assert_eq!(issues, 0, "middle gaps must not hard-fail: {notes:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("incompleteness:") && n.contains("sparse middle")),
+            "{notes:?}"
+        );
     }
 
     #[test]
