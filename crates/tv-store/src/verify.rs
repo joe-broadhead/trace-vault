@@ -2,12 +2,23 @@
 
 use rusqlite::Connection;
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tv_domain::hash::ContentHash;
 use tv_domain::raw::RawPayload;
 use tv_domain::{CONTRACT_VERSION, SCHEMA_USER_VERSION};
 
 use crate::security::{decrypt_blob, resolve_key_material};
+
+/// Tune SQLite for multi-GB verify scans (read-heavy, single connection).
+fn tune_verify_connection(conn: &Connection) {
+    // Best-effort: ignore failures on older/restricted builds.
+    let _ = conn.execute_batch(
+        "PRAGMA temp_store=MEMORY;
+         PRAGMA cache_size=-1048576;
+         PRAGMA mmap_size=8589934592;",
+    );
+}
 
 #[derive(Debug, Serialize)]
 pub struct VerifyReport {
@@ -57,15 +68,33 @@ pub struct VerifyReport {
 }
 
 pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
+    tune_verify_connection(conn);
+
     let user_version: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
 
     let mut notes = vec![];
 
-    // SQLite page integrity
+    // SQLite page integrity. Full integrity_check is O(file size) and multi-hour
+    // on multi-GB vaults; use quick_check above a page threshold unless
+    // TRACE_VAULT_FULL_INTEGRITY=1 is set.
+    let page_count: i64 = conn
+        .query_row("PRAGMA page_count", [], |r| r.get(0))
+        .unwrap_or(0);
+    let full_integrity = std::env::var("TRACE_VAULT_FULL_INTEGRITY")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let integrity_pragma = if full_integrity || page_count <= 100_000 {
+        "PRAGMA integrity_check"
+    } else {
+        notes.push(format!(
+            "integrity: using quick_check (page_count={page_count}; set TRACE_VAULT_FULL_INTEGRITY=1 for full integrity_check)"
+        ));
+        "PRAGMA quick_check"
+    };
     let integrity: String = conn
-        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .query_row(integrity_pragma, [], |r| r.get(0))
         .unwrap_or_else(|_| "failed".into());
     let integrity_check_ok = integrity == "ok";
     if !integrity_check_ok {
@@ -217,14 +246,9 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
             OR EXISTS (SELECT 1 FROM tombstones t WHERE t.entity_kind='raw_record' AND t.entity_id=r.id)",
     )?;
     // FTS must stay in lockstep with search_docs and must not retain tombstoned evidence.
-    let fts_orphan_rows = count(
-        "SELECT COUNT(*) FROM search_fts f
-         WHERE NOT EXISTS (SELECT 1 FROM search_docs d WHERE d.doc_id = f.doc_id)",
-    )?;
-    let search_docs_missing_fts = count(
-        "SELECT COUNT(*) FROM search_docs d
-         WHERE NOT EXISTS (SELECT 1 FROM search_fts f WHERE f.doc_id = d.doc_id)",
-    )?;
+    // Correlated NOT EXISTS against FTS5 is multi-hour on large vaults (full table
+    // probe per search_docs row). Load both id sets once and diff in memory.
+    let (fts_orphan_rows, search_docs_missing_fts) = fts_doc_id_diff(conn)?;
     let fts_tombstone_leaks = count(
         "SELECT COUNT(*) FROM search_fts f
          JOIN events e ON e.id = f.event_id
@@ -235,6 +259,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
 
     // Full raw payload verification (no LIMIT): every non-excluded row must
     // deserialize as RawPayload; inline bodies re-hash; blob refs must exist.
+    // Preload blob catalog so blob-backed rows are O(1) lookups (no N+1).
+    let blob_catalog = load_blob_catalog(conn)?;
     let mut raw_hash_mismatches = 0i64;
     let mut raw_blob_ref_orphans = 0i64;
     {
@@ -299,16 +325,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                             ));
                         }
                     }
-                    // Catalog existence via EXISTS (avoids N+1 full-row fetch).
-                    let exists: i64 = conn
-                        .query_row(
-                            "SELECT COUNT(*) FROM blobs WHERE hash_hex=?1",
-                            [&hash.hex],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(0);
-                    match exists {
-                        0 => {
+                    match blob_catalog.get(&hash.hex) {
+                        None => {
                             raw_blob_ref_orphans += 1;
                             if raw_blob_ref_orphans <= 5 {
                                 notes.push(format!(
@@ -317,18 +335,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                                 ));
                             }
                         }
-                        _ => {
-                            let blob_row: Option<(i64, Option<String>)> = conn
-                                .query_row(
-                                    "SELECT size_bytes, compression FROM blobs WHERE hash_hex=?1",
-                                    [&hash.hex],
-                                    |r| Ok((r.get(0)?, r.get(1)?)),
-                                )
-                                .ok();
-                            let Some((blob_size, blob_comp)) = blob_row else {
-                                continue;
-                            };
-                            if size_bytes > 0 && blob_size > 0 && size_bytes as i64 != blob_size {
+                        Some((blob_size, blob_comp)) => {
+                            if size_bytes > 0 && *blob_size > 0 && size_bytes as i64 != *blob_size {
                                 raw_hash_mismatches += 1;
                                 notes.push(format!(
                                     "raw blob size mismatch id={id} payload={size_bytes} blob={blob_size}"
@@ -337,7 +345,6 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                             let pc = compression.as_deref();
                             let bc = blob_comp.as_deref();
                             if pc != bc {
-                                // Treat encoding disagreement as integrity issue.
                                 raw_hash_mismatches += 1;
                                 notes.push(format!(
                                     "raw blob compression mismatch id={id} payload={pc:?} blob={bc:?}"
@@ -1331,6 +1338,58 @@ pub(crate) fn check_sqlite_hwm(
     issues
 }
 
+/// Diff search_docs vs search_fts doc_id sets without correlated FTS5 NOT EXISTS.
+fn fts_doc_id_diff(conn: &Connection) -> Result<(i64, i64), String> {
+    let mut docs: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT doc_id FROM search_docs")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            docs.insert(row.map_err(|e| e.to_string())?);
+        }
+    }
+    let mut fts: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT doc_id FROM search_fts")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            fts.insert(row.map_err(|e| e.to_string())?);
+        }
+    }
+    let orphan = fts.iter().filter(|id| !docs.contains(*id)).count() as i64;
+    let missing = docs.iter().filter(|id| !fts.contains(*id)).count() as i64;
+    Ok((orphan, missing))
+}
+
+fn load_blob_catalog(conn: &Connection) -> Result<HashMap<String, (i64, Option<String>)>, String> {
+    let mut map = HashMap::new();
+    let mut stmt = conn
+        .prepare("SELECT hash_hex, size_bytes, compression FROM blobs")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let (hex, size, comp) = row.map_err(|e| e.to_string())?;
+        map.insert(hex, (size, comp));
+    }
+    Ok(map)
+}
+
 fn reconcile_source_cursors_and_ranges(
     conn: &Connection,
     notes: &mut Vec<String>,
@@ -1361,19 +1420,51 @@ fn reconcile_source_cursors_and_ranges(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
 
+    // One sequential scan of coordinates (not N per-source index seeks).
+    let mut coords_by_source: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT source_id, coordinate FROM raw_records")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (sid, coord) = row.map_err(|e| e.to_string())?;
+            coords_by_source.entry(sid).or_default().push(coord);
+        }
+    }
+
+    // One pass for coordinate content-hash conflicts (was N GROUP BY queries).
+    let mut conflict_by_source: HashMap<String, i64> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT source_id, COUNT(*) FROM (
+                   SELECT source_id, coordinate FROM raw_records
+                   GROUP BY source_id, coordinate
+                   HAVING COUNT(DISTINCT content_hash_hex) > 1
+                 ) GROUP BY source_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (sid, n) = row.map_err(|e| e.to_string())?;
+            conflict_by_source.insert(sid, n);
+        }
+    }
+
     for (source_id, kind, src_gen, cursor_pos, cursor_gen) in sources {
         let cursor_gen = cursor_gen.unwrap_or(src_gen).max(0) as u64;
         let pos = cursor_pos.unwrap_or_default();
 
-        // Collect raw coordinates for this source (all non-deleted evidence)
-        let mut coord_stmt = conn
-            .prepare("SELECT coordinate FROM raw_records WHERE source_id=?1")
-            .map_err(|e| e.to_string())?;
-        let coords: Vec<String> = coord_stmt
-            .query_map([&source_id], |r| r.get(0))
-            .map_err(|e| e.to_string())?
-            .filter_map(|x| x.ok())
-            .collect();
+        let coords = coords_by_source
+            .remove(&source_id)
+            .unwrap_or_default();
 
         let mut byte_ranges: Vec<ByteRange> = Vec::new();
         let mut rowid_max: std::collections::BTreeMap<String, i64> =
@@ -1387,7 +1478,13 @@ fn reconcile_source_cursors_and_ranges(
         // Active generation for cursor HWM comparison (audit re-P0-2: do not pool
         // evidence across generations).
         let active_gen = cursor_gen.max(1);
+        // Pre-index meta-ish coordinates once (avoid O(sessions × coords) scans).
+        let mut has_any_meta_marker = false;
+        let mut meta_coord_needles: HashSet<String> = HashSet::new();
         for c in &coords {
+            if c.contains("#meta") || c.contains(":meta:") {
+                has_any_meta_marker = true;
+            }
             if let Some(br) = parse_byte_coordinate(c) {
                 byte_ranges.push(br);
             }
@@ -1412,22 +1509,19 @@ fn reconcile_source_cursors_and_ranges(
                 }
                 star_seqs_by_session.entry(sid).or_default().push(n);
             }
+            // Capture sess:<id>:meta markers for O(1) session meta presence.
+            if let Some(rest) = c.strip_prefix("sess:") {
+                if let Some((sid, tail)) = rest.split_once(':') {
+                    if tail.starts_with("meta") {
+                        meta_coord_needles.insert(sid.to_string());
+                    }
+                }
+            }
         }
 
         // Conflicting content hashes at the same physical coordinate (JSONL range
         // or SQLite rowid) are silent-loss vectors if only one is retained.
-        let coord_hash_conflicts: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM (
-                   SELECT coordinate FROM raw_records
-                   WHERE source_id=?1
-                   GROUP BY coordinate
-                   HAVING COUNT(DISTINCT content_hash_hex) > 1
-                 )",
-                [&source_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let coord_hash_conflicts = conflict_by_source.get(&source_id).copied().unwrap_or(0);
         if coord_hash_conflicts > 0 {
             jsonl_issues += coord_hash_conflicts;
             if note_budget > 0 {
@@ -1537,11 +1631,8 @@ fn reconcile_source_cursors_and_ranges(
                             // session#meta cursor keys require corresponding raw evidence.
                             let meta_key = format!("{sid}#meta");
                             if map.contains_key(&meta_key) {
-                                let has_meta_raw = coords.iter().any(|c| {
-                                    c.contains(&format!("sess:{sid}:meta"))
-                                        || c.contains("#meta")
-                                        || c.contains(":meta:")
-                                });
+                                let has_meta_raw = meta_coord_needles.contains(sid)
+                                    || has_any_meta_marker;
                                 if !has_meta_raw {
                                     sqlite_issues += 1;
                                     if note_budget > 0 {
