@@ -707,10 +707,16 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
             .unwrap_or(0);
         if has_table > 0 {
             // Per source: latest manifest for each generation that has a cursor generation.
+            // Latest observation only per (source_id, generation). Older rows can
+            // remain from a prior id scheme that hashed body into the PK.
             let mut stmt = conn
                 .prepare(
                     "SELECT m.source_id, m.generation, m.manifest_json, m.content_hash_hex
-                     FROM source_observation_manifests m",
+                     FROM source_observation_manifests m
+                     WHERE m.observed_at = (
+                       SELECT MAX(m2.observed_at) FROM source_observation_manifests m2
+                       WHERE m2.source_id = m.source_id AND m2.generation = m.generation
+                     )",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt

@@ -797,11 +797,21 @@ impl Vault {
         )?;
         let body = manifest.to_string();
         let hash = ContentHash::sha256_bytes(body.as_bytes());
+        // Stable id per (source_id, generation) so re-ingest *replaces* the prior
+        // observation snapshot. Including body hash in the id created duplicate
+        // rows per generation; verify then failed coordinates_hash against stale
+        // manifests after append-only growth (e.g. claude history.jsonl).
         let id = tv_domain::ids::DeterministicId::from_parts(
             "som",
-            &[source_id, &generation.to_string(), &hash.hex],
+            &[source_id, &generation.to_string()],
         )
         .into_string();
+        // Drop any legacy rows that used body-hash-qualified ids.
+        self.conn.execute(
+            "DELETE FROM source_observation_manifests
+             WHERE source_id=?1 AND generation=?2 AND id != ?3",
+            params![source_id, generation as i64, id],
+        )?;
         self.conn.execute(
             "INSERT OR REPLACE INTO source_observation_manifests(
                id, source_id, generation, kind, manifest_json, content_hash_hex, observed_at)
@@ -1027,5 +1037,55 @@ mod tests {
         assert_eq!(s2.inserted, 0);
         let st = v.status().unwrap();
         assert_eq!(st.raw_records, 1);
+    }
+
+    #[test]
+    fn observation_manifest_replaces_same_generation() {
+        let dir = tempdir().unwrap();
+        let v = Vault::init(dir.path()).unwrap();
+        let sid = "src_manifest_test";
+        v.record_source_observation_manifest(
+            sid,
+            1,
+            "jsonl",
+            &serde_json::json!({
+                "raw_count": 1,
+                "coordinates_hash": "aaa",
+                "coordinates": ["byte:0-1:g1"],
+            }),
+        )
+        .unwrap();
+        v.record_source_observation_manifest(
+            sid,
+            1,
+            "jsonl",
+            &serde_json::json!({
+                "raw_count": 2,
+                "coordinates_hash": "bbb",
+                "coordinates": ["byte:0-1:g1", "byte:1-2:g1"],
+            }),
+        )
+        .unwrap();
+        let n: i64 = v
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM source_observation_manifests
+                 WHERE source_id=?1 AND generation=1",
+                [sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "must keep a single row per source+generation");
+        let body: String = v
+            .conn()
+            .query_row(
+                "SELECT manifest_json FROM source_observation_manifests
+                 WHERE source_id=?1 AND generation=1",
+                [sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(body.contains("\"raw_count\":2") || body.contains("\"raw_count\": 2"));
+        assert!(body.contains("bbb"));
     }
 }
