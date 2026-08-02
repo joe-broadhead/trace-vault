@@ -229,13 +229,7 @@ pub fn reproject_compare(vault: &Vault) -> Result<ReprojectReport, String> {
                             note_budget -= 1;
                         }
                     }
-                    check_events_for_raw(
-                        conn,
-                        &raw_id,
-                        Some(&v),
-                        &mut report,
-                        &mut note_budget,
-                    )?;
+                    check_events_for_raw(conn, &raw_id, Some(&v), &mut report, &mut note_budget)?;
                     check_sessions_for_raw(conn, &raw_id, &mut report, &mut note_budget)?;
                     check_tools_for_raw(conn, &raw_id, &mut report, &mut note_budget)?;
                 }
