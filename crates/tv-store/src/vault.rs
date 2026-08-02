@@ -446,6 +446,12 @@ impl Vault {
         }
         let tx = self.conn.unchecked_transaction()?;
         let mut stats = IngestStats::default();
+        // Raw ids quarantined specifically as JSONL mid-file rewrites (audit re-P0-4 /
+        // VISION "rewrite of a JSONL mid-file is detectable rather than silently absorbed"
+        // and "copied history is not double-counted as unique executions"). These must NOT
+        // produce canonical executions (events/occurrences), so we skip their emissions.
+        let mut rewrite_quarantined_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
 
         for rec in records {
             stats.observed += 1;
@@ -507,6 +513,35 @@ impl Vault {
                 // and must respect tombstones (handled below).
                 continue;
             }
+
+            // JSONL mid-file rewrite detection: a byte-coordinate that already has sealed raw
+            // with DIFFERENT content is a rewrite of existing evidence (e.g. a byte flipped in
+            // an already-consumed region). Quarantine it as an explicit integrity anomaly rather
+            // than normalize it as a new unique execution. The original sealed raw is preserved.
+            let mut rewrote: bool = false;
+            if rec.coordinate.coordinate.starts_with("byte:") {
+                rewrote = tx
+                    .query_row(
+                        "SELECT 1 FROM raw_records WHERE source_id=?1 AND coordinate=?2 AND content_hash_hex<>?3 LIMIT 1",
+                        params![source_id, rec.coordinate.coordinate, rec.content_hash.hex],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if rewrote {
+                    rewrite_quarantined_ids.insert(raw_id.clone());
+                }
+            }
+            let effective_state = if rewrote {
+                ParseState::Quarantined
+            } else {
+                rec.parse_state.clone()
+            };
+            let effective_reason = if rewrote {
+                Some("jsonl_mid_file_rewrite".to_string())
+            } else {
+                rec.parse_reason.clone()
+            };
 
             let payload = match &rec.payload {
                 RawPayload::Inline { .. } => {
@@ -593,8 +628,8 @@ impl Vault {
                     "sha256",
                     rec.content_hash.hex,
                     rec.native_type,
-                    parse_state_str(&rec.parse_state),
-                    rec.parse_reason,
+                    parse_state_str(&effective_state),
+                    effective_reason,
                     rec.coordinate.snapshot_id,
                     rec.coordinate.native_id,
                     rec.coordinate.schema_fingerprint,
@@ -609,7 +644,7 @@ impl Vault {
                 ],
             )?;
             stats.inserted += 1;
-            match rec.parse_state {
+            match effective_state {
                 ParseState::Complete => stats.normalized += 1,
                 ParseState::Partial => stats.partial += 1,
                 ParseState::Unknown => stats.unknown += 1,
@@ -621,7 +656,7 @@ impl Vault {
                          VALUES (?1, ?2, '{}', ?3)",
                         params![
                             raw_id,
-                            rec.parse_reason.clone().unwrap_or_else(|| "quarantined".into()),
+                            effective_reason.clone().unwrap_or_else(|| "quarantined".into()),
                             now_utc().to_rfc3339()
                         ],
                     )?;
@@ -670,6 +705,10 @@ impl Vault {
 
         for em in emissions {
             if tombstoned_raws.contains(&em.raw_record_id) {
+                continue;
+            }
+            // A JSONL mid-file rewrite must not surface as a new unique execution.
+            if rewrite_quarantined_ids.contains(&em.raw_record_id) {
                 continue;
             }
             // Defense in depth: skip if DB already has an *active* tombstone for this raw.
