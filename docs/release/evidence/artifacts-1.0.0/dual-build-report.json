@@ -1,0 +1,10 @@
+{
+  "kind": "dual_build_compare",
+  "sha256_a": "bb612eed832e63cd32b174a63f3a11fbe52b3c41c70db588c09af200850485b0",
+  "sha256_b": "bb612eed832e63cd32b174a63f3a11fbe52b3c41c70db588c09af200850485b0",
+  "byte_identical": true,
+  "source_date_epoch": 1700000000,
+  "require_identical": true,
+  "passed": true,
+  "note": "Hard-fails unless DUAL_BUILD_REQUIRE_IDENTICAL=0. Use SOURCE_DATE_EPOCH and separate target dirs."
+}

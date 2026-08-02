@@ -10,3 +10,5 @@
 
 *.sqlite3-wal
 *.sqlite3-shm
+.signing/
+dist/
