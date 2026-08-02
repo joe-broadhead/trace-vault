@@ -62,20 +62,20 @@ trace-vault backup --out ~/Backups/trace-vault
 
 Default vault: `~/.trace-vault` (mode `0700`, DB `0600` on Unix).
 
-## Providers (alpha — fixture-backed, depth varies)
+## Providers (v1.0.0 — GA vs experimental)
 
-| Provider | Storage | Status |
+| Provider | Storage | Class |
 |----------|---------|--------|
-| Pi | JSONL | fixture-tested |
-| Claude Code | JSONL | fixture-tested |
-| Codex | rollout JSONL | fixture-tested (shallow session model) |
-| Grok | events JSONL | fixture-tested |
-| OpenCode | SQLite | fixture-tested (parts stage incomplete) |
-| Hermes | SQLite | fixture-tested (messages/sessions only) |
-| OpenClaw | SQLite + JSONL | fixture-tested |
-| StarTrace | journal SQLite | fixture-tested (`startrace.session.event.v1` hash domain) |
+| Pi | JSONL | **GA** |
+| Claude Code | JSONL | **GA** |
+| Grok | events JSONL | **GA** (usage ticks provisional) |
+| OpenCode | SQLite | **GA** |
+| Codex | rollout JSONL | Experimental (shallow session model) |
+| Hermes | SQLite | Experimental (messages/sessions only) |
+| OpenClaw | SQLite + JSONL | Experimental |
+| StarTrace | journal SQLite | Experimental until upstream-pinned fixtures |
 
-Do **not** claim production support for all eight. Details: [`docs/providers/SUPPORT_MATRIX.md`](docs/providers/SUPPORT_MATRIX.md).
+Details: [`docs/providers/SUPPORT_MATRIX.md`](docs/providers/SUPPORT_MATRIX.md).
 
 ## Architecture (layers)
 

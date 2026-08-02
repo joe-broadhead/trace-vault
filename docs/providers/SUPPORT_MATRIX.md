@@ -1,17 +1,26 @@
-# Provider support matrix (M2)
+# Provider support matrix (v1.0.0)
 
-Generated from adapter capability manifests. Do not hand-edit provider lists without updating `tv-adapters` code.
+Capability rows are generated from adapter manifests. **GA / experimental**
+classification is a product claim freeze (Linear JOE-2165) — do not advertise
+all eight as production-supported.
 
-| Provider | Adapter | Source kinds | Fingerprints | Parser |
-|----------|---------|--------------|--------------|--------|
-| Pi | `pi` | jsonl_file | pi-jsonl-v3 | 0.2.0 |
-| Claude Code | `claude-code` | jsonl_file | claude-code-jsonl-v1 | 0.2.0 |
-| Codex | `codex` | jsonl_file | codex-rollout-v1 | 0.2.0 |
-| Grok | `grok` | jsonl_file | grok-events-v1, grok-chat-history-v1 | 0.2.0 |
-| OpenCode | `opencode` | sqlite_db | opencode-sqlite-v1:* | 0.2.0 |
-| Hermes | `hermes` | sqlite_db | hermes-state-v1:schema=* | 0.2.0 |
-| OpenClaw | `openclaw` | sqlite_db, jsonl_file | openclaw-sqlite-v1, openclaw-jsonl-v3 | 0.2.0 |
-| StarTrace | `startrace` | sqlite_db | startrace-journal-v1-event-v1-binary | 0.4.0 |
+| Provider | Adapter | Source kinds | Fingerprints | Parser | v1.0.0 class |
+|----------|---------|--------------|--------------|--------|--------------|
+| Pi | `pi` | jsonl_file | pi-jsonl-v3 | 0.2.0 | **GA** |
+| Claude Code | `claude-code` | jsonl_file | claude-code-jsonl-v1 | 0.2.0 | **GA** |
+| Grok | `grok` | jsonl_file | grok-events-v1, grok-chat-history-v1 | 0.2.0 | **GA** (usage tick scale provisional) |
+| OpenCode | `opencode` | sqlite_db | opencode-sqlite-v1:* | 0.2.0 | **GA** (parts depth may quarantine unresolved rows) |
+| Codex | `codex` | jsonl_file | codex-rollout-v1 | 0.2.0 | **Experimental** (shallow session model) |
+| Hermes | `hermes` | sqlite_db | hermes-state-v1:schema=* | 0.2.0 | **Experimental** (sessions/messages only; FTS never ingested) |
+| OpenClaw | `openclaw` | sqlite_db, jsonl_file | openclaw-sqlite-v1, openclaw-jsonl-v3 | 0.2.0 | **Experimental** |
+| StarTrace | `startrace` | sqlite_db | startrace-journal-v1-event-v1-binary | 0.4.0 | **Experimental** until upstream-pinned PROVENANCE |
+
+## Class definitions
+
+| Class | Meaning |
+|-------|---------|
+| **GA** | Fixture conformance + private live dogfood evidence; suitable for default docs examples |
+| **Experimental** | Fixture-backed; live/schema depth limited; may quarantine or partial-normalize; not a production support promise |
 
 ## Conventional discovery roots
 
@@ -30,6 +39,6 @@ Generated from adapter capability manifests. Do not hand-edit provider lists wit
 
 Fixtures under `fixtures/providers/` are synthetic. Live ingest may contain secrets — never commit real sessions. Hermes FTS tables are never ingested as content. StarTrace evaluator receipts are evidence, not independent truth claims.
 
-## Alpha note
-Support claims are **fixture-backed only** (alpha). Not a production support matrix.
-Live schema drift may report partial/unknown. Do not advertise all eight as fully supported.
+## Honesty
+
+Live schema drift may report partial/unknown. Experimental providers must not be marketed as fully supported in v1.0.0 release notes.
