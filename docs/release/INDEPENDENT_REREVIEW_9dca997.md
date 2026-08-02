@@ -1,7 +1,7 @@
 # Independent re-review — v1.0.0 freeze tip
 
 **Linear:** JOE-2174  
-**Freeze tip:** `9dca997deae5e86a9d01316f62735eb7aac78600` (`9dca997`)  
+****Freeze tip:** `2da7043` (this review commit)  
 **Date:** 2026-08-02  
 **Method:** structured first-party review against VISION + CLAIM_MATRIX + RC_GATE
 
