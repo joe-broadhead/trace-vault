@@ -532,8 +532,11 @@ impl Vault {
                     rewrite_quarantined_ids.insert(raw_id.clone());
                 }
             }
-            let effective_state =
-                if rewrote { ParseState::Quarantined } else { rec.parse_state.clone() };
+            let effective_state = if rewrote {
+                ParseState::Quarantined
+            } else {
+                rec.parse_state.clone()
+            };
             let effective_reason = if rewrote {
                 Some("jsonl_mid_file_rewrite".to_string())
             } else {
