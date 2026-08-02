@@ -886,7 +886,7 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
     }
 
     // JSONL events: payload_json must equal sealed native_json when present (audit re-P0-2).
-    // Prefer full comparison; cap at 250k for multi-GB vaults.
+    // Prefer full comparison; cap at 250k unless TRACE_VAULT_FULL_INTEGRITY=1.
     let event_payload_mismatches = {
         let total: i64 = conn
             .query_row(
@@ -901,7 +901,14 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let limit = if total <= 250_000 { total } else { 250_000 };
+        let full_integrity = std::env::var("TRACE_VAULT_FULL_INTEGRITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let limit = if full_integrity || total <= 250_000 {
+            total
+        } else {
+            250_000
+        };
         let mut n = 0i64;
         let mut stmt = conn
             .prepare(

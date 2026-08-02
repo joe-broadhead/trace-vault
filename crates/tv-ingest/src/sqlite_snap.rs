@@ -38,16 +38,29 @@ pub fn snapshot_sqlite(source: &Path, dest_dir: &Path) -> Result<PathBuf, Snapsh
 
 /// Remove a temporary snapshot and SQLite sidecars (`-wal`/`-shm`).
 pub fn cleanup_snapshot(path: &Path) {
-    let _ = fs::remove_file(path);
+    // Windows holds locks until all handles drop; retry briefly for AV/indexers.
+    let remove = |p: &Path| {
+        for attempt in 0..8 {
+            match fs::remove_file(p) {
+                Ok(()) => return,
+                Err(e) if attempt + 1 < 8 && p.exists() => {
+                    let _ = e;
+                    std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1) as u64));
+                }
+                Err(_) => return,
+            }
+        }
+    };
+    remove(path);
     let wal = path.with_extension("sqlite3-wal");
     // path is snap-UUID.sqlite3 → also try path + "-wal"
     let wal2 = PathBuf::from(format!("{}-wal", path.display()));
     let shm2 = PathBuf::from(format!("{}-shm", path.display()));
-    let _ = fs::remove_file(wal);
-    let _ = fs::remove_file(wal2);
-    let _ = fs::remove_file(shm2);
+    remove(&wal);
+    remove(&wal2);
+    remove(&shm2);
     let journal = PathBuf::from(format!("{}-journal", path.display()));
-    let _ = fs::remove_file(journal);
+    remove(&journal);
 }
 
 /// Map composite HWM cursor keys to physical SQLite table names.
@@ -478,24 +491,32 @@ mod tests {
                 .unwrap();
         }
         let snap = snapshot_sqlite(&src_path, dir.path()).unwrap();
-        let c = Connection::open(&snap).unwrap();
-        let n: i64 = c
-            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n, 2);
+        {
+            let c = Connection::open(&snap).unwrap();
+            let n: i64 = c
+                .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 2);
+        }
         // mutate source; snapshot unchanged
         {
             let c = Connection::open(&src_path).unwrap();
             c.execute("INSERT INTO t VALUES (3)", []).unwrap();
         }
-        let c = Connection::open(&snap).unwrap();
-        let n: i64 = c
-            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n, 2);
+        {
+            let c = Connection::open(&snap).unwrap();
+            let n: i64 = c
+                .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 2);
+        }
+        // Drop all connections before unlink (required on Windows).
         assert!(snap.exists());
         cleanup_snapshot(&snap);
-        assert!(!snap.exists());
+        assert!(
+            !snap.exists(),
+            "snapshot file must be removed after cleanup"
+        );
     }
 
     #[test]

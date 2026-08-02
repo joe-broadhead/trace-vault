@@ -250,6 +250,13 @@ impl Vault {
         Ok(st)
     }
 
+    /// Drop cached counts so the next `status()` recounts (after batch writes).
+    pub(crate) fn invalidate_status_meta_cache(&self) {
+        let _ = self
+            .conn
+            .execute("DELETE FROM meta WHERE key LIKE 'stats.%'", []);
+    }
+
     pub fn upsert_installation(&self, inst: &Installation) -> Result<(), StoreError> {
         self.conn.execute(
             "INSERT INTO installations(id, fingerprint, hostname, username, roots_json, created_at)
@@ -931,6 +938,8 @@ impl Vault {
         )?;
 
         tx.commit()?;
+        // Batch writes change entity counts; invalidate so status() is not stale.
+        self.invalidate_status_meta_cache();
 
         // Ensure a minimal observation manifest exists whenever the cursor leaves
         // start (audit re-P0-10). Pipeline replaces with a full native-derived

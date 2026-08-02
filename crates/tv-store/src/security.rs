@@ -572,6 +572,8 @@ impl Vault {
         }
 
         tx.commit()?;
+        // Entity graph shrunk; drop cached status counts.
+        self.invalidate_status_meta_cache();
 
         // Post-commit: confined file removal + catalog finalize.
         let mut blobs_completed = 0usize;

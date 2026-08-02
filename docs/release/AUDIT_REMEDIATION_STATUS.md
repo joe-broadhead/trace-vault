@@ -1,6 +1,6 @@
 # Audit remediation status (living)
 
-**Last tip documented:** post-`7c04422` + status-cache / SQLite reproject harden  
+**Last tip documented:** CI green train (clippy + Windows snapshot + status-cache correctness)  
 **Package:** `0.1.0-alpha.4` · private · not sole archive
 
 ## Closed in code (static re-audits of `cd7009ce` and `2efb87f`/`20e0dea`)
@@ -10,8 +10,9 @@ force_rescan payload restore, GC outbox, JSONL v3 prefix, StarTrace meta, Codex 
 restore full integrity + rebuild + **adapter reproject compare** (JSONL + SQLite live re-read /
 sealed native hash gate), backup blob inventory + key fingerprint, enc-backup drill with
 AES-GCM blob, usage epochs in IDs, dual-build hard identity gate (default), fixture table
-inventories, MSRV CI, protected main, multi‑GB `status` meta cache (soak no longer blocks on
-`COUNT(*)`), FULL_INTEGRITY search_payload full scan.
+inventories, MSRV CI, protected main, multi‑GB `status` meta cache (invalidate on batch/delete;
+refresh on finish_run/rebuild), FULL_INTEGRITY full search_payload + event_payload scans,
+clippy items-after-test fix, Windows snapshot cleanup (drop handles + retry).
 
 ## Still open (cannot be closed by engineering alone)
 
