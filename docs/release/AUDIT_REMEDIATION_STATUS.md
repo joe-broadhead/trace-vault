@@ -1,6 +1,6 @@
 # Audit remediation status (living)
 
-**Last tip documented:** CI green train (clippy + Windows snapshot + status-cache correctness)  
+**Last tip documented:** `b14b197` — required CI green (test/msrv/dual-build/macos)  
 **Package:** `0.1.0-alpha.4` · private · not sole archive
 
 ## Closed in code (static re-audits of `cd7009ce` and `2efb87f`/`20e0dea`)
