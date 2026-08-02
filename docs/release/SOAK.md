@@ -1,4 +1,4 @@
-# Private live soak (JOE-1428)
+# Private live soak (JOE-2166 / formerly JOE-1428)
 
 Accelerated fixture soak: `scripts/soak.sh` / `scripts/dogfood-qualify.sh`  
 **Live multi-provider soak (this machine):** `scripts/live-dogfood-step.sh`
