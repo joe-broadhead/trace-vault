@@ -8,7 +8,7 @@ use tv_adapters::sdk::{AdapterContext, JsonlLine};
 use tv_domain::canonical::CanonicalEntity;
 use tv_domain::hash::ContentHash;
 use tv_domain::raw::RawPayload;
-use tv_domain::source::{SourceCursor, SourceKind, SourceObject};
+use tv_domain::source::{SourceKind, SourceObject};
 use tv_store::Vault;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -27,18 +27,6 @@ fn parse_byte_coord(coord: &str) -> Option<(u64, u64)> {
     let range = rest.split(':').next()?;
     let (a, b) = range.split_once('-')?;
     Some((a.parse().ok()?, b.parse().ok()?))
-}
-
-/// Parse `table:rowid:N:gG` (or legacy `table:rowid:N`) coordinates.
-fn parse_rowid_coord(coord: &str) -> Option<(String, i64)> {
-    let parts: Vec<&str> = coord.split(':').collect();
-    // table : rowid : N [: gG]
-    if parts.len() >= 3 && parts[1] == "rowid" {
-        let table = parts[0].to_string();
-        let rowid: i64 = parts[2].parse().ok()?;
-        return Some((table, rowid));
-    }
-    None
 }
 
 /// Compare vault canonical graph to adapter re-normalization of sealed raw.
@@ -221,106 +209,38 @@ pub fn reproject_compare(vault: &Vault) -> Result<ReprojectReport, String> {
                 }
             }
         } else {
-            // SQLite: prefer live adapter re-read of the sealed row when native
-            // path still exists (dogfood / same machine). Else sealed native_json.
-            let mut did_adapter = false;
-            if let Some((table, rowid)) = parse_rowid_coord(&coordinate) {
-                let read_path = std::path::PathBuf::from(&path);
-                if read_path.is_file() {
-                    // Composite HWM cursor: position just below this rowid for table.
-                    let pos = serde_json::json!({ table.clone(): rowid.saturating_sub(1) });
-                    let cursor = SourceCursor {
-                        position: pos.to_string(),
-                        generation: 1,
-                        content_fingerprint: None,
-                    };
-                    match adapter.read_sqlite_batch(&ctx, &cursor, 4) {
-                        Ok((raws, emissions, _)) => {
-                            // Match the sealed rowid only (batch may include neighbors).
-                            let mut matched_env_raw: Option<String> = None;
-                            for env in &raws {
-                                let c = &env.coordinate.coordinate;
-                                if let Some((_, rid)) = parse_rowid_coord(c) {
-                                    if rid == rowid {
-                                        did_adapter = true;
-                                        if env.content_hash.hex != content_hash_hex {
-                                            report.ok = false;
-                                            if note_budget > 0 {
-                                                report.mismatches.push(format!(
-                                                    "sqlite reproject {raw_id}: adapter hash {} != sealed {content_hash_hex}",
-                                                    env.content_hash.hex
-                                                ));
-                                                note_budget -= 1;
-                                            }
-                                        }
-                                        // Deterministic raw id from adapter envelope.
-                                        let rid_str = tv_domain::ids::raw_record_id(
-                                            &installation_id,
-                                            &source_id,
-                                            c,
-                                            &env.content_hash,
-                                        )
-                                        .into_string();
-                                        matched_env_raw = Some(rid_str);
-                                        break;
-                                    }
-                                }
-                            }
-                            if let Some(eref) = matched_env_raw {
-                                report.raw_compared += 1;
-                                for em in &emissions {
-                                    if em.raw_record_id != eref {
-                                        continue;
-                                    }
-                                    report.emissions_compared += 1;
-                                    compare_emission(
-                                        conn,
-                                        &raw_id,
-                                        &em.entity,
-                                        &mut report,
-                                        &mut note_budget,
-                                    )?;
-                                }
-                            }
-                            let _ = table;
-                        }
-                        Err(_) => {
-                            // Fall through to sealed path.
+            // SQLite: sealed evidence is authoritative. Live native DBs often mutate
+            // after ingest; re-reading them causes false hard-fails on restore
+            // (dogfood-qualify). Compare sealed bytes/native_json + graph links only.
+            let _ = (adapter, &ctx);
+            report.raw_compared += 1;
+            if let Some(ref nj) = native_json {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(nj) {
+                    let nb = serde_json::to_vec(&v).unwrap_or_default();
+                    let nh = ContentHash::sha256_bytes(&nb).hex;
+                    let sealed_hex = ContentHash::sha256_bytes(&bytes).hex;
+                    // content_hash must match sealed bytes OR canonical native serialization.
+                    if nh != content_hash_hex && sealed_hex != content_hash_hex {
+                        report.ok = false;
+                        if note_budget > 0 {
+                            report.mismatches.push(format!(
+                                "sqlite sealed {raw_id}: native/bytes hash != catalog {content_hash_hex}"
+                            ));
+                            note_budget -= 1;
                         }
                     }
+                    check_events_for_raw(
+                        conn,
+                        &raw_id,
+                        Some(&v),
+                        &mut report,
+                        &mut note_budget,
+                    )?;
+                    check_sessions_for_raw(conn, &raw_id, &mut report, &mut note_budget)?;
+                    check_tools_for_raw(conn, &raw_id, &mut report, &mut note_budget)?;
                 }
-            }
-            if !did_adapter {
-                // Sealed observation path: native_json is the typed row projection.
-                report.raw_compared += 1;
-                if let Some(ref nj) = native_json {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(nj) {
-                        let nb = serde_json::to_vec(&v).unwrap_or_default();
-                        let nh = ContentHash::sha256_bytes(&nb).hex;
-                        let sealed_hex = ContentHash::sha256_bytes(&bytes).hex;
-                        // content_hash must match sealed bytes OR canonical native serialization.
-                        if nh != content_hash_hex && sealed_hex != content_hash_hex {
-                            report.ok = false;
-                            if note_budget > 0 {
-                                report.mismatches.push(format!(
-                                    "sqlite sealed {raw_id}: native/bytes hash != catalog {content_hash_hex}"
-                                ));
-                                note_budget -= 1;
-                            }
-                        }
-                        check_events_for_raw(
-                            conn,
-                            &raw_id,
-                            Some(&v),
-                            &mut report,
-                            &mut note_budget,
-                        )?;
-                        check_sessions_for_raw(conn, &raw_id, &mut report, &mut note_budget)?;
-                        check_tools_for_raw(conn, &raw_id, &mut report, &mut note_budget)?;
-                    }
-                } else {
-                    check_events_for_raw(conn, &raw_id, None, &mut report, &mut note_budget)?;
-                }
+            } else {
+                check_events_for_raw(conn, &raw_id, None, &mut report, &mut note_budget)?;
             }
         }
     }
