@@ -1,6 +1,6 @@
 # trace-vault
 
-**v1.0.0 ship track** — local-first vault for agent work traces (repository **private** until S3 GO).
+**v1.0.0** — local-first vault for agent work traces (repository **private** until S3 GO).
 
 > See [`docs/release/STATUS.md`](docs/release/STATUS.md) and [`docs/release/RC_GATE.md`](docs/release/RC_GATE.md).  
 > **Not a sole archive.** No network listeners, telemetry, or cloud services.

@@ -1,4 +1,4 @@
-# trace-vault(1) — local-first lossless agent trace warehouse
+# trace-vault(1) — local-first agent evidence vault (v1.0.0)
 
 ## Synopsis
 
@@ -23,6 +23,10 @@ init, config, discover, ingest, status, verify, doctor, rebuild, search, session
 - 4 conformance failed
 - 5 not found
 
+## Notes
+
+Not a sole archive of native provider stores. See `docs/release/V1_SOLE_ARCHIVE_DECISION.md`.
+
 ## See also
 
-README.md, docs/providers/SUPPORT_MATRIX.md
+README.md, docs/providers/SUPPORT_MATRIX.md, docs/release/STATUS.md

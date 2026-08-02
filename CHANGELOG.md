@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.0.0] — 2026-08-02
+
+### Added
+- Public **v1.0.0** ship track (Linear S0–S3): claim freeze, GA vs experimental provider matrix, sole-archive refusal
+- StarTrace `journal-upstream-pin.sqlite3` with filled PROVENANCE (upstream binary/API capture)
+- Release evidence for soak ship gate, backup→restore drill, integrity residual dispositions
+
+### Changed
+- Package version `1.0.0`; docs/STATUS/RC_GATE/CLAIM_MATRIX reframed from `0.1.0-alpha` RC language
+- Honest support classes: Pi / Claude Code / Grok / OpenCode **GA**; Codex / Hermes / OpenClaw / StarTrace **Experimental**
+
+### Notes
+- Not a sole archive. Calendar soak ≥500/21d remains the sole-archive upgrade bar.
+- Usage/cost extraction remains provisional (not invoice-grade).
+
 ## [0.1.0-alpha.4] — 2026-07-30
 
 ### Fixed (re-audit remediation)
