@@ -1,51 +1,41 @@
-# Release gate — **PRIVATE ENGINEERING ONLY** (alpha.4)
+# Release gate — v1.0.0
 
-**Verdict (amended 2026-08-02):** mechanical packaging/fixture drills may pass; **private RC nomination of audited head `cd7009ce…` is REJECTED** for live/irreplaceable histories (see `REAUDIT_REJECT_2026-08-02.md`, `RC_GATE_RESULT.md`).  
-**Public publication / open-source / product-sole-archive:** **REJECT**.  
-**Current tree:** private alpha (`0.1.0-alpha.4`); repository **must stay private**.
+**Ship target:** public **`1.0.0`**.  
+**Sole-archive / irreplaceable live history:** **REJECT** (not a v1.0.0 claim).  
+**Repository visibility:** private until Joseph GO on Linear S3; no automation may change visibility.
 
-## Blockers addressed in this remediation train
+Linear: S0–S3 · STATUS companion: `docs/release/STATUS.md`.
 
-| Blocker | Status |
-|---------|--------|
-| Cursor advances past failed batch | Fixed in `tv-ingest` pipeline |
-| StarTrace wrong schema/hash/cursor | Rebuilt adapter + binary fixtures |
-| Deletion resurrects via FTS rebuild | Redact + tombstone + filter rebuild + orphan blob drop |
-| Verify too thin | Expanded (ranges, HWM gaps, batch chain, event↔raw hash, FTS content) |
-| Session ID not installation-scoped | Fixed |
-| Tool call/result half discarded | UPSERT merge; open half = incompleteness |
-| Occurrences unused | Auto-emit on event |
-| Source fingerprint weak | v2: size + mtime_ns + dev/inode + head/tail |
-| JSON secrets indexed | Structural JSON key redaction + free-text patterns |
-| False Done on JOE-1447/1449 | Reopened; STATUS.md says alpha |
+## Verdict classes
 
-## Still open before **public** RC re-nomination
+| Intended use | v1.0.0 decision |
+|--------------|-----------------|
+| Private engineering | Allowed |
+| Synthetic fixtures | Allowed |
+| Disposable copies of native stores | Allowed with caution |
+| Public open-source release of the CLI/library | Allowed after S3 GO |
+| Sole lossless archive / delete natives | **Rejected** |
+| Invoice-grade billing | **Rejected** |
 
-- [x] Kill-9 process harness + deterministic inject faults (cursor safe)
-- [x] Actions pinned by SHA
-- [x] Dual build compare job (identity best-effort)
-- [x] Atomic restore staging + verify-before-adopt
-- [x] Fixture accounting script
-- [x] Structured independent review (`INDEPENDENT_REVIEW.md`) — private accept
-- [x] Private RC package build + drills + soak fixtures
-- [ ] Live multi-day dogfood on real provider homes (launchd started; 500/21d in progress)
-- [ ] Protected main enabled in GitHub settings (Joseph)
-- [ ] Cosign/sigstore public-trust signatures (openssl private ok for alpha)
-- [ ] Joseph explicit public publication sign-off
-- [ ] Full canonical re-projection vs raw evidence (partial: search_docs↔payload)
-- [x] Mutable SQLite HWM multi-row sample from **snapshot** (window=32)
-- [x] Source observation manifests + verify raw_count floor
-- [x] JSONL cursor-boundary digest on append
-- [x] Blob delete outbox (post-commit remove + drain on open)
-- [x] Cumulative usage monotonic field merge
-- [x] Tool dual provenance ids; tombstone-aware turn derive
-- [x] Deterministic export id + include_raw payloads
-- [x] Support-bundle config secret redaction
-- [x] Temporary SQLite snapshot cleanup + scavenger
-- [x] Portable-path source identity with path-keyed upsert reuse
-- [x] user_version check before mutating WAL pragma
+## Hard gates for public 1.0.0
+
+- [ ] S0 claim freeze (STATUS / CLAIM_MATRIX / provider GA / sole-archive language)
+- [ ] S1 integrity residuals closed or demoted with documented non-claims
+- [ ] StarTrace PROVENANCE upstream pin **or** StarTrace kept experimental
+- [ ] S2: version `1.0.0`, CI/dual-build green, artifacts (checksums/SBOM/openssl sign), docs truthful
+- [ ] S3: freeze tip re-review, Joseph GO, tag `v1.0.0`, clean macOS+Linux install
+
+## Soft / post-release (not sole-archive blockers for 1.0.0)
+
+- Live soak ≥500 steps / ≥21 calendar days (required before any sole-archive language upgrade)
+- Cosign/sigstore public-trust signatures
+- Full O(raw) verify performance productization
+- Third-party firm audit (first-party structured review acceptable for 1.0.0)
+
+## Remediation history (alpha.4)
+
+Code P0s from `REAUDIT_REJECT_2026-08-02.md` items 1–20, 22–23 closed on prior tips. Residual calendar soak + publication are tracked in Linear S1/S3, not as silent alpha.4 RC approval.
 
 ## Publication
 
-**Forbidden** until Joseph explicitly re-opens a private RC gate after independent review.  
-No automation may change visibility.
+Joseph only. Closing Linear issues ≠ public. Tag and GitHub Release attach S2 artifacts after GO.

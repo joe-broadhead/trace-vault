@@ -1,9 +1,9 @@
 # trace-vault
 
-**v0.1.0-alpha.4** — local-first vault for agent work traces (private **alpha**).
+**v1.0.0 ship track** — local-first vault for agent work traces (repository **private** until S3 GO).
 
-> **Not a public release candidate.** See [`docs/release/STATUS.md`](docs/release/STATUS.md).  
-> Repository visibility stays private. No network listeners, telemetry, or cloud services.
+> See [`docs/release/STATUS.md`](docs/release/STATUS.md) and [`docs/release/RC_GATE.md`](docs/release/RC_GATE.md).  
+> **Not a sole archive.** No network listeners, telemetry, or cloud services.
 
 ## One-sentence promise (VISION)
 
@@ -11,7 +11,7 @@
 
 Full vision: [`docs/VISION.md`](docs/VISION.md) · [issue #1](https://github.com/joe-broadhead/trace-vault/issues/1).
 
-**Alpha honesty:** not all of that is fully proven yet. Fixture-backed adapters vary in depth; verification is stronger but still not a complete zero-drop certificate; do not treat this as a sole archival system of record.
+**Honesty:** provider depth varies (see support matrix GA vs experimental); verification is strong but not a complete zero-drop certificate on multi-GB vaults; do not treat this as a sole archival system of record.
 
 ## Why it exists
 
@@ -124,7 +124,7 @@ just ci   # if just is installed
 
 ## Release candidate
 
-This tree is **`0.1.0-alpha.3`** (or later alpha). Status: [`docs/release/STATUS.md`](docs/release/STATUS.md). Gate: [`docs/release/RC_GATE.md`](docs/release/RC_GATE.md) — **not approved**.
+Ship track: **v1.0.0** (Linear S0–S3). Status: [`docs/release/STATUS.md`](docs/release/STATUS.md). Gate: [`docs/release/RC_GATE.md`](docs/release/RC_GATE.md).
 
 **Hard rule:** no automation may make this repository public. Only Joseph may change visibility and authorize any public release.
 
