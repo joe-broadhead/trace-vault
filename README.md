@@ -5,9 +5,11 @@
 > **Not a public release candidate.** See [`docs/release/STATUS.md`](docs/release/STATUS.md).  
 > Repository visibility stays private. No network listeners, telemetry, or cloud services.
 
-## One-sentence promise (aspiration / VISION)
+## One-sentence promise (VISION)
 
-**trace-vault aims to** ingest supported agent traces read-only, preserve source records with provenance, reconstruct lineage, avoid double-counting copied history, and expose a rebuildable local SQLite vault.
+> Point `trace-vault` at your agent home directories and get a private SQLite vault that ingests supported traces read-only, preserves every observed record with exact provenance, reconstructs lineage without double-counting copies, and exposes search, audit, export, backup, and deletion you can actually trust.
+
+Full vision: [`docs/VISION.md`](docs/VISION.md) · [issue #1](https://github.com/joe-broadhead/trace-vault/issues/1).
 
 **Alpha honesty:** not all of that is fully proven yet. Fixture-backed adapters vary in depth; verification is stronger but still not a complete zero-drop certificate; do not treat this as a sole archival system of record.
 
