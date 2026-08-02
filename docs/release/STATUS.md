@@ -55,4 +55,6 @@ Usage disclaimers apply (not invoice-grade).
 
 Multi-day live soak (≥500 steps / ≥21 days) remains the **sole-archive qualification** bar. It is **not** a hard blocker for public 1.0.0 while sole-archive stays refused. Progress: `docs/release/SOAK_PROGRESS.md`.
 
+Integrity residuals: [`V1_INTEGRITY_RESIDUALS.md`](V1_INTEGRITY_RESIDUALS.md).
+
 See `docs/release/RC_GATE.md` and `docs/architecture/CLAIM_MATRIX.md`.
