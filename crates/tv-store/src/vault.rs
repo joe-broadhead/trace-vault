@@ -136,6 +136,24 @@ impl Vault {
     }
 
     pub fn status(&self) -> Result<VaultStatus, StoreError> {
+        // Exact COUNT(*) on multi‑GB dogfood vaults can take minutes and blocks
+        // exclusive vault.lock (soak status timeout). Prefer meta cache unless
+        // TRACE_VAULT_STATUS_EXACT=1 forces a full recount.
+        let force_exact = std::env::var("TRACE_VAULT_STATUS_EXACT")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if !force_exact {
+            if let Some(cached) = self.status_from_meta_cache()? {
+                return Ok(cached);
+            }
+        }
+        let st = self.status_exact()?;
+        let _ = self.write_status_meta_cache(&st);
+        Ok(st)
+    }
+
+    /// Full-table COUNT status (may be slow on multi‑GB vaults).
+    pub fn status_exact(&self) -> Result<VaultStatus, StoreError> {
         let count = |table: &str| -> Result<i64, StoreError> {
             Ok(self
                 .conn
@@ -163,6 +181,73 @@ impl Vault {
             last_run_id: last.as_ref().map(|x| x.0.clone()),
             last_run_state: last.map(|x| x.1),
         })
+    }
+
+    fn status_from_meta_cache(&self) -> Result<Option<VaultStatus>, StoreError> {
+        let get = |k: &str| -> Result<Option<i64>, StoreError> {
+            let v: Option<String> = self
+                .conn
+                .query_row("SELECT value FROM meta WHERE key=?1", [k], |r| r.get(0))
+                .optional()?;
+            Ok(v.and_then(|s| s.parse().ok()))
+        };
+        let Some(raw_records) = get("stats.raw_records")? else {
+            return Ok(None);
+        };
+        let Some(sources) = get("stats.sources")? else {
+            return Ok(None);
+        };
+        let last: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, state FROM ingest_runs ORDER BY started_at DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(Some(VaultStatus {
+            root: self.root.clone(),
+            contract_version: CONTRACT_VERSION.into(),
+            schema_user_version: SCHEMA_USER_VERSION,
+            installations: get("stats.installations")?.unwrap_or(0),
+            sources,
+            raw_records,
+            sessions: get("stats.sessions")?.unwrap_or(0),
+            events: get("stats.events")?.unwrap_or(0),
+            blobs: get("stats.blobs")?.unwrap_or(0),
+            quarantine: get("stats.quarantine")?.unwrap_or(0),
+            last_run_id: last.as_ref().map(|x| x.0.clone()),
+            last_run_state: last.map(|x| x.1),
+        }))
+    }
+
+    fn write_status_meta_cache(&self, st: &VaultStatus) -> Result<(), StoreError> {
+        let put = |k: &str, v: i64| -> Result<(), StoreError> {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                params![k, v.to_string()],
+            )?;
+            Ok(())
+        };
+        put("stats.installations", st.installations)?;
+        put("stats.sources", st.sources)?;
+        put("stats.raw_records", st.raw_records)?;
+        put("stats.sessions", st.sessions)?;
+        put("stats.events", st.events)?;
+        put("stats.blobs", st.blobs)?;
+        put("stats.quarantine", st.quarantine)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('stats.updated_at', ?1)",
+            params![now_utc().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// Refresh cached entity counts (call after ingest run / rebuild).
+    pub fn refresh_status_cache(&self) -> Result<VaultStatus, StoreError> {
+        let st = self.status_exact()?;
+        self.write_status_meta_cache(&st)?;
+        Ok(st)
     }
 
     pub fn upsert_installation(&self, inst: &Installation) -> Result<(), StoreError> {
@@ -289,6 +374,8 @@ impl Vault {
                 run_id
             ],
         )?;
+        // Keep status() O(1) for multi‑GB vaults (soak / operator).
+        let _ = self.refresh_status_cache();
         Ok(())
     }
 
@@ -1104,6 +1191,18 @@ mod tests {
         let s = v.status().unwrap();
         assert_eq!(s.raw_records, 0);
         assert_eq!(s.schema_user_version, SCHEMA_USER_VERSION);
+    }
+
+    #[test]
+    fn status_meta_cache_roundtrip() {
+        let dir = tempdir().unwrap();
+        let v = Vault::init(dir.path()).unwrap();
+        let s1 = v.refresh_status_cache().unwrap();
+        assert_eq!(s1.raw_records, 0);
+        // Cached path (no exact recount) must agree after refresh.
+        let s2 = v.status().unwrap();
+        assert_eq!(s2.raw_records, 0);
+        assert_eq!(s2.sources, s1.sources);
     }
 
     #[test]

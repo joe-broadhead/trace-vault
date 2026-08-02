@@ -85,6 +85,8 @@ impl Vault {
                         run_id
                     ],
                 )?;
+                // Entity counts may change after full rebuild; refresh O(1) status cache.
+                let _ = self.refresh_status_cache();
                 Ok(s)
             }
             Err(e) => {

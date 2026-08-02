@@ -6,10 +6,10 @@
 
 | Metric | Target | Actual (this machine) |
 |--------|--------|------------------------|
-| Ingestion steps with `ingest_rc=0` | ≥ 500 | **1** successful counted step (run 7); `run_count=7` includes early failures |
-| Active calendar days | ≥ 21 | **1** (`2026-08-01`…`2026-08-02`) |
-| launchd agent | loaded hourly | **loaded** `com.trace-vault.dogfood`, last exit **0** |
-| Free disk | ≥ 5–20 GiB headroom | ~**12 GiB** free after reclaiming `/tmp/tv-*` |
+| Ingestion steps with `ingest_rc=0` | ≥ 500 | **run_count=9** early; runs 7–9 green ingest; calendar incomplete |
+| Active calendar days | ≥ 21 | **2** (`2026-08-01`…`2026-08-02`) |
+| launchd agent | loaded hourly | **loaded** `com.trace-vault.dogfood` |
+| Free disk | ≥ 5–20 GiB headroom | ~**9–11 GiB** free after cache reclaim (vault ~29 GiB) |
 
 ## Evidence locations
 
@@ -33,10 +33,11 @@ Root causes of flaky hourly steps (grounded in ops + script):
 3. **Slow `status`** — `COUNT(*)` over multi‑GB tables holds lock past next hourly tick.
 4. **run_count burn** on lock failures.
 
-Fixes on `main` (see git log for `fix(soak):*`):
+Fixes on `main` (see git log for `fix(soak):*` / status-cache):
 
 - Lock retries + soft-skip without burning `run_count`
 - Status wall-time cap (`TV_STATUS_TIMEOUT_SEC`)
+- **Meta-cached status counts** (refreshed on `finish_run` / rebuild) so multi‑GB vaults are O(1)
 - Min free-disk gate (`TV_MIN_FREE_KB`, default 5 GiB)
 - Nested ingest JSON metrics parsing
 - macOS mkdir lock (no `flock(1)`)
@@ -73,9 +74,9 @@ Live dogfood full-file backup requires external storage with ≥ vault size + he
 
 ## Ops note 2026-08-02
 
-- Disk reclaimed when free space fell near the min-free soak gate (aurum cache cleared).
+- Disk reclaimed when free space fell near the min-free soak gate (Google/Homebrew caches + debug targets).
 - launchd multi-hour ingest observed running; `run_count` still early vs 500/21d.
-- Re-audit code items + branch protection + structured re-review closed; soak is the calendar gate.
+- Re-audit **code** items + branch protection + structured re-review closed; residual gates are soak calendar + Joseph publish (optional third-party).
 
 ## Remaining for public / live-history RC (JOE-1449)
 

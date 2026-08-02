@@ -61,7 +61,7 @@ Subsequent `main` commits reference this file and the P0 ids above. Until those 
 | 2 Middle-row hard fail without proof | **Done** — hard fail unless native set proves absence |
 | 3 Mutable row capture | **Done** — full HWM sample to 100k; denser strides; event/session upsert on change |
 | 4 JSONL full prefix commitment | **Done** — `v3` chunked Merkle over entire prefix |
-| 5 Full reproject on restore | **Done** — restore: full integrity + rebuild_derived + re-verify before adopt |
+| 5 Full reproject on restore | **Done** — restore: full integrity + rebuild_derived + adapter reproject_compare + re-verify before adopt |
 | 6 StarTrace meta exact | **Done** |
 | 7 GC outbox | **Done** |
 | 8 Codex session id | **Done** |

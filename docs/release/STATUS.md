@@ -1,10 +1,10 @@
 # Release status (honest)
 
-**Status:** **alpha** — re-audit **code** items remediated on `20e0dea+`; **not** public; **not** sole archive.  
+**Status:** **alpha** — re-audit **code** items remediated on `7c04422+`; **not** public; **not** sole archive.  
 **Repository:** remains **private**. Do not publish.  
-**Re-audit:** `cd7009ce` REJECT closed by remediation train; re-review `INDEPENDENT_REREVIEW_20e0dea.md`.  
+**Re-audit:** `cd7009ce` / `2efb87f` REJECT code train closed; re-review `INDEPENDENT_REREVIEW_20e0dea.md` + reproject/status follow-ons.  
 **Still open before private RC for live history / public:** soak ≥500/21d (JOE-1428) + Joseph approval (JOE-1449).  
-**Evidence:** `REAUDIT_REJECT_2026-08-02.md`, `INDEPENDENT_REREVIEW_20e0dea.md`, `BRANCH_PROTECTION.md`, `SOAK_PROGRESS.md`.
+**Evidence:** `REAUDIT_REJECT_2026-08-02.md`, `REAUDIT_REJECT_2efb87f.md`, `AUDIT_REMEDIATION_STATUS.md`, `INDEPENDENT_REREVIEW_20e0dea.md`, `BRANCH_PROTECTION.md`, `SOAK_PROGRESS.md`.
 
 ## Why alpha (not RC)
 

@@ -629,12 +629,15 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
     }
 
     // search_docs body must equal redacted(event.payload_json). Prefer full scan
-    // (audit re-P0-2); cap at 250k for multi-GB vaults with progressive sampling.
+    // (audit re-P0-2). Cap at 250k for multi-GB vaults unless FULL_INTEGRITY.
     let search_payload_mismatches = {
         let total_docs: i64 = conn
             .query_row("SELECT COUNT(*) FROM search_docs", [], |r| r.get(0))
             .unwrap_or(0);
-        let limit = if total_docs <= 250_000 {
+        let full_integrity = std::env::var("TRACE_VAULT_FULL_INTEGRITY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let limit = if full_integrity || total_docs <= 250_000 {
             total_docs
         } else {
             250_000
