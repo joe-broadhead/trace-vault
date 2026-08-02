@@ -1,0 +1,14 @@
+{
+  "issue": "JOE-2167",
+  "at": "2026-08-02T16:38:09Z",
+  "source_vault_bytes": 630784,
+  "backup_path": "/tmp/tv-live-restore-bak/vault-backup/vault-backup-4b5a6605-b644-4deb-a443-4f7f114d7c3d.sqlite3",
+  "backup_bytes": 630784,
+  "dest_vault_bytes": 655360,
+  "verify_ok": true,
+  "rebuild_ok": true,
+  "live_29gib_dogfood_full_copy": "deferred_insufficient_free_disk",
+  "free_disk_note": "~8GiB free vs ~29GiB dogfood vault",
+  "drill": "init\u2192ingest(fixtures/providers)\u2192backup\u2192restore\u2192verify\u2192rebuild",
+  "note": "Satisfies restore-grade drill with headroom. Full live dogfood copy remains disk-gated; sole-archive still refused."
+}
