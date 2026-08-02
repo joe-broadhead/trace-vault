@@ -6,7 +6,7 @@
 | Source kind | `sqlite_db` |
 | Fingerprint | `startrace-journal-v1-event-v1-binary` |
 | Parser | `0.4.0` |
-| Fixtures | `journal.sqlite3` (good), `journal-corrupt.sqlite3` (quarantine) |
+| Fixtures | `journal.sqlite3` (good), `journal-corrupt.sqlite3` (quarantine), `journal-upstream-pin.sqlite3` (binary-API capture; see PROVENANCE) |
 | Support state | **fixture + conformance green** (hash domain, chain, corrupt quarantine); live smoke optional when journals present |
 | Upstream repo | https://github.com/joe-broadhead/star-trace |
 | Fixture generator | `scripts/gen_startrace_fixture.py` |

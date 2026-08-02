@@ -13,7 +13,7 @@ all eight as production-supported.
 | Codex | `codex` | jsonl_file | codex-rollout-v1 | 0.2.0 | **Experimental** (shallow session model) |
 | Hermes | `hermes` | sqlite_db | hermes-state-v1:schema=* | 0.2.0 | **Experimental** (sessions/messages only; FTS never ingested) |
 | OpenClaw | `openclaw` | sqlite_db, jsonl_file | openclaw-sqlite-v1, openclaw-jsonl-v3 | 0.2.0 | **Experimental** |
-| StarTrace | `startrace` | sqlite_db | startrace-journal-v1-event-v1-binary | 0.4.0 | **Experimental** until upstream-pinned PROVENANCE |
+| StarTrace | `startrace` | sqlite_db | startrace-journal-v1-event-v1-binary | 0.4.0 | **Experimental** (upstream pin filled; live coverage still thin) |
 
 ## Class definitions
 
