@@ -3,7 +3,7 @@
 **Target:** public **`1.0.0`** (Linear S0–S3).  
 **Current package on this branch tip:** see `Cargo.toml` (bumped in S2).  
 **Repository:** private until S3 Joseph GO + publish.  
-**Sole archive / irreplaceable live history:** **not claimed** for v1.0.0 (see claim freeze).
+**Sole archive / irreplaceable live history:** **not claimed** for v1.0.0 — see [`V1_SOLE_ARCHIVE_DECISION.md`](V1_SOLE_ARCHIVE_DECISION.md).
 
 Linear: [JOE-2163](https://linear.app/joe-broadhead/issue/JOE-2163) · project ship track S0–S3.
 
