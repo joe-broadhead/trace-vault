@@ -154,15 +154,15 @@ pub fn scavenge_stale_snapshots(snap_dir: &Path) {
 }
 
 /// How many trailing rowids (including HWM) to content-sample per table.
-/// Covers in-place updates below the tip, not only the max row (audit re-P0-1).
-/// Trailing window when a full 1..=HWM sample would be too large.
+/// Used only for *legacy* sample-format comparison; integrity path uses full commits.
 pub const HWM_SAMPLE_WINDOW: i64 = 256;
-/// Full dense sample for tables with HWM at or below this (audit re-P0-3).
-/// Raised so mid-table mutations are not sampling-dependent on typical corpora.
-pub const HWM_FULL_SAMPLE_MAX: i64 = 100_000;
-/// Cap for storing explicit native rowid lists in the observation manifest.
+/// @deprecated integrity no longer samples — kept for parser compatibility.
+pub const HWM_FULL_SAMPLE_MAX: i64 = i64::MAX;
+/// Cap for storing explicit native rowid lists in the observation manifest body.
+/// Above this, only the cryptographic set commitment is stored.
 pub const NATIVE_ROWID_LIST_MAX: i64 = 100_000;
 
+/// Full SHA-256 hex of type-tagged row content (audit re-P0-2: not a 16-char prefix).
 fn hash_sqlite_row(conn: &Connection, table: &str, rowid: i64) -> Option<String> {
     let sql = format!("SELECT * FROM \"{table}\" WHERE rowid=?1");
     let mut stmt = conn.prepare(&sql).ok()?;
@@ -192,8 +192,7 @@ fn hash_sqlite_row(conn: &Connection, table: &str, rowid: i64) -> Option<String>
             Ok(cells.join("\x1f"))
         })
         .ok()?;
-    let h = ContentHash::sha256_bytes(row.as_bytes());
-    Some(h.hex[..16.min(h.hex.len())].to_string())
+    Some(ContentHash::sha256_bytes(row.as_bytes()).hex)
 }
 
 /// Row sample string for cross-run mutation compare.
@@ -236,31 +235,16 @@ pub fn sqlite_hwm_content_parts(path: &Path, position: &str) -> Result<String, S
         if exists == 0 {
             continue;
         }
-        // Full 1..=HWM when small enough; else first 16 + stride + trailing window.
-        let mut rids: Vec<i64> = Vec::new();
-        if hwm <= HWM_FULL_SAMPLE_MAX {
-            for rid in 1..=hwm {
-                rids.push(rid);
-            }
-        } else {
-            let first_n = 16i64.min(hwm);
-            for rid in 1..=first_n {
-                rids.push(rid);
-            }
-            // Stride so mid-table mutations are still likely caught.
-            let stride = (hwm / 512).clamp(1, 1024);
-            let mut rid = first_n + stride;
-            while rid < hwm - HWM_SAMPLE_WINDOW {
-                rids.push(rid);
-                rid += stride;
-            }
-            let start = (hwm - HWM_SAMPLE_WINDOW + 1).max(1);
-            for rid in start..=hwm {
-                rids.push(rid);
-            }
-        }
-        rids.sort_unstable();
-        rids.dedup();
+        // Integrity: hash **every** native row actually present at or below HWM
+        // (audit re-P0-2). Sparse deletes appear as absence; no stride sampling.
+        let sql = format!(
+            "SELECT rowid FROM \"{table}\" WHERE rowid >= 1 AND rowid <= ?1 ORDER BY rowid"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rids: Vec<i64> = stmt
+            .query_map([hwm], |r| r.get(0))?
+            .filter_map(|x| x.ok())
+            .collect();
         for rid in rids {
             if let Some(h) = hash_sqlite_row(&conn, table, rid) {
                 parts.push(format!("{key}@{rid}:{h}"));
@@ -337,121 +321,124 @@ pub fn hwm_sample_mutated(prev_parts: &str, new_parts: &str) -> bool {
     false
 }
 
-/// Exact native rowids present in the snapshot for each HWM table key (audit re-P0-1).
-///
-/// Returns map of cursor key → sorted rowids actually present (not inferred dense 1..=HWM).
-/// When total exceeds [`NATIVE_ROWID_LIST_MAX`], returns a hash commitment only
-/// (`rowids_hash`) and empty lists with `rowids_truncated=true`.
-pub fn sqlite_native_rowid_sets(
+/// Independent native snapshot inventory (audit re-P0-1).
+/// Enumerates **all** user tables — not only adapter cursor keys.
+pub fn sqlite_independent_source_inventory(
     path: &Path,
-    position: &str,
 ) -> Result<serde_json::Value, SnapshotError> {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(position) else {
-        return Ok(serde_json::json!({ "tables": {} }));
-    };
-    let Some(map) = v.as_object() else {
-        return Ok(serde_json::json!({ "tables": {} }));
-    };
     let uri = format!("file:{}?mode=ro", path_as_uri(path));
     let conn = Connection::open_with_flags(
         &uri,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
     )?;
+    let table_names: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.filter_map(|x| x.ok()).collect()
+    };
     let mut tables = serde_json::Map::new();
     let mut total: i64 = 0;
-    let mut all_parts: Vec<String> = Vec::new();
-    for (key, val) in map {
-        if key.contains('#') {
-            continue;
-        }
-        let hwm = val.as_i64().unwrap_or(0);
-        if hwm <= 0 {
-            continue;
-        }
-        let Some(table) = hwm_key_to_table(key) else {
-            continue;
-        };
-        let exists: i64 = conn
+    let mut commit_parts: Vec<String> = Vec::new();
+    let mut rid_parts: Vec<String> = Vec::new();
+    for table in &table_names {
+        let max_rid: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
-                [table],
+                &format!("SELECT COALESCE(MAX(rowid), 0) FROM \"{table}\""),
+                [],
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        if exists == 0 {
-            continue;
-        }
-        // All rowids present at or below HWM (sparse deletes appear as absence).
-        let sql = format!(
-            "SELECT rowid FROM \"{table}\" WHERE rowid >= 1 AND rowid <= ?1 ORDER BY rowid"
-        );
-        let mut stmt = conn.prepare(&sql)?;
+        let count: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        let mut stmt = conn.prepare(&format!("SELECT rowid FROM \"{table}\" ORDER BY rowid"))?;
         let ids: Vec<i64> = stmt
-            .query_map([hwm], |r| r.get(0))?
+            .query_map([], |r| r.get(0))?
             .filter_map(|x| x.ok())
             .collect();
         total += ids.len() as i64;
         for id in &ids {
-            all_parts.push(format!("{key}:{id}"));
+            rid_parts.push(format!("{table}:{id}"));
+            if let Some(h) = hash_sqlite_row(&conn, table, *id) {
+                commit_parts.push(format!("{table}@{id}:{h}"));
+            }
         }
+        let inline = ids.len() as i64 <= NATIVE_ROWID_LIST_MAX;
         tables.insert(
-            key.clone(),
+            table.clone(),
             serde_json::json!({
-                "hwm": hwm,
-                "native_count": ids.len(),
-                "rowids": ids,
+                "native_max_rowid": max_rid,
+                "native_count": count,
+                "rowids": if inline { serde_json::json!(ids) } else { serde_json::Value::Null },
+                "rowids_inline": inline,
             }),
         );
     }
-    all_parts.sort();
-    let rowids_hash = ContentHash::sha256_bytes(all_parts.join("\n").as_bytes()).hex;
-    let truncated = total > NATIVE_ROWID_LIST_MAX;
-    if truncated {
-        // Drop inline lists; keep counts + cryptographic commitment.
-        for (_k, v) in tables.iter_mut() {
-            if let Some(obj) = v.as_object_mut() {
-                obj.insert("rowids".into(), serde_json::Value::Null);
-                obj.insert("rowids_inline".into(), serde_json::json!(false));
-            }
-        }
-    }
+    commit_parts.sort();
+    rid_parts.sort();
     Ok(serde_json::json!({
+        "kind": "sqlite_independent_inventory",
+        "schema": 2,
         "tables": tables,
-        "rowids_hash": rowids_hash,
-        "rowids_truncated": truncated,
+        "table_names": table_names,
+        "content_set_hash": ContentHash::sha256_bytes(commit_parts.join("\n").as_bytes()).hex,
+        "rowids_hash": ContentHash::sha256_bytes(rid_parts.join("\n").as_bytes()).hex,
         "total_native_rowids": total,
+        "independent_of_adapter_cursor": true,
     }))
 }
 
+/// Back-compat wrapper: independent inventory (+ optional cursor annotation).
+pub fn sqlite_native_rowid_sets(
+    path: &Path,
+    position: &str,
+) -> Result<serde_json::Value, SnapshotError> {
+    let mut inv = sqlite_independent_source_inventory(path)?;
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(position) {
+        if let Some(obj) = inv.as_object_mut() {
+            obj.insert("adapter_cursor".into(), v);
+        }
+    }
+    Ok(inv)
+}
+
 /// Build a structured observation manifest for a SQLite snapshot + cursor.
+/// Inventory is independent of the adapter cursor (audit re-P0-1).
 pub fn sqlite_observation_manifest(
     path: &Path,
     position: &str,
     generation: u64,
 ) -> Result<serde_json::Value, SnapshotError> {
     let parts = sqlite_hwm_content_parts(path, position)?;
-    let native = sqlite_native_rowid_sets(path, position)?;
+    let inventory = sqlite_independent_source_inventory(path)?;
+    let file_fp = crate::jsonl::file_fingerprint(path).unwrap_or_default();
     let Ok(v) = serde_json::from_str::<serde_json::Value>(position) else {
         return Ok(serde_json::json!({
             "kind": "sqlite",
             "generation": generation,
             "position": position,
-            "sample": parts,
-            "native_rowids": native,
+            "provisional": false,
+            "independent_inventory": inventory,
+            "row_sample": parts,
+            "sample_format": "key@rid:sha256",
+            "snapshot_file_fp": file_fp,
         }));
     };
-    let mut tables = serde_json::Map::new();
+    let mut cursor_tables = serde_json::Map::new();
     if let Some(map) = v.as_object() {
         for (key, val) in map {
             if key.contains('#') {
                 continue;
             }
             let hwm = val.as_i64().unwrap_or(0);
-            tables.insert(
+            cursor_tables.insert(
                 key.clone(),
                 serde_json::json!({
-                    "hwm": hwm,
-                    "sample_window": HWM_SAMPLE_WINDOW,
+                    "adapter_hwm": hwm,
                 }),
             );
         }
@@ -460,11 +447,13 @@ pub fn sqlite_observation_manifest(
         "kind": "sqlite",
         "generation": generation,
         "position": position,
-        "tables": tables,
+        "provisional": false,
+        "adapter_cursor_tables": cursor_tables,
+        "independent_inventory": inventory,
         "row_sample": parts,
-        "sample_format": "key@rid:hash16",
-        "native_rowids": native,
-        "native_rowids_schema": "v1",
+        "sample_format": "key@rid:sha256",
+        "snapshot_file_fp": file_fp,
+        "native_rowids_schema": "v2_independent",
     }))
 }
 

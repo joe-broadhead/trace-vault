@@ -372,6 +372,43 @@ impl Vault {
                 .optional()?;
             if existing.is_some() {
                 stats.previously_seen += 1;
+                // force_rescan: restore sealed raw bytes when tombstone left redacted body
+                // (audit re-P1-1).
+                if force_rescan {
+                    let payload_json = match &rec.payload {
+                        RawPayload::Inline { .. } => {
+                            let bytes = rec.payload.decode_inline().unwrap_or_default();
+                            if bytes.len() > inline_threshold {
+                                // Keep existing blob path if already content-addressed.
+                                serde_json::to_string(&rec.payload).unwrap_or_default()
+                            } else {
+                                serde_json::to_string(&rec.payload).unwrap_or_default()
+                            }
+                        }
+                        other => serde_json::to_string(other).unwrap_or_default(),
+                    };
+                    let native_s = rec
+                        .native_json
+                        .as_ref()
+                        .and_then(|v| serde_json::to_string(v).ok());
+                    let parse_state = match rec.parse_state {
+                        ParseState::Complete => "complete",
+                        ParseState::Partial => "partial",
+                        ParseState::Unknown => "unknown",
+                        ParseState::Excluded => "excluded",
+                        ParseState::Quarantined => "quarantined",
+                        ParseState::Failed => "failed",
+                    };
+                    let _ = tx.execute(
+                        "UPDATE raw_records SET
+                           payload_json=?2,
+                           native_json=?3,
+                           parse_state=?4,
+                           parse_reason=NULL
+                         WHERE id=?1",
+                        params![raw_id, payload_json, native_s, parse_state],
+                    );
+                }
                 // Do not insert raw again; emissions for this raw are still in `emissions`
                 // and must respect tombstones (handled below).
                 continue;
@@ -512,14 +549,10 @@ impl Vault {
             )
             .into_string();
             if force_rescan {
-                // Lift tombstone and restore excluded raw for re-observation (audit re-P0-11).
+                // Lift tombstone; payload body restored in previously_seen path above
+                // when re-observed with same content hash (audit re-P1-1).
                 let _ = tx.execute(
                     "DELETE FROM tombstones WHERE entity_kind='raw_record' AND entity_id=?1",
-                    params![raw_id],
-                );
-                let _ = tx.execute(
-                    "UPDATE raw_records SET parse_state='normalized', parse_reason=NULL
-                     WHERE id=?1 AND parse_state IN ('excluded','tombstoned')",
                     params![raw_id],
                 );
                 continue;
@@ -566,7 +599,9 @@ impl Vault {
                              WHEN sessions.metadata_json LIKE '%\"tombstoned\":true%'
                                THEN sessions.metadata_json
                              ELSE excluded.metadata_json END,
-                           raw_record_id=COALESCE(sessions.raw_record_id, excluded.raw_record_id)",
+                           -- Always rebind to the observation that supplied latest state
+                           -- (audit re-P0-4); prior raw kept via occurrences.
+                           raw_record_id=excluded.raw_record_id",
                         params![
                             s.id,
                             s.provider,
@@ -597,13 +632,12 @@ impl Vault {
                            content_hash_hex=excluded.content_hash_hex,
                            payload_json=excluded.payload_json,
                            parent_event_id=COALESCE(excluded.parent_event_id, events.parent_event_id),
-                           raw_record_id=CASE
-                             WHEN events.raw_record_id IS NULL OR events.raw_record_id=''
-                               THEN excluded.raw_record_id
-                             ELSE events.raw_record_id END
+                           -- Rebind to newest observation (audit re-P0-4).
+                           raw_record_id=excluded.raw_record_id
                          WHERE events.content_hash_hex IS NULL
                             OR events.content_hash_hex != excluded.content_hash_hex
-                            OR events.payload_json != excluded.payload_json",
+                            OR events.payload_json != excluded.payload_json
+                            OR events.raw_record_id != excluded.raw_record_id",
                         params![
                             e.id,
                             e.session_id,
@@ -862,7 +896,7 @@ impl Vault {
                         "raw_count": raw_count,
                         "provisional": true,
                         "coordinates_truncated": true,
-                        "note": "auto-stub after batch commit; pipeline replaces with native-derived manifest"
+                        "note": "auto-stub after batch commit; pipeline replaces with independent inventory; verify hard-fails while provisional"
                     }),
                 );
             }

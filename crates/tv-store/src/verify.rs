@@ -762,6 +762,21 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                 }
                 let v: serde_json::Value =
                     serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                // Provisional self-derived manifests are not restore-grade (audit re-P0-1).
+                let provisional = v
+                    .get("provisional")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false)
+                    || v.get("kind").and_then(|x| x.as_str()) == Some("provisional");
+                if provisional {
+                    manifest_issues += 1;
+                    if note_budget > 0 {
+                        notes.push(format!(
+                            "source_manifest source={sid} gen={gen}: provisional=true (incomplete observation; not restore-grade)"
+                        ));
+                        note_budget -= 1;
+                    }
+                }
                 let declared = v.get("raw_count").and_then(|x| x.as_i64()).unwrap_or(-1);
                 if declared < 0 {
                     continue;
@@ -1600,14 +1615,17 @@ fn load_native_rowid_maps(
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
             continue;
         };
-        let Some(native) = v.get("native_rowids").and_then(|x| x.get("tables")) else {
-            continue;
-        };
-        let Some(map) = native.as_object() else {
+        // Prefer independent inventory (v2); fall back to legacy native_rowids.
+        let native = v
+            .get("independent_inventory")
+            .and_then(|x| x.get("tables"))
+            .or_else(|| v.get("native_rowids").and_then(|x| x.get("tables")));
+        let Some(map) = native.and_then(|x| x.as_object()) else {
             continue;
         };
         let mut tables = std::collections::BTreeMap::new();
         for (key, val) in map {
+            // Independent inventory uses physical table names; also accept adapter keys.
             let table = normalize_hwm_table_key(key);
             let ids: Vec<i64> = val
                 .get("rowids")
@@ -1615,7 +1633,11 @@ fn load_native_rowid_maps(
                 .map(|a| a.iter().filter_map(|v| v.as_i64()).collect())
                 .unwrap_or_default();
             if !ids.is_empty() {
-                tables.insert(table, ids);
+                tables.insert(table.clone(), ids.clone());
+                // Also index by physical name when different.
+                if table != *key {
+                    tables.insert(key.clone(), ids);
+                }
             }
         }
         if !tables.is_empty() {

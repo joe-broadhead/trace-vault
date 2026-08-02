@@ -514,13 +514,25 @@ impl Vault {
                 let _native = u.native_cost.filter(|c| *c > 0.0);
                 let estimated = est.or(u.native_cost.filter(|c| *c == 0.0));
                 let model_key = u.model.clone().unwrap_or_else(|| "_".into());
+                // Epoch participates in identity for non-cumulative rows (audit re-P0-14).
+                let epoch_key = v
+                    .get("timestamp")
+                    .or_else(|| v.get("time"))
+                    .or_else(|| v.get("occurred_at"))
+                    .and_then(|x| {
+                        x.as_str()
+                            .map(|s| s.to_string())
+                            .or_else(|| x.as_i64().map(|n| n.to_string()))
+                    })
+                    .unwrap_or_else(|| format!("evt:{eid}"));
                 let id = if cumulative {
                     // One row per session+model: keep the max running total.
                     DeterministicId::from_parts("usage", &[&sid, &model_key, "cum"]).into_string()
                 } else if idx == 0 {
-                    DeterministicId::from_parts("usage", &[&eid]).into_string()
+                    DeterministicId::from_parts("usage", &[&eid, &epoch_key]).into_string()
                 } else {
-                    DeterministicId::from_parts("usage", &[&eid, &idx.to_string()]).into_string()
+                    DeterministicId::from_parts("usage", &[&eid, &epoch_key, &idx.to_string()])
+                        .into_string()
                 };
 
                 if cumulative {

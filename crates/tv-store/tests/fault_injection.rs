@@ -416,6 +416,19 @@ fn tombstone_blocks_tool_resurrection_on_reingest() {
         tools_after_re, 0,
         "tombstoned raw must not resurrect tool_executions"
     );
+    // Replace provisional batch stub with a complete observation (pipeline does this).
+    v.record_source_observation_manifest(
+        &src.id,
+        1,
+        "jsonl",
+        &serde_json::json!({
+            "kind": "jsonl",
+            "generation": 1,
+            "provisional": false,
+            "coordinates_truncated": true
+        }),
+    )
+    .unwrap();
     let rep = v.verify().unwrap();
     assert_eq!(rep.tombstoned_graph_leaks, 0);
     assert!(rep.ok, "verify after tombstone reingest: {:?}", rep.notes);
@@ -598,6 +611,18 @@ fn post_commit_interrupt_leaves_consistent_counts() {
         // Each commit is a durability boundary: count matches commits so far.
         assert_eq!(v.status().unwrap().raw_records, (i + 1) as i64);
     }
+    v.record_source_observation_manifest(
+        &src.id,
+        1,
+        "jsonl",
+        &serde_json::json!({
+            "kind": "jsonl",
+            "generation": 1,
+            "provisional": false,
+            "coordinates_truncated": true
+        }),
+    )
+    .unwrap();
     let rep = v.verify().unwrap();
     assert!(rep.ok, "verify after commits: {:?}", rep);
     assert_eq!(v.status().unwrap().raw_records, 5);

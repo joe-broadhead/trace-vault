@@ -67,6 +67,19 @@ fn insert_n(v: &mut Vault, n: usize, prefix: &str) {
         .unwrap();
         before = after;
     }
+    // Production pipeline writes an independent observation; unit path replaces provisional.
+    v.record_source_observation_manifest(
+        &src.id,
+        1,
+        "jsonl",
+        &serde_json::json!({
+            "kind": "jsonl",
+            "generation": 1,
+            "provisional": false,
+            "coordinates_truncated": true
+        }),
+    )
+    .unwrap();
 }
 
 #[test]

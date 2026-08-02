@@ -157,7 +157,8 @@ impl Vault {
             std::env::set_var("TRACE_VAULT_FULL_INTEGRITY", "1");
             let staged = Vault::open(&staging)?;
             let rep = staged.verify()?;
-            if !rep.ok || rep.sqlite_hwm_issues > 0 || rep.raw_hash_mismatches > 0 {
+            let provisional = rep.notes.iter().any(|n| n.contains("provisional=true"));
+            if !rep.ok || rep.sqlite_hwm_issues > 0 || rep.raw_hash_mismatches > 0 || provisional {
                 match prev {
                     Some(v) => std::env::set_var("TRACE_VAULT_FULL_INTEGRITY", v),
                     None => std::env::remove_var("TRACE_VAULT_FULL_INTEGRITY"),
@@ -165,8 +166,8 @@ impl Vault {
                 drop(staged);
                 let _ = fs::remove_dir_all(&staging);
                 return Err(crate::vault::StoreError::Invalid(format!(
-                    "restore staging verify failed: ok={} hwm={} hash={} notes={:?}",
-                    rep.ok, rep.sqlite_hwm_issues, rep.raw_hash_mismatches, rep.notes
+                    "restore staging verify failed: ok={} hwm={} hash={} provisional={} notes={:?}",
+                    rep.ok, rep.sqlite_hwm_issues, rep.raw_hash_mismatches, provisional, rep.notes
                 )));
             }
             // Rebuild derived projections from sealed raw/canonical base and re-verify
