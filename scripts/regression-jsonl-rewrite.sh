@@ -1,17 +1,13 @@
 #!/usr/bin/env bash
-# Regression gate: JSONL mid-file rewrite must NOT be double-counted as a new
+# Regression gate: a JSONL mid-file rewrite must NOT be double-counted as a new
 # unique execution (VISION invariants: "copied history is not double-counted as
 # unique executions"; "a rewrite of a JSONL mid-file is detectable rather than
 # silently absorbed").
 #
-# This is a KNOWN-RED regression gate on 0.1.0-alpha.4: rewriting a byte in an
-# already-consumed region of a JSONL source and re-ingesting currently inflates
-# raw_count/event_count/occurrence_count by 1 (a phantom unique execution) and
-# surfaces later only as a jsonl_range_issue. See trace-vault issue <TODO>.
-#
-# Deliberately NOT wired into ci.yml while the defect is open (it would fail the
-# build). Re-run manually; it exits non-zero while the defect is present.
-# Ref: github.com/joe-broadhead/trace-vault/issues/2 · linear JOE-1973
+# Expected behavior (fixed): rewriting a byte in an already-consumed region and
+# re-ingesting quarantines the rewritten record as `jsonl_mid_file_rewrite` —
+# event_count / occurrence_count stay unchanged (no phantom execution), while the
+# anomaly is explicit (quarantine_count=1) and the original sealed raw is preserved.
 #
 # Usage: TRACE_VAULT_BIN=./target/release/trace-vault scripts/regression-jsonl-rewrite.sh
 set -uo pipefail
@@ -31,24 +27,31 @@ SRC=$(mktemp -d /tmp/tv-regress-src.XXXXXX)
 trap 'rm -rf "$VAULT" "$SRC"' EXIT
 cp "$FIXTURE" "$SRC/"
 
-raw_count() { "$BIN" --json --vault "$VAULT" verify | python3 -c "import sys,json; print(json.load(sys.stdin)['raw_count'])"; }
+vjson() { "$BIN" --json --vault "$VAULT" verify; }
+field() { python3 -c "import sys,json; print(json.load(sys.stdin)['$1'])"; }
 
 "$BIN" --vault "$VAULT" init >/dev/null
 "$BIN" --vault "$VAULT" ingest --root "$SRC" --rebuild >/dev/null
-BASELINE=$(raw_count)
+BASE_EVENT=$(vjson | field event_count)
+BASE_OCC=$(vjson | field occurrence_count)
 
 # Rewrite ONE content byte in record id=3, keeping id + valid JSON.
 sed -i 's/"testing"/"tasting"/' "$SRC/rewrite-doublecount.jsonl"
-
 "$BIN" --vault "$VAULT" ingest --root "$SRC" >/dev/null
-AFTER=$(raw_count)
 
-if [[ "$AFTER" -gt "$BASELINE" ]]; then
-  echo "REGRESSION FAIL (defect present): JSONL mid-file rewrite was double-counted as a new unique execution (raw_count $BASELINE -> $AFTER)."
-  echo "DETECT:inflated baseline=$BASELINE after=$AFTER"
+AFTER_EVENT=$(vjson | field event_count)
+AFTER_OCC=$(vjson | field occurrence_count)
+QUAR=$(vjson | field quarantine_count)
+
+echo "DETECT:event=$BASE_EVENT->$AFTER_EVENT occ=$BASE_OCC->$AFTER_OCC quarantine=$QUAR"
+
+if [[ "$AFTER_EVENT" -gt "$BASE_EVENT" || "$AFTER_OCC" -gt "$BASE_OCC" ]]; then
+  echo "REGRESSION FAIL: mid-file rewrite was double-counted as a new unique execution (event $BASE_EVENT->$AFTER_EVENT, occ $BASE_OCC->$AFTER_OCC)."
   exit 1
-else
-  echo "REGRESSION PASS: raw_count unchanged ($BASELINE -> $AFTER); rewrite was not double-counted."
-  echo "DETECT:ok baseline=$BASELINE after=$AFTER"
-  exit 0
 fi
+if [[ "$QUAR" -lt 1 ]]; then
+  echo "REGRESSION FAIL: mid-file rewrite was NOT quarantined (quarantine_count=$QUAR); it must be an explicit anomaly."
+  exit 1
+fi
+echo "REGRESSION PASS: occurrences/events unchanged ($BASE_EVENT->$AFTER_EVENT); rewrite quarantined (count=$QUAR); no phantom unique execution."
+exit 0
