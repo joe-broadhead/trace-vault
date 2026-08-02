@@ -719,18 +719,26 @@ fn run() -> Result<i32> {
             Ok(0)
         }
         Command::Restore { from, to } => {
-            // open source only to validate it exists; restore copies file
             if !from.exists() {
                 bail!("backup not found: {}", from.display());
             }
-            // use a temp vault handle? restore is associated method - open any vault or use static
-            // Create empty dest via init path on a throwaway open of existing if possible
             let helper = if root.exists() {
                 Vault::open(&root)?
             } else {
                 Vault::init(&root)?
             };
-            let path = helper.restore_from(&from, &to)?;
+            // Adapter reproject compare against sealed raw before adopt (audit re-P0-3).
+            let path = helper.restore_from_with_reproject(&from, &to, |staged| {
+                let rep = tv_ingest::reproject_compare(staged)
+                    .map_err(tv_store::vault::StoreError::Invalid)?;
+                if !rep.ok {
+                    return Err(tv_store::vault::StoreError::Invalid(format!(
+                        "canonical reproject compare failed: compared={} mismatches={:?}",
+                        rep.raw_compared, rep.mismatches
+                    )));
+                }
+                Ok(())
+            })?;
             print_out(
                 json,
                 ndjson,

@@ -35,7 +35,8 @@ identical = ident.lower()=="true"
 # Soft-fail on identity: both builds must succeed; report identity truthfully.
 # CI can use hard-fail via DUAL_BUILD_REQUIRE_IDENTICAL=1
 import os
-require = os.environ.get("DUAL_BUILD_REQUIRE_IDENTICAL","0") in ("1","true","yes")
+# Default hard-fail on non-identity (audit re-P0 dual-build gate). Opt out with DUAL_BUILD_REQUIRE_IDENTICAL=0.
+require = os.environ.get("DUAL_BUILD_REQUIRE_IDENTICAL","1") not in ("0","false","no")
 passed = identical if require else True
 report={
   "kind":"dual_build_compare",
@@ -45,7 +46,7 @@ report={
   "source_date_epoch": 1700000000,
   "require_identical": require,
   "passed": passed,
-  "note": "Set DUAL_BUILD_REQUIRE_IDENTICAL=1 to fail CI on non-identical binaries. Absolute paths may break identity.",
+  "note": "Hard-fails unless DUAL_BUILD_REQUIRE_IDENTICAL=0. Use SOURCE_DATE_EPOCH and separate target dirs.",
 }
 json.dump(report, open(out,"w"), indent=2)
 print(json.dumps(report, indent=2))

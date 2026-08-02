@@ -53,14 +53,53 @@ impl Vault {
         let bytes = fs::read(&dest)?;
         let sha = tv_domain::hash::ContentHash::sha256_bytes(&bytes);
         let enc = self.encryption_enabled();
+        // Inventory blob files (path + sha256) for restore qualification (audit re-P1-2).
+        let mut blob_files = Vec::new();
+        let blobs_copy = dest_dir.join(format!("blobs-{id}"));
+        if blobs_copy.is_dir() {
+            fn walk(dir: &Path, root: &Path, out: &mut Vec<serde_json::Value>) {
+                if let Ok(rd) = fs::read_dir(dir) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if p.is_dir() {
+                            walk(&p, root, out);
+                        } else if p.is_file() {
+                            if let Ok(b) = fs::read(&p) {
+                                let rel = p.strip_prefix(root).unwrap_or(&p);
+                                let h = tv_domain::hash::ContentHash::sha256_bytes(&b);
+                                out.push(serde_json::json!({
+                                    "path": rel.display().to_string(),
+                                    "sha256": h.hex,
+                                    "bytes": b.len(),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            walk(&blobs_copy, &blobs_copy, &mut blob_files);
+        }
+        let key_fp = {
+            let kp = self.root.join("keys").join("master.key");
+            if kp.exists() {
+                fs::read(&kp)
+                    .ok()
+                    .map(|b| tv_domain::hash::ContentHash::sha256_bytes(&b).hex)
+            } else {
+                None
+            }
+        };
         let manifest = serde_json::json!({
             "kind": "vault_backup_manifest",
-            "schema": 1,
+            "schema": 2,
             "backup_id": id,
             "created_at": now_utc().to_rfc3339(),
             "sqlite_sha256": sha.hex,
             "sqlite_bytes": meta.len(),
             "encryption_enabled": enc,
+            "encryption_key_sha256": key_fp,
+            "blob_files": blob_files,
+            "blob_file_count": blob_files.len(),
             "schema_user_version": tv_domain::SCHEMA_USER_VERSION,
             "contract_version": tv_domain::CONTRACT_VERSION,
         });
@@ -77,11 +116,26 @@ impl Vault {
     /// Restore into `dest_root` via a staging directory, verify, then atomically adopt.
     /// On verification failure the staging tree is discarded and `dest_root` is left untouched
     /// (or removed if we created it empty for adoption).
+    ///
+    /// `canonical_reproject` runs after structural verify + derived rebuild (audit re-P0-3).
+    /// Pass `|_| Ok(())` for unit tests; production CLI supplies adapter reproject compare.
     pub fn restore_from(
         &self,
         backup_sqlite: &Path,
         dest_root: &Path,
     ) -> Result<PathBuf, crate::vault::StoreError> {
+        self.restore_from_with_reproject(backup_sqlite, dest_root, |_| Ok(()))
+    }
+
+    pub fn restore_from_with_reproject<F>(
+        &self,
+        backup_sqlite: &Path,
+        dest_root: &Path,
+        mut canonical_reproject: F,
+    ) -> Result<PathBuf, crate::vault::StoreError>
+    where
+        F: FnMut(&Vault) -> Result<(), crate::vault::StoreError>,
+    {
         if !backup_sqlite.exists() {
             return Err(crate::vault::StoreError::NotFound(
                 backup_sqlite.display().to_string(),
@@ -170,8 +224,8 @@ impl Vault {
                     rep.ok, rep.sqlite_hwm_issues, rep.raw_hash_mismatches, provisional, rep.notes
                 )));
             }
-            // Rebuild derived projections from sealed raw/canonical base and re-verify
-            // so restore adoption is not trust-on-stale search/usage graphs alone.
+            // Rebuild derived projections, then adapter-level canonical reproject compare
+            // against sealed raw (audit re-P0-3).
             if let Err(e) = staged.rebuild_derived() {
                 match prev {
                     Some(v) => std::env::set_var("TRACE_VAULT_FULL_INTEGRITY", v),
@@ -180,8 +234,17 @@ impl Vault {
                 drop(staged);
                 let _ = fs::remove_dir_all(&staging);
                 return Err(crate::vault::StoreError::Invalid(format!(
-                    "restore staging reproject/rebuild failed: {e}"
+                    "restore staging rebuild_derived failed: {e}"
                 )));
+            }
+            if let Err(e) = canonical_reproject(&staged) {
+                match prev {
+                    Some(v) => std::env::set_var("TRACE_VAULT_FULL_INTEGRITY", v),
+                    None => std::env::remove_var("TRACE_VAULT_FULL_INTEGRITY"),
+                }
+                drop(staged);
+                let _ = fs::remove_dir_all(&staging);
+                return Err(e);
             }
             let rep2 = staged.verify()?;
             match prev {

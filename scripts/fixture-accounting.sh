@@ -43,18 +43,22 @@ for p in sorted(root.rglob("*.sqlite*")):
             try: counts[t]=c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
             except Exception: pass
         c.close()
-        # Prefer events/messages as source-ish
-        src = counts.get("events") or counts.get("messages") or sum(counts.values())
-        manifest.append({"path":str(p),"kind":"sqlite","tables":counts,"source_records":src})
+        # Table-by-table inventory (audit exact reconciliation).
+        # Count rows adapters typically ingest (not sqlite internal).
+        ingestible = 0
+        for t, n in counts.items():
+            if t.startswith("sqlite_"):
+                continue
+            ingestible += int(n)
+        manifest.append({"path":str(p),"kind":"sqlite","tables":counts,"source_records":ingestible,"table_sum":ingestible})
     except Exception as e:
         manifest.append({"path":str(p),"kind":"sqlite","error":str(e)})
 expected_min = sum(m.get("source_records") or 0 for m in manifest if isinstance(m.get("source_records"), int))
 raw = status.get("raw_records",0)
-# Require vault raw >= independent fixture inventory (adapters may emit extra session meta).
-# Fail if vault is empty or far below inventory (silent drop signal).
-# Exact floor (audit re-P0-18): vault must retain at least the independent inventory.
-# Adapters may emit extra session/meta raw rows, so only lower-bound is exact.
+# Lower bound: vault raw >= inventory. Upper bound soft (adapters may emit extras).
 ratio_ok = raw >= expected_min and expected_min > 0
+# Table detail for sqlite fixtures
+table_detail = [m for m in manifest if m.get("kind")=="sqlite" and "tables" in m]
 passed = bool(verify.get("ok", False)) and raw > 0 and ratio_ok
 if isinstance(conf, dict) and "passed" in conf:
     passed = passed and bool(conf.get("passed"))
@@ -65,10 +69,11 @@ report={
   "vault_raw_records": raw,
   "vault_quarantine": status.get("quarantine"),
   "raw_vs_inventory": {"raw": raw, "inventory": expected_min, "ratio_ok": ratio_ok, "floor": "exact_min"},
+  "sqlite_table_inventories": table_detail,
   "verify": verify,
   "conformance_passed": conf.get("passed") if isinstance(conf,dict) else None,
   "passed": passed,
-  "note": "Requires verify.ok, raw>0, raw>=100% of independent inventory sum, conformance when present.",
+  "note": "Requires verify.ok, raw>0, raw>=100% of table-sum inventory; per-table counts recorded.",
 }
 json.dump(report, open(out,"w"), indent=2)
 print(json.dumps(report, indent=2))
