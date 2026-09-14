@@ -92,7 +92,14 @@ fn classify_file(
         });
     }
 
-    let path_l = path.to_string_lossy().to_ascii_lowercase();
+    // Normalize separators before substring matching: provider heuristics below
+    // use `/`-anchored needles (e.g. "/pi/"), which never match a Windows path's
+    // backslashes -- so `.pi`/`pi` sessions were silently classified as the
+    // generic `reference` provider there. Lowercased for case-insensitive match.
+    let path_l = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     // Gzip JSONL is not yet streamed; do not claim support (audit re-P0-3).
     if name.ends_with(".jsonl.gz") || name.ends_with(".jsonl.zst") {
         return Some(DiscoveryResult {
