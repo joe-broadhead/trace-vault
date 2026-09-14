@@ -78,11 +78,24 @@ pub fn confine_path(path: &Path, allowed_roots: &[PathBuf]) -> Result<PathBuf, S
 
 /// Reject path traversal payloads commonly used in hostile traces.
 pub fn is_hostile_path(s: &str) -> bool {
-    s.contains('\0')
-        || s.contains("..\\")
-        || s.contains("../")
-        || s.starts_with("\\\\")
-        || s.contains('\u{202e}') // RTL override
+    if s.contains('\0') || s.contains("..\\") || s.contains("../") || s.contains('\u{202e}') {
+        return true;
+    }
+    // A leading `\\` is a UNC/network path, which is rejected -- **except** the
+    // Windows verbatim local-drive form `\\?\C:\...`. `std::fs::canonicalize`
+    // returns that form for ordinary local paths on Windows, so rejecting it
+    // made every canonicalized path look hostile there (verbatim *UNC*,
+    // `\\?\UNC\server\share`, is still rejected).
+    let normalized = s.replace('\\', "/");
+    if let Some(rest) = normalized.strip_prefix("//") {
+        let verbatim_local = rest.starts_with("?/")
+            && rest.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic)
+            && rest.as_bytes().get(3) == Some(&b':');
+        if !verbatim_local {
+            return true;
+        }
+    }
+    false
 }
 
 /// Streaming-friendly redaction (extends M3 search redaction).
@@ -1182,5 +1195,11 @@ mod tests {
     fn hostile_path_detection() {
         assert!(is_hostile_path("..\\windows\\system32"));
         assert!(!is_hostile_path("src/main.rs"));
+        // UNC/network paths are hostile; the Windows verbatim *local-drive*
+        // form (what canonicalize returns for a local path) is not.
+        assert!(is_hostile_path("\\\\server\\share\\x"));
+        assert!(is_hostile_path("\\\\?\\UNC\\server\\share\\x"));
+        assert!(!is_hostile_path("\\\\?\\C:\\Users\\me\\.pi\\sessions"));
+        assert!(!is_hostile_path("//?/C:/Users/me/.pi/sessions"));
     }
 }
