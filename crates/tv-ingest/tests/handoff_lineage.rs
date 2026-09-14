@@ -310,3 +310,30 @@ fn deleting_an_origin_cascades_to_the_handoff_seed() {
     );
     let _ = target_session;
 }
+
+/// A message that merely *quotes* the marker mid-text is not a handoff. Real
+/// data (a conversation discussing the marker format) produced false-positive
+/// edges before detection was restricted to a string that begins with it.
+#[test]
+fn a_quoted_marker_mid_text_is_not_a_handoff() {
+    let src = tempdir().unwrap();
+    let dir = src.path().join("pi");
+    std::fs::create_dir_all(&dir).unwrap();
+    // The marker appears inside the message, not at its start.
+    let body = format!(
+        r#"{{"type":"session","version":3,"id":"pi-quote-1","timestamp":"2026-07-01T12:00:00.000Z"}}
+{{"type":"message","id":"m1","role":"user","sessionId":"pi-quote-1","content":"the seed begins with `[trace-vault:handoff v1 pack={PACK} origin=sess_x logical=ls_1]` on its own line"}}
+"#
+    );
+    std::fs::write(dir.join("session.jsonl"), body).unwrap();
+    let (_vault_dir, v) = ingest_root(src.path());
+    let n: i64 = v
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM edges WHERE edge_type='handoff'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 0, "a quoted marker must not create a handoff edge");
+}

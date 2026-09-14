@@ -114,12 +114,30 @@ pub fn apply_handoff_to_emissions(value: &Value, emissions: &mut Vec<CanonicalEm
     });
 }
 
+/// Find a handoff marker in a provider payload.
+///
+/// A real seed prompt's **first line** is the marker, so this only accepts a
+/// JSON string value that *begins* with it (after leading whitespace). A message
+/// that merely quotes the marker mid-text — e.g. a conversation *about* the
+/// marker, or a code block — must not be mistaken for an actual handoff: the
+/// original "search the whole serialized payload" version did exactly that on
+/// real data.
 fn handoff_marker_in(value: &Value) -> Option<tv_domain::context_pack::HandoffMarker> {
-    let text = value.to_string();
-    let idx = text.find(tv_domain::context_pack::HANDOFF_MARKER_PREFIX)?;
-    let rest = &text[idx..];
-    let end = rest.find(']')?;
-    tv_domain::context_pack::parse_handoff_marker(&rest[..=end])
+    match value {
+        Value::String(s) => marker_at_string_start(s),
+        Value::Array(items) => items.iter().find_map(handoff_marker_in),
+        Value::Object(map) => map.values().find_map(handoff_marker_in),
+        _ => None,
+    }
+}
+
+fn marker_at_string_start(s: &str) -> Option<tv_domain::context_pack::HandoffMarker> {
+    let trimmed = s.trim_start();
+    if !trimmed.starts_with(tv_domain::context_pack::HANDOFF_MARKER_PREFIX) {
+        return None;
+    }
+    let end = trimmed.find(']')?;
+    tv_domain::context_pack::parse_handoff_marker(&trimmed[..=end])
 }
 
 pub fn emit_occurrence(
