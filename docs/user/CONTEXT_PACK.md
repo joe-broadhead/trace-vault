@@ -63,6 +63,22 @@ Exit codes: `0` ok · `5` no session matched · `1` error.
 - **Read-only.** Building a pack never mutates raw or canonical tables, and never
   touches a native store.
 
+## Handoff lineage and deletion
+
+A seeded session's first prompt begins with an in-band marker
+(`[trace-vault:handoff v1 pack=… origin=… logical=…]`). On ingest, trace-vault turns
+it into a canonical `handoff` edge from the origin session to the seeded session,
+and tags the session with its logical id. This makes the handoff *evidence*, not a
+side claim.
+
+- A handoff origin that was never ingested is reported as **incompleteness**
+  (`handoff_origin_orphans`, exit 2), not corruption — the seed is still valid.
+- A handoff **cycle** is a hard integrity failure.
+- Deleting origin evidence (`delete --raw-record-id`/`--source-id`) **cascades**:
+  the descendant seed records are tombstoned and redacted in the same transaction,
+  so `rebuild` cannot resurrect origin content embedded in a handoff segment.
+  Native harness stores are never modified.
+
 ## What it does not do
 
 - It does not write a native session. That is `harness-relay`'s job.

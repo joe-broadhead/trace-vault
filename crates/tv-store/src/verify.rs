@@ -41,6 +41,10 @@ pub struct VerifyReport {
     /// Tool rows whose session_id or nonempty event ids do not resolve — hard fail.
     pub tool_ref_orphans: i64,
     pub edge_endpoint_orphans: i64,
+    /// Handoff edge whose origin session is not ingested — incompleteness.
+    pub handoff_origin_orphans: i64,
+    /// Handoff edges forming a cycle — hard corruption.
+    pub handoff_cycles: i64,
     pub event_parent_orphans: i64,
     pub session_parent_orphans: i64,
     pub occurrence_orphans: i64,
@@ -158,15 +162,38 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
 
     // Soft graph integrity (no FK on these)
     // An edge is orphaned if EITHER endpoint is missing from events and sessions.
+    // A handoff edge's *origin* is allowed to be absent (its harness may never have
+    // been ingested); its target must still resolve. Handoff-origin gaps are counted
+    // separately as incompleteness, below.
     let edge_endpoint_orphans = count(
         "SELECT COUNT(*) FROM edges e
          WHERE (
-           NOT EXISTS (SELECT 1 FROM events x WHERE x.id=e.from_id)
+           e.edge_type != 'handoff'
+           AND NOT EXISTS (SELECT 1 FROM events x WHERE x.id=e.from_id)
            AND NOT EXISTS (SELECT 1 FROM sessions x WHERE x.id=e.from_id)
          ) OR (
            NOT EXISTS (SELECT 1 FROM events x WHERE x.id=e.to_id)
            AND NOT EXISTS (SELECT 1 FROM sessions x WHERE x.id=e.to_id)
          )",
+    )?;
+    // Handoff origin not ingested: incompleteness, not corruption (the seed and its
+    // target session are still valid evidence).
+    let handoff_origin_orphans = count(
+        "SELECT COUNT(*) FROM edges e
+         WHERE e.edge_type='handoff'
+           AND NOT EXISTS (SELECT 1 FROM events x WHERE x.id=e.from_id)
+           AND NOT EXISTS (SELECT 1 FROM sessions x WHERE x.id=e.from_id)",
+    )?;
+    // Handoff lineage must be acyclic (A seeded B and B seeded A is invalid).
+    let handoff_cycles = count(
+        "WITH RECURSIVE reach(start, node, depth) AS (
+           SELECT from_id, to_id, 1 FROM edges WHERE edge_type='handoff'
+           UNION ALL
+           SELECT r.start, e.to_id, r.depth+1
+           FROM reach r JOIN edges e ON e.from_id = r.node AND e.edge_type='handoff'
+           WHERE r.depth < 1000
+         )
+         SELECT COUNT(*) FROM reach WHERE start = node",
     )?;
     // Parent event must exist and share session when set.
     let event_parent_orphans = count(
@@ -985,6 +1012,14 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
     if edge_endpoint_orphans > 0 {
         notes.push(format!("edge_endpoint_orphans={edge_endpoint_orphans}"));
     }
+    if handoff_origin_orphans > 0 {
+        notes.push(format!(
+            "incompleteness: handoff_origin_orphans={handoff_origin_orphans} (handoff origin session not ingested)"
+        ));
+    }
+    if handoff_cycles > 0 {
+        notes.push(format!("handoff_cycles={handoff_cycles}"));
+    }
     if event_parent_orphans > 0 {
         notes.push(format!("event_parent_orphans={event_parent_orphans}"));
     }
@@ -1046,7 +1081,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         && manifest_issues == 0
         && blob_outbox_pending == 0
         && event_payload_mismatches == 0
-        && sqlite_native_incomplete == 0;
+        && sqlite_native_incomplete == 0
+        && handoff_cycles == 0;
 
     Ok(VerifyReport {
         ok,
@@ -1066,6 +1102,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         tool_half_orphans,
         tool_ref_orphans,
         edge_endpoint_orphans,
+        handoff_origin_orphans,
+        handoff_cycles,
         event_parent_orphans,
         session_parent_orphans,
         occurrence_orphans,

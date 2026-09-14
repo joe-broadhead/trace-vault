@@ -728,9 +728,18 @@ impl Vault {
                            parent_session_id=COALESCE(excluded.parent_session_id, sessions.parent_session_id),
                            started_at=COALESCE(excluded.started_at, sessions.started_at),
                            ended_at=COALESCE(excluded.ended_at, sessions.ended_at),
+                           -- Preserve a once-established logical session id across later
+                           -- observations of the same session (an in-band handoff marker may
+                           -- appear on only the seed line; later lines carry plain metadata).
                            metadata_json=CASE
                              WHEN sessions.metadata_json LIKE '%\"tombstoned\":true%'
                                THEN sessions.metadata_json
+                             WHEN json_extract(excluded.metadata_json,'$.logical_session_id') IS NULL
+                                  AND json_extract(sessions.metadata_json,'$.logical_session_id') IS NOT NULL
+                               THEN json_set(
+                                      excluded.metadata_json,
+                                      '$.logical_session_id',
+                                      json_extract(sessions.metadata_json,'$.logical_session_id'))
                              ELSE excluded.metadata_json END,
                            -- Always rebind to the observation that supplied latest state
                            -- (audit re-P0-4); prior raw kept via occurrences.

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use tv_domain::canonical::{
-    CanonicalEmission, CanonicalEntity, EventEntity, SessionEntity, ToolExecutionEntity,
+    CanonicalEmission, CanonicalEntity, EdgeEntity, EventEntity, SessionEntity, ToolExecutionEntity,
 };
 use tv_domain::hash::ContentHash;
 use tv_domain::ids::DeterministicId;
@@ -57,6 +57,69 @@ pub fn session_id(installation_id: &str, provider: &str, native: &str) -> String
 
 pub fn occurrence_id(canonical_event_id: &str, raw_record_id: &str) -> String {
     DeterministicId::from_parts("occ", &[canonical_event_id, raw_record_id]).into_string()
+}
+
+/// Apply a `[trace-vault:handoff …]` marker found anywhere in `value` to the
+/// emissions produced for it: tag the (most recently emitted) session's metadata
+/// with the logical session id, and emit a canonical `handoff` edge from the
+/// origin session to it.
+///
+/// Format-agnostic on purpose. The marker is inert text to any harness, and the
+/// serialized JSON contains it verbatim (none of its characters are JSON-escaped),
+/// so searching the serialized value works for every provider shape rather than
+/// needing per-adapter text extraction. Call this once per ingested row with the
+/// row's own value; it is a no-op unless that value actually contains a marker.
+pub fn apply_handoff_to_emissions(value: &Value, emissions: &mut Vec<CanonicalEmission>) {
+    let Some(marker) = handoff_marker_in(value) else {
+        return;
+    };
+    // The session this row belongs to is the most recently emitted one.
+    let mut to_session: Option<String> = None;
+    for e in emissions.iter_mut() {
+        if let CanonicalEntity::Session(s) = &mut e.entity {
+            if let Some(ls) = &marker.logical_session_id {
+                if let Value::Object(m) = &mut s.metadata {
+                    m.insert("logical_session_id".into(), json!(ls));
+                }
+            }
+            to_session = Some(s.id.clone());
+        }
+    }
+    let Some(to) = to_session else {
+        return;
+    };
+    // Inherit the row's raw id when the caller already set one (SQLite adapters);
+    // JSONL adapters leave it empty here and `jsonl_base` fills it afterwards.
+    let raw_record_id = emissions
+        .iter()
+        .rev()
+        .find(|e| !e.raw_record_id.is_empty())
+        .map(|e| e.raw_record_id.clone())
+        .unwrap_or_default();
+    let edge_id = DeterministicId::from_parts("edge", &[&marker.origin_session_id, &to, "handoff"])
+        .into_string();
+    emissions.push(CanonicalEmission {
+        raw_record_id,
+        confidence: 1.0,
+        entity: CanonicalEntity::Edge(EdgeEntity {
+            id: edge_id,
+            from_id: marker.origin_session_id.clone(),
+            to_id: to,
+            edge_type: "handoff".into(),
+            evidence: json!({
+                "pack_id": marker.pack_id,
+                "logical_session_id": marker.logical_session_id,
+            }),
+        }),
+    });
+}
+
+fn handoff_marker_in(value: &Value) -> Option<tv_domain::context_pack::HandoffMarker> {
+    let text = value.to_string();
+    let idx = text.find(tv_domain::context_pack::HANDOFF_MARKER_PREFIX)?;
+    let rest = &text[idx..];
+    let end = rest.find(']')?;
+    tv_domain::context_pack::parse_handoff_marker(&rest[..=end])
 }
 
 pub fn emit_occurrence(
@@ -290,8 +353,10 @@ pub fn jsonl_base(
     let coord = format!("byte:{}-{}:g{}", line.byte_start, line.byte_end, gen);
     match parse_jsonl_value(line) {
         Ok(v) => {
-            let (native_type, state, reason, native_id, emissions) =
+            let (native_type, state, reason, native_id, mut emissions) =
                 map(&v, &line.content_hash.hex, provider);
+            // In-band handoff provenance: no-op unless this line carries a marker.
+            apply_handoff_to_emissions(&v, &mut emissions);
             let (raw_id, mut env) = raw_envelope(
                 ctx,
                 line.content_hash.clone(),

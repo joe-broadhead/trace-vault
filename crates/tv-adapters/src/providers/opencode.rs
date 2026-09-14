@@ -1,6 +1,7 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
-    emit_event, emit_session, event_id, not_jsonl, raw_envelope, rowid_coord, session_id,
+    apply_handoff_to_emissions, emit_event, emit_session, event_id, not_jsonl, raw_envelope,
+    rowid_coord, session_id,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use rusqlite::Connection;
@@ -207,6 +208,7 @@ impl Adapter for OpenCodeAdapter {
                     None,
                     json!({}),
                 ));
+                apply_handoff_to_emissions(&payload, &mut ems);
                 // Event payload prefers the native data blob for usage derivation.
                 let event_payload = payload.get("data").cloned().unwrap_or(payload.clone());
                 ems.push(emit_event(
@@ -319,6 +321,7 @@ impl Adapter for OpenCodeAdapter {
                     None,
                     json!({}),
                 ));
+                apply_handoff_to_emissions(&full, &mut ems);
                 ems.push(emit_event(
                     &raw_id,
                     &event_id(&sid, &["part", &id]),

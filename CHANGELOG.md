@@ -5,6 +5,11 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Cross-harness handoff lineage: the in-band `[trace-vault:handoff …]` marker
+  ingests as a canonical `handoff` edge plus a session `logical_session_id`.
+  `verify` reports an un-ingested origin as incompleteness and a handoff cycle as
+  a hard failure; provenance deletion cascades to descendant seed records so
+  `rebuild` cannot resurrect embedded origin content.
 - `context-pack` command and `Vault::build_context_pack`: a bounded, deterministic,
   provenance-exact Context Pack for cross-harness session handoff (harness-relay
   consumes it to seed a new native segment). Contract:

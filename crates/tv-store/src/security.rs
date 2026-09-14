@@ -13,6 +13,13 @@ use tv_domain::time::now_utc;
 
 pub const ENCRYPTION_ALGO: &str = "aes-256-gcm-v1";
 
+/// A descendant handoff seed reached from a deleted origin session.
+struct DescendantSeed {
+    raw_id: String,
+    session_id: String,
+    content_hash: Option<String>,
+}
+
 fn config_key_is_sensitive(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     k.contains("key")
@@ -372,28 +379,40 @@ impl Vault {
             |r| r.get(0),
         )?;
         let ch = content_hash.clone().unwrap_or_default();
-        let orphan_blobs: Vec<(String, Option<String>, i64)> = if !ch.is_empty() {
+        let mut orphan_blobs = Self::orphan_blobs_for(self.conn(), &ch, raw_record_id)?;
+
+        // Cross-harness handoff cascade: a Context Pack seed is a projection of the
+        // origin session's content, so deleting the origin must also tombstone the
+        // seed record(s) it produced — otherwise origin content survives, embedded in
+        // a descendant segment, and `rebuild` could resurrect it. Native stores are
+        // still never touched.
+        let affected_sessions: Vec<String> = {
             let mut stmt = self.conn().prepare(
-                "SELECT b.hash_hex, b.path, b.size_bytes FROM blobs b
-                 WHERE b.hash_hex = ?1
-                   AND NOT EXISTS (
-                     SELECT 1 FROM raw_records r
-                     WHERE r.content_hash_hex = b.hash_hex
-                       AND r.id != ?2
-                       AND r.parse_state != 'excluded'
-                   )",
+                "SELECT DISTINCT session_id FROM events WHERE raw_record_id=?1
+                 UNION SELECT id FROM sessions WHERE raw_record_id=?1",
             )?;
-            let rows = stmt.query_map(params![ch, raw_record_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })?;
+            let rows = stmt.query_map([raw_record_id], |r| r.get::<_, String>(0))?;
             rows.filter_map(|x| x.ok()).collect()
-        } else {
-            vec![]
         };
+        let handoff_descendants = if affected_sessions.is_empty() {
+            Vec::new()
+        } else {
+            self.handoff_descendant_seeds(&affected_sessions)?
+        };
+        {
+            let mut seen: std::collections::HashSet<String> =
+                orphan_blobs.iter().map(|(h, _, _)| h.clone()).collect();
+            for d in &handoff_descendants {
+                if let Some(h) = &d.content_hash {
+                    if seen.insert(h.clone()) {
+                        for b in Self::orphan_blobs_for(self.conn(), h, &d.raw_id)? {
+                            orphan_blobs.push(b);
+                        }
+                    }
+                }
+            }
+        }
+        let handoff_descendants_affected = handoff_descendants.len();
         let blob_bytes: i64 = orphan_blobs.iter().map(|(_, _, s)| *s).sum();
         let blob_list: Vec<serde_json::Value> = orphan_blobs
             .iter()
@@ -418,6 +437,7 @@ impl Vault {
             "occurrences_affected": occs,
             "search_docs_affected": search_docs,
             "search_fts_affected": search_fts,
+            "handoff_descendants_affected": handoff_descendants_affected,
             "payload_bytes_approx": payload_len.unwrap_or(0),
             "orphan_blobs": blob_list,
             "orphan_blob_bytes": blob_bytes,
@@ -545,6 +565,12 @@ impl Vault {
             [raw_record_id],
         )?;
 
+        // Handoff cascade: redact every descendant seed record in the same
+        // transaction, so origin content cannot survive inside a handoff segment.
+        for d in &handoff_descendants {
+            Self::redact_raw_record_tx(&tx, &d.raw_id, &d.session_id)?;
+        }
+
         // Blob deletion outbox (audit re-P0-4): never remove files before SQLite
         // commit. Mark pending_delete, commit, then remove and finalize.
         // Ensure outbox table exists (soft; formalized in v4 migration when present).
@@ -639,6 +665,151 @@ impl Vault {
             }),
         )?;
         Ok(plan)
+    }
+
+    /// Blobs that become unreferenced if `except_raw_id` (the only remaining
+    /// referrer of `hash_hex`) is excluded. Empty when another live raw still
+    /// references the same content.
+    fn orphan_blobs_for(
+        conn: &rusqlite::Connection,
+        hash_hex: &str,
+        except_raw_id: &str,
+    ) -> Result<Vec<(String, Option<String>, i64)>, StoreError> {
+        if hash_hex.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT b.hash_hex, b.path, b.size_bytes FROM blobs b
+             WHERE b.hash_hex = ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM raw_records r
+                 WHERE r.content_hash_hex = b.hash_hex
+                   AND r.id != ?2
+                   AND r.parse_state != 'excluded'
+               )",
+        )?;
+        let rows = stmt.query_map(params![hash_hex, except_raw_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        Ok(rows.filter_map(|x| x.ok()).collect())
+    }
+
+    /// Seed raw records reached by following `handoff` edges transitively from
+    /// `seeds`. Cycle-safe; each seed record is returned once.
+    fn handoff_descendant_seeds(
+        &self,
+        seeds: &[String],
+    ) -> Result<Vec<DescendantSeed>, StoreError> {
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut queue: std::collections::VecDeque<String> = seeds.iter().cloned().collect();
+        let mut out: Vec<DescendantSeed> = Vec::new();
+        let mut seen_raws: std::collections::HashSet<String> = std::collections::HashSet::new();
+        while let Some(sess) = queue.pop_front() {
+            if !visited.insert(sess.clone()) {
+                continue;
+            }
+            let mut stmt = self.conn().prepare(
+                "SELECT e.raw_record_id, e.to_id, r.content_hash_hex
+                 FROM edges e LEFT JOIN raw_records r ON r.id = e.raw_record_id
+                 WHERE e.edge_type='handoff' AND e.from_id=?1",
+            )?;
+            let rows = stmt.query_map([&sess], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (raw_id, to_id, content_hash) = row?;
+                if seen_raws.insert(raw_id.clone()) {
+                    out.push(DescendantSeed {
+                        raw_id,
+                        session_id: to_id.clone(),
+                        content_hash,
+                    });
+                }
+                queue.push_back(to_id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Redact one raw record and everything derived from it, inside an open
+    /// transaction. Used by the handoff cascade; mirrors the primary deletion's
+    /// per-raw redaction (without the blob-outbox bookkeeping, which the caller
+    /// handles for all affected blobs at once).
+    fn redact_raw_record_tx(
+        tx: &rusqlite::Transaction,
+        raw_id: &str,
+        origin_session_id: &str,
+    ) -> Result<(), StoreError> {
+        let tid = DeterministicId::from_parts("tomb", &["raw", raw_id]).into_string();
+        let prov = serde_json::json!({
+            "raw_record_id": raw_id,
+            "reason": "handoff_cascade",
+            "origin_session_id": origin_session_id,
+        });
+        tx.execute(
+            "INSERT OR REPLACE INTO tombstones(id, entity_kind, entity_id, reason, deleted_at, provenance_json)
+             VALUES (?1,'raw_record',?2,'delete_handoff_cascade',?3,?4)",
+            params![tid, raw_id, now_utc().to_rfc3339(), prov.to_string()],
+        )?;
+        tx.execute(
+            "UPDATE raw_records SET parse_state='excluded', parse_reason='tombstoned:handoff_cascade',
+             payload_json='{\"redacted\":true,\"tombstoned\":true}', native_json=NULL WHERE id=?1",
+            [raw_id],
+        )?;
+        tx.execute(
+            "UPDATE events SET payload_json='{\"redacted\":true,\"tombstoned\":true}' WHERE raw_record_id=?1",
+            [raw_id],
+        )?;
+        tx.execute(
+            "DELETE FROM search_fts WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)
+               OR doc_id IN (
+                 SELECT doc_id FROM search_docs
+                 WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)
+               )",
+            [raw_id],
+        )?;
+        tx.execute(
+            "DELETE FROM search_docs WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
+            [raw_id],
+        )?;
+        tx.execute(
+            "DELETE FROM tool_executions WHERE raw_record_id=?1",
+            [raw_id],
+        )?;
+        tx.execute("DELETE FROM edges WHERE raw_record_id=?1", [raw_id])?;
+        tx.execute("DELETE FROM occurrences WHERE raw_record_id=?1", [raw_id])?;
+        tx.execute("DELETE FROM usage_records WHERE raw_record_id=?1", [raw_id])?;
+        tx.execute("DELETE FROM file_effects WHERE raw_record_id=?1", [raw_id])?;
+        tx.execute(
+            "DELETE FROM turns WHERE user_event_id IN (SELECT id FROM events WHERE raw_record_id=?1)
+               OR assistant_event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
+            [raw_id],
+        )?;
+        tx.execute(
+            "DELETE FROM branches WHERE raw_record_id=?1
+               OR head_event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
+            [raw_id],
+        )?;
+        tx.execute(
+            "DELETE FROM correlations WHERE from_id IN (SELECT id FROM events WHERE raw_record_id=?1)
+               OR to_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
+            [raw_id],
+        )?;
+        tx.execute(
+            "UPDATE sessions SET metadata_json='{\"tombstoned\":true}'
+             WHERE raw_record_id=?1
+                OR id IN (SELECT session_id FROM events WHERE raw_record_id=?1)",
+            [raw_id],
+        )?;
+        Ok(())
     }
 
     /// Resolve blob relative path under vault/blobs, remove file, fsync parent.
