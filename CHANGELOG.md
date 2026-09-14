@@ -4,6 +4,12 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- `context-pack` command and `Vault::build_context_pack`: a bounded, deterministic,
+  provenance-exact Context Pack for cross-harness session handoff (harness-relay
+  consumes it to seed a new native segment). Contract:
+  `docs/contracts/context-pack.v1.schema.json`; see `docs/user/CONTEXT_PACK.md`.
+
 ### Removed
 - **StarTrace provider support** (adapter, discovery rules, conformance suite, fixtures,
   and the StarTrace-specific per-session sequence/meta checks in `verify`). Current

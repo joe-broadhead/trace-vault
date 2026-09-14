@@ -3,6 +3,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use tv_adapters::conformance;
 use tv_adapters::registry;
+use tv_domain::context_pack::{
+    ContextPack, ContextPackSpec, NativeSessionRef, PackRedaction, TurnTrust,
+};
 use tv_ingest::{discover_sources, ingest, IngestConfig};
 use tv_store::Vault;
 
@@ -107,6 +110,37 @@ enum Command {
     },
     /// Usage / cost summary
     Usage,
+    /// Emit a bounded, deterministic Context Pack for cross-harness handoff
+    ContextPack {
+        /// Vault session id or native session id (repeatable)
+        #[arg(long = "session")]
+        sessions: Vec<String>,
+        /// Origin session as `provider:native_session_id` (repeatable)
+        #[arg(long = "native-session")]
+        native_sessions: Vec<String>,
+        /// Resolve every session tagged with this logical session id
+        #[arg(long)]
+        logical_session: Option<String>,
+        /// Soft token budget; every drop is recorded in the pack
+        #[arg(long, default_value_t = 12000)]
+        budget_tokens: usize,
+        /// Hard serialized-size cap in bytes
+        #[arg(long, default_value_t = 262144)]
+        max_pack_bytes: usize,
+        #[arg(long, value_enum, default_value = "default")]
+        redaction: RedactionArg,
+        /// Include tool output as untrusted turns (default: excluded)
+        #[arg(long, default_value_t = false)]
+        include_tool_output: bool,
+        /// Include derived file effects / repositories / tools
+        #[arg(long, default_value_t = true)]
+        include_file_effects: bool,
+        #[arg(long, value_enum, default_value = "json")]
+        format: PackFormatArg,
+        /// Write to a file instead of stdout
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Export evidence bundle
     Export {
         #[arg(long)]
@@ -182,6 +216,84 @@ enum ShellKind {
     Bash,
     Zsh,
     Fish,
+}
+
+#[derive(Clone, Debug, ValueEnum)]
+enum RedactionArg {
+    Default,
+    Strict,
+    None,
+}
+
+#[derive(Clone, Debug, ValueEnum)]
+enum PackFormatArg {
+    Json,
+    Markdown,
+}
+
+/// Human-readable rendering of a Context Pack (for operator inspection; not a
+/// wire format and not consumed by harness-relay).
+fn render_pack_markdown(pack: &ContextPack) -> String {
+    let mut s = String::new();
+    s.push_str(&format!(
+        "# Context Pack {} (v{})\n\n",
+        pack.pack_id, pack.pack_version
+    ));
+    if let Some(ls) = &pack.logical_session_id {
+        s.push_str(&format!("logical_session_id: {ls}\n"));
+    }
+    s.push_str(&format!("generated_at: {}\n", pack.generated_at));
+    s.push_str(&format!(
+        "tokens~{}\n\n## Origin\n\n",
+        pack.budget.token_estimate
+    ));
+    for seg in &pack.origin.segments {
+        s.push_str(&format!(
+            "- {} native={} vault={}\n",
+            seg.harness,
+            seg.native_session_id.as_deref().unwrap_or("-"),
+            seg.vault_session_id
+        ));
+    }
+    s.push_str(&format!("\n## Turns ({})\n", pack.turns.len()));
+    for t in &pack.turns {
+        let trust = match t.trust {
+            TurnTrust::User => "user",
+            TurnTrust::Model => "model",
+            TurnTrust::Tool => "tool",
+            TurnTrust::UntrustedToolOutput => "untrusted_tool_output",
+        };
+        s.push_str(&format!("\n### {:?} ({trust})\n", t.role));
+        s.push_str(&t.text);
+        s.push('\n');
+    }
+    if let Some(w) = &pack.working_state {
+        s.push_str("\n## Working state\n");
+        for f in &w.files {
+            s.push_str(&format!("- file {} ({})\n", f.path, f.effect));
+        }
+        for t in &w.tools {
+            s.push_str(&format!("- tool {} ({})\n", t.name, t.status));
+        }
+        for r in &w.repositories {
+            s.push_str(&format!(
+                "- repo {} branch={}\n",
+                r.remote.as_deref().unwrap_or("-"),
+                r.branch.as_deref().unwrap_or("-")
+            ));
+        }
+    }
+    if !pack.budget.elided.is_empty() {
+        s.push_str("\n## Elided\n");
+        for e in &pack.budget.elided {
+            s.push_str(&format!("- {:?}: {}\n", e.kind, e.reason));
+        }
+    }
+    s.push_str(&format!(
+        "\n<!-- integrity sha256:{} -->\n",
+        pack.integrity.hex
+    ));
+    s
 }
 
 fn default_vault() -> PathBuf {
@@ -672,6 +784,64 @@ fn run() -> Result<i32> {
                     );
                 }
             })?;
+            Ok(0)
+        }
+        Command::ContextPack {
+            sessions,
+            native_sessions,
+            logical_session,
+            budget_tokens,
+            max_pack_bytes,
+            redaction,
+            include_tool_output,
+            include_file_effects,
+            format,
+            out,
+        } => {
+            let v = Vault::open(&root)?;
+            let mut native_refs = Vec::new();
+            for raw in native_sessions {
+                let Some((provider, native)) = raw.split_once(':') else {
+                    bail!("--native-session must be provider:native_id, got {raw}");
+                };
+                if provider.is_empty() || native.is_empty() {
+                    bail!("--native-session must be provider:native_id, got {raw}");
+                }
+                native_refs.push(NativeSessionRef {
+                    provider: provider.to_string(),
+                    native_session_id: native.to_string(),
+                });
+            }
+            let spec = ContextPackSpec {
+                session_ids: sessions,
+                native_sessions: native_refs,
+                logical_session_id: logical_session,
+                budget_tokens,
+                max_pack_bytes,
+                redaction: match redaction {
+                    RedactionArg::Default => PackRedaction::Default,
+                    RedactionArg::Strict => PackRedaction::Strict,
+                    RedactionArg::None => PackRedaction::None,
+                },
+                include_tool_output,
+                include_file_effects,
+            };
+            let pack = v.build_context_pack(&spec)?;
+            if pack.origin.segments.is_empty() {
+                eprintln!("no sessions matched the given selectors");
+                return Ok(5);
+            }
+            let rendered = match format {
+                PackFormatArg::Json => serde_json::to_string_pretty(&pack)?,
+                PackFormatArg::Markdown => render_pack_markdown(&pack),
+            };
+            match out {
+                Some(path) => {
+                    std::fs::write(&path, rendered.as_bytes())?;
+                    eprintln!("wrote context pack {} -> {}", pack.pack_id, path.display());
+                }
+                None => println!("{rendered}"),
+            }
             Ok(0)
         }
         Command::Export {

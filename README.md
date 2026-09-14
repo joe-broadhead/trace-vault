@@ -99,7 +99,7 @@ See [`docs/architecture/LAYERS.md`](docs/architecture/LAYERS.md) and [`docs/arch
 
 ```
 init config discover ingest status verify doctor rebuild
-search sessions session lineage repositories files usage
+search sessions session lineage repositories files usage context-pack
 export backup restore gc retention delete tombstones
 encrypt-key support-bundle adapters conformance completions
 ```

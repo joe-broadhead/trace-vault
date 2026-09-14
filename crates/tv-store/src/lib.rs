@@ -1,6 +1,7 @@
 //! Transactional SQLite vault store.
 
 pub mod blob;
+pub mod context_pack;
 pub mod derive;
 pub mod export;
 pub mod migrate;

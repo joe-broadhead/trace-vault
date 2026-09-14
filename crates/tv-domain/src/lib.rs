@@ -7,6 +7,7 @@
 //! 4. Derived — turns, aggregates, search (rebuildable; not M1 product focus)
 
 pub mod canonical;
+pub mod context_pack;
 pub mod encoding;
 pub mod error;
 pub mod hash;
@@ -16,6 +17,7 @@ pub mod source;
 pub mod time;
 
 pub use canonical::*;
+pub use context_pack::*;
 pub use encoding::*;
 pub use error::*;
 pub use hash::*;

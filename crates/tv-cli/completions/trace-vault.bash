@@ -4,7 +4,7 @@ _trace_vault() {
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  local cmds="init config status discover ingest verify doctor conformance adapters rebuild search sessions session lineage repositories files usage export backup restore gc retention completions support-bundle encrypt-key delete tombstones"
+  local cmds="init config status discover ingest verify doctor conformance adapters rebuild search sessions session lineage repositories files usage context-pack export backup restore gc retention completions support-bundle encrypt-key delete tombstones"
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds}" -- ${cur}) )
     return 0
