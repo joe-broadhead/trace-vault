@@ -41,7 +41,7 @@ That work is currently trapped in **fragmented native stores**:
 - Claude Code JSONL under project trees  
 - Codex rollout logs  
 - Pi session files  
-- Grok / OpenCode / Hermes / OpenClaw / StarTrace databases and journals  
+- Grok / OpenCode / Hermes / OpenClaw databases and journals  
 - ad hoc copies, exports, and “share this chat” dumps  
 
 Each store is optimized for **its own product**, not for cross-tool accountability:

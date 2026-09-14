@@ -116,18 +116,10 @@ fn classify_file(
             "pi"
         } else if path_l.contains("openclaw") {
             "openclaw"
-        } else if path_l.contains("star-trace") || path_l.contains("startrace") {
-            "startrace"
         } else {
             "reference"
         };
         (provider, SourceKind::JsonlFile)
-    } else if name == "journal.sqlite3"
-        || name.starts_with("journal") && (name.ends_with(".sqlite3") || name.ends_with(".sqlite"))
-        || (name.ends_with(".sqlite3") || name.ends_with(".sqlite"))
-            && (path_l.contains("star-trace") || path_l.contains("startrace"))
-    {
-        ("startrace", SourceKind::SqliteDb)
     } else if name == "opencode.db" || (name.ends_with(".db") && path_l.contains("opencode")) {
         ("opencode", SourceKind::SqliteDb)
     } else if name == "state.db" || path_l.contains("hermes") && name.ends_with(".db") {
@@ -139,12 +131,6 @@ fn classify_file(
             "opencode"
         } else if path_l.contains("hermes") {
             "hermes"
-        } else if name == "journal.sqlite3"
-            || name.starts_with("journal")
-            || path_l.contains("startrace")
-            || path_l.contains("star-trace")
-        {
-            "startrace"
         } else {
             "reference-sqlite"
         };

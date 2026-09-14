@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Removed
+- **StarTrace provider support** (adapter, discovery rules, conformance suite, fixtures,
+  and the StarTrace-specific per-session sequence/meta checks in `verify`). Current
+  provider set is Pi, Claude Code, Grok, OpenCode, Codex, Hermes, OpenClaw. Historical
+  release/audit docs that mention StarTrace are left as written.
+
 ## [1.0.0] — 2026-08-02
 
 ### Added

@@ -1,6 +1,6 @@
 use crate::providers::{
     ClaudeCodeAdapter, CodexAdapter, GrokAdapter, HermesAdapter, OpenClawAdapter, OpenCodeAdapter,
-    PiAdapter, StarTraceAdapter,
+    PiAdapter,
 };
 use crate::reference::{ReferenceJsonlAdapter, ReferenceSqliteAdapter};
 use crate::sdk::Adapter;
@@ -20,12 +20,6 @@ fn build() -> HashMap<String, Box<dyn Adapter>> {
     m.insert("opencode".into(), Box::new(OpenCodeAdapter));
     m.insert("hermes".into(), Box::new(HermesAdapter));
     m.insert("openclaw".into(), Box::new(OpenClawAdapter));
-    m.insert(
-        "startrace".into(),
-        Box::new(StarTraceAdapter {
-            include_evaluator: true,
-        }),
-    );
     m
 }
 

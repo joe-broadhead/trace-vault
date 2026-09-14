@@ -2,7 +2,7 @@
 
 use crate::providers::{
     ClaudeCodeAdapter, CodexAdapter, GrokAdapter, HermesAdapter, OpenClawAdapter, OpenCodeAdapter,
-    PiAdapter, StarTraceAdapter,
+    PiAdapter,
 };
 use crate::reference::ReferenceJsonlAdapter;
 use crate::registry;
@@ -46,7 +46,6 @@ pub fn run_all_suites() -> MultiConformanceReport {
         run_jsonl_adapter_suite(&ClaudeCodeAdapter, "claude-code"),
         run_jsonl_adapter_suite(&CodexAdapter, "codex"),
         run_jsonl_adapter_suite(&GrokAdapter, "grok"),
-        run_startrace_suite(),
         run_sqlite_fixture_suite(&OpenCodeAdapter, "opencode", "opencode/opencode.db"),
         run_sqlite_fixture_suite(&HermesAdapter, "hermes", "hermes/state.db"),
         run_sqlite_fixture_suite(&OpenClawAdapter, "openclaw", "openclaw/openclaw.sqlite"),
@@ -61,7 +60,6 @@ pub fn run_all_suites() -> MultiConformanceReport {
         "opencode",
         "hermes",
         "openclaw",
-        "startrace",
     ] {
         cases.push(CaseResult {
             name: format!("registry_has_{name}"),
@@ -174,89 +172,6 @@ fn run_jsonl_adapter_suite(adapter: &dyn Adapter, label: &str) -> ConformanceRep
     let passed = cases.iter().all(|c| c.ok);
     ConformanceReport {
         adapter: adapter.name().into(),
-        parser_version: adapter.parser_version().into(),
-        passed,
-        cases,
-    }
-}
-
-fn run_startrace_suite() -> ConformanceReport {
-    let adapter = StarTraceAdapter::default();
-    let mut cases = Vec::new();
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/providers/startrace/journal.sqlite3");
-    if !path.exists() {
-        return ConformanceReport {
-            adapter: "startrace".into(),
-            parser_version: adapter.parser_version().into(),
-            passed: false,
-            cases: vec![CaseResult {
-                name: "fixture_present".into(),
-                ok: false,
-                detail: path.display().to_string(),
-            }],
-        };
-    }
-    let ctx = AdapterContext {
-        installation_id: "inst".into(),
-        source: SourceObject {
-            id: "src".into(),
-            installation_id: "inst".into(),
-            provider: "startrace".into(),
-            kind: SourceKind::SqliteDb,
-            path: path.clone(),
-            portable_path: "journal.sqlite3".into(),
-            schema_fingerprint: None,
-            generation: 1,
-            size_bytes: None,
-            mtime_ms: None,
-        },
-        ingest_run_id: "run".into(),
-        parser_version: adapter.parser_version().into(),
-        read_path: path,
-    };
-    cases.push(CaseResult {
-        name: "schema_fingerprint".into(),
-        ok: adapter.schema_fingerprint(&ctx).ok().as_deref()
-            == Some("startrace-journal-v1-event-v1-binary"),
-        detail: format!("{:?}", adapter.schema_fingerprint(&ctx)),
-    });
-    match adapter.read_sqlite_batch(&ctx, &SourceCursor::start(), 100) {
-        Ok((raws, ems, _)) => {
-            cases.push(CaseResult {
-                name: "read_events".into(),
-                ok: raws.len() >= 10 && !ems.is_empty(),
-                detail: format!("raw={} ems={}", raws.len(), ems.len()),
-            });
-            cases.push(CaseResult {
-                name: "no_quarantine_on_good_fixture".into(),
-                ok: raws
-                    .iter()
-                    .all(|r| r.parse_state != ParseState::Quarantined),
-                detail: "ok".into(),
-            });
-            cases.push(CaseResult {
-                name: "abandoned_not_only_committed".into(),
-                ok: raws.iter().any(|r| r.native_type.contains("Abandoned")),
-                detail: "has abandoned attempt".into(),
-            });
-            cases.push(CaseResult {
-                name: "sequence_zero_retained".into(),
-                ok: raws
-                    .iter()
-                    .any(|r| r.coordinate.coordinate.contains(":seq:0")),
-                detail: "seq 0 present".into(),
-            });
-        }
-        Err(e) => cases.push(CaseResult {
-            name: "read_events".into(),
-            ok: false,
-            detail: e.to_string(),
-        }),
-    }
-    let passed = cases.iter().all(|c| c.ok);
-    ConformanceReport {
-        adapter: "startrace".into(),
         parser_version: adapter.parser_version().into(),
         passed,
         cases,
