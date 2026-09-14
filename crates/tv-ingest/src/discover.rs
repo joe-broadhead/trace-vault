@@ -92,7 +92,14 @@ fn classify_file(
         });
     }
 
-    let path_l = path.to_string_lossy().to_ascii_lowercase();
+    // Normalize separators before substring matching: provider heuristics below
+    // use `/`-anchored needles (e.g. "/pi/"), which never match a Windows path's
+    // backslashes -- so `.pi`/`pi` sessions were silently classified as the
+    // generic `reference` provider there. Lowercased for case-insensitive match.
+    let path_l = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     // Gzip JSONL is not yet streamed; do not claim support (audit re-P0-3).
     if name.ends_with(".jsonl.gz") || name.ends_with(".jsonl.zst") {
         return Some(DiscoveryResult {
@@ -116,18 +123,10 @@ fn classify_file(
             "pi"
         } else if path_l.contains("openclaw") {
             "openclaw"
-        } else if path_l.contains("star-trace") || path_l.contains("startrace") {
-            "startrace"
         } else {
             "reference"
         };
         (provider, SourceKind::JsonlFile)
-    } else if name == "journal.sqlite3"
-        || name.starts_with("journal") && (name.ends_with(".sqlite3") || name.ends_with(".sqlite"))
-        || (name.ends_with(".sqlite3") || name.ends_with(".sqlite"))
-            && (path_l.contains("star-trace") || path_l.contains("startrace"))
-    {
-        ("startrace", SourceKind::SqliteDb)
     } else if name == "opencode.db" || (name.ends_with(".db") && path_l.contains("opencode")) {
         ("opencode", SourceKind::SqliteDb)
     } else if name == "state.db" || path_l.contains("hermes") && name.ends_with(".db") {
@@ -139,12 +138,6 @@ fn classify_file(
             "opencode"
         } else if path_l.contains("hermes") {
             "hermes"
-        } else if name == "journal.sqlite3"
-            || name.starts_with("journal")
-            || path_l.contains("startrace")
-            || path_l.contains("star-trace")
-        {
-            "startrace"
         } else {
             "reference-sqlite"
         };

@@ -15,7 +15,7 @@ Full vision: [`docs/VISION.md`](docs/VISION.md) · [issue #1](https://github.com
 
 ## Why it exists
 
-Agent work is fragmented across harnesses. Pi, OpenCode, Grok, Claude Code, Codex, Hermes, OpenClaw, and StarTrace each keep partial history. trace-vault unifies that evidence **without becoming the source of truth** for any native tool.
+Agent work is fragmented across harnesses. Pi, OpenCode, Grok, Claude Code, Codex, Hermes, and OpenClaw each keep partial history. trace-vault unifies that evidence **without becoming the source of truth** for any native tool.
 
 ## What it is / is not
 
@@ -73,7 +73,8 @@ Default vault: `~/.trace-vault` (mode `0700`, DB `0600` on Unix).
 | Codex | rollout JSONL | Experimental (shallow session model) |
 | Hermes | SQLite | Experimental (messages/sessions only) |
 | OpenClaw | SQLite + JSONL | Experimental |
-| StarTrace | journal SQLite | Experimental until upstream-pinned fixtures |
+
+> StarTrace support was removed; see the support matrix for the current provider set.
 
 Details: [`docs/providers/SUPPORT_MATRIX.md`](docs/providers/SUPPORT_MATRIX.md).
 
@@ -98,7 +99,7 @@ See [`docs/architecture/LAYERS.md`](docs/architecture/LAYERS.md) and [`docs/arch
 
 ```
 init config discover ingest status verify doctor rebuild
-search sessions session lineage repositories files usage
+search sessions session lineage repositories files usage context-pack
 export backup restore gc retention delete tombstones
 encrypt-key support-bundle adapters conformance completions
 ```

@@ -14,14 +14,28 @@
   - CLI: `trace-vault usage` → totals + per-session rollup.
 
 ### Verify vs incompleteness
-- **Hard fail (`ok=false`):** FK/integrity, raw/blob hash issues (inline payload is serde `inline` snake_case), dangling tool **references** (`tool_ref_orphans`), edge orphans, tombstone search leaks, FTS/docs drift, cursor≠last batch, **JSONL byte-range gaps/overlaps/cursor mismatch**, **SQLite HWM max vs cursor** (past/missing evidence, missing HWM key, missing **prefix** rowids), StarTrace session seq vs cursor.
+- **Hard fail (`ok=false`):** FK/integrity, raw/blob hash issues (inline payload is serde `inline` snake_case), dangling tool **references** (`tool_ref_orphans`), edge orphans, tombstone search leaks, FTS/docs drift, cursor≠last batch, **JSONL byte-range gaps/overlaps/cursor mismatch**, **SQLite HWM max vs cursor** (past/missing evidence, missing HWM key, missing **prefix** rowids).
 - **Incompleteness (exit 2, `ok` may still be true):** open tool half-pairs; **sparse SQLite middle rowids** under HWM (provider deleted/skipped ids while autoincrement advanced — common on OpenCode).
-- **Incompleteness (note + CLI exit 2 only):** open tool call without result when session/event refs are valid (`tool_half_orphans`).
+- **Incompleteness (note + CLI exit 2 only):** open tool call without result when session/event refs are valid (`tool_half_orphans`); a **handoff edge whose origin session is not ingested** (`handoff_origin_orphans`) — the seed and its target session are still valid evidence.
+- **Hard fail (`ok=false`), handoff:** a **handoff cycle** (A seeded B and B seeded A) — invalid lineage.
+
+### Cross-harness handoff lineage
+- A seeded session's first prompt begins with an in-band marker
+  `[trace-vault:handoff v1 pack=… origin=… logical=…]` (rendered by harness-relay
+  from a Context Pack). Adapters recognize it in any provider payload shape.
+- On ingest it becomes `edges(edge_type='handoff')` from the origin **vault
+  session id** to the seeded session, with `evidence_json` citing the pack id.
+  The session's `metadata_json.logical_session_id` is set and preserved across
+  later observations.
+- The deterministic edge id makes re-ingest idempotent.
+- Deleting origin evidence cascades: the descendant seed raw record(s) are
+  tombstoned and redacted in the same transaction, so `rebuild` can never
+  resurrect origin content embedded in a handoff segment. Native stores are
+  never modified.
 
 ### Source coordinate conventions (for reconciliation)
 - JSONL: `byte:{start}-{end}:g{generation}` — ranges must be non-overlapping and contiguous per generation; cursor byte position must equal max end for that generation.
 - SQLite table HWM: `session|message|part|event|sessions|messages|acp_replay|subagent:rowid:{n}` — cursor JSON high-water marks must equal max observed rowid per table.
-- StarTrace: `sess:{id}:seq:{n}` — per-session cursor sequence must equal max raw sequence.
 - repositories, repository_locations, file_effects
 - search_docs, search_fts
 - tombstones, audit_log, encryption_meta, vault_config, derivation_runs, meta

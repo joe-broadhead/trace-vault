@@ -41,6 +41,10 @@ pub struct VerifyReport {
     /// Tool rows whose session_id or nonempty event ids do not resolve — hard fail.
     pub tool_ref_orphans: i64,
     pub edge_endpoint_orphans: i64,
+    /// Handoff edge whose origin session is not ingested — incompleteness.
+    pub handoff_origin_orphans: i64,
+    /// Handoff edges forming a cycle — hard corruption.
+    pub handoff_cycles: i64,
     pub event_parent_orphans: i64,
     pub session_parent_orphans: i64,
     pub occurrence_orphans: i64,
@@ -158,15 +162,38 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
 
     // Soft graph integrity (no FK on these)
     // An edge is orphaned if EITHER endpoint is missing from events and sessions.
+    // A handoff edge's *origin* is allowed to be absent (its harness may never have
+    // been ingested); its target must still resolve. Handoff-origin gaps are counted
+    // separately as incompleteness, below.
     let edge_endpoint_orphans = count(
         "SELECT COUNT(*) FROM edges e
          WHERE (
-           NOT EXISTS (SELECT 1 FROM events x WHERE x.id=e.from_id)
+           e.edge_type != 'handoff'
+           AND NOT EXISTS (SELECT 1 FROM events x WHERE x.id=e.from_id)
            AND NOT EXISTS (SELECT 1 FROM sessions x WHERE x.id=e.from_id)
          ) OR (
            NOT EXISTS (SELECT 1 FROM events x WHERE x.id=e.to_id)
            AND NOT EXISTS (SELECT 1 FROM sessions x WHERE x.id=e.to_id)
          )",
+    )?;
+    // Handoff origin not ingested: incompleteness, not corruption (the seed and its
+    // target session are still valid evidence).
+    let handoff_origin_orphans = count(
+        "SELECT COUNT(*) FROM edges e
+         WHERE e.edge_type='handoff'
+           AND NOT EXISTS (SELECT 1 FROM events x WHERE x.id=e.from_id)
+           AND NOT EXISTS (SELECT 1 FROM sessions x WHERE x.id=e.from_id)",
+    )?;
+    // Handoff lineage must be acyclic (A seeded B and B seeded A is invalid).
+    let handoff_cycles = count(
+        "WITH RECURSIVE reach(start, node, depth) AS (
+           SELECT from_id, to_id, 1 FROM edges WHERE edge_type='handoff'
+           UNION ALL
+           SELECT r.start, e.to_id, r.depth+1
+           FROM reach r JOIN edges e ON e.from_id = r.node AND e.edge_type='handoff'
+           WHERE r.depth < 1000
+         )
+         SELECT COUNT(*) FROM reach WHERE start = node",
     )?;
     // Parent event must exist and share session when set.
     let event_parent_orphans = count(
@@ -985,6 +1012,14 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
     if edge_endpoint_orphans > 0 {
         notes.push(format!("edge_endpoint_orphans={edge_endpoint_orphans}"));
     }
+    if handoff_origin_orphans > 0 {
+        notes.push(format!(
+            "incompleteness: handoff_origin_orphans={handoff_origin_orphans} (handoff origin session not ingested)"
+        ));
+    }
+    if handoff_cycles > 0 {
+        notes.push(format!("handoff_cycles={handoff_cycles}"));
+    }
     if event_parent_orphans > 0 {
         notes.push(format!("event_parent_orphans={event_parent_orphans}"));
     }
@@ -1046,7 +1081,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         && manifest_issues == 0
         && blob_outbox_pending == 0
         && event_payload_mismatches == 0
-        && sqlite_native_incomplete == 0;
+        && sqlite_native_incomplete == 0
+        && handoff_cycles == 0;
 
     Ok(VerifyReport {
         ok,
@@ -1066,6 +1102,8 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         tool_half_orphans,
         tool_ref_orphans,
         edge_endpoint_orphans,
+        handoff_origin_orphans,
+        handoff_cycles,
         event_parent_orphans,
         session_parent_orphans,
         occurrence_orphans,
@@ -1162,48 +1200,6 @@ pub fn parse_rowid_coordinate_gen(coord: &str) -> Option<(String, i64, u64)> {
             1
         };
         return Some((parts[0].to_string(), n, gen));
-    }
-    None
-}
-
-/// StarTrace event coords: `sess:{session_id}:seq:{n}` or `...:seq:{n}:gG`
-pub fn parse_startrace_seq_coordinate(coord: &str) -> Option<(String, i64)> {
-    parse_startrace_seq_coordinate_gen(coord).map(|(s, n, _)| (s, n))
-}
-
-pub fn parse_startrace_seq_coordinate_gen(coord: &str) -> Option<(String, i64, u64)> {
-    let rest = coord.strip_prefix("sess:")?;
-    let (sid, seqpart) = rest.rsplit_once(":seq:")?;
-    // seqpart may be "3" or "3:g2"
-    let (n_s, gen) = if let Some((n, gpart)) = seqpart.split_once(":g") {
-        (n, gpart.parse().unwrap_or(1))
-    } else {
-        (seqpart, 1u64)
-    };
-    let n: i64 = n_s.parse().ok()?;
-    if sid.is_empty() || sid.contains('#') {
-        return None;
-    }
-    if sid.contains(":meta") || n_s.is_empty() {
-        return None;
-    }
-    Some((sid.to_string(), n, gen))
-}
-
-/// Optional trailing `:gN` generation tag on a coordinate string.
-fn coord_generation_tag(coord: &str) -> Option<u64> {
-    if let Some((table, _n, gen)) = parse_rowid_coordinate_gen(coord) {
-        let _ = table;
-        return Some(gen);
-    }
-    if let Some((_sid, _n, gen)) = parse_startrace_seq_coordinate_gen(coord) {
-        return Some(gen);
-    }
-    // Generic trailing :gN
-    if let Some(rest) = coord.rsplit_once(":g") {
-        if let Ok(g) = rest.1.parse::<u64>() {
-            return Some(g);
-        }
     }
     None
 }
@@ -1409,9 +1405,6 @@ pub(crate) fn check_sqlite_hwm_with_native(
     // Remap HWM keys (acp → acp_replay) for comparison with raw coordinates.
     let mut norm_hwm: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
     for (table, val) in hwm {
-        if table.contains('#') {
-            continue; // startrace meta markers
-        }
         let h = val.as_i64().unwrap_or(0);
         let key = normalize_hwm_table_key(table);
         norm_hwm.insert(key, h);
@@ -1735,16 +1728,9 @@ fn reconcile_source_cursors_and_ranges(
             std::collections::BTreeMap::new();
         let mut rowids_by_table: std::collections::BTreeMap<String, Vec<i64>> =
             std::collections::BTreeMap::new();
-        let mut star_seq_max: std::collections::BTreeMap<String, i64> =
-            std::collections::BTreeMap::new();
-        let mut star_seqs_by_session: std::collections::BTreeMap<String, Vec<i64>> =
-            std::collections::BTreeMap::new();
         // Active generation for cursor HWM comparison (audit re-P0-2: do not pool
         // evidence across generations).
         let active_gen = cursor_gen.max(1);
-        // Meta presence is per-session for the *active* generation only (audit re-P0-6).
-        // Never use a global "any meta anywhere" fallback.
-        let mut meta_coord_needles: HashSet<String> = HashSet::new();
         for c in &coords {
             if let Some(br) = parse_byte_coordinate(c) {
                 byte_ranges.push(br);
@@ -1759,36 +1745,6 @@ fn reconcile_source_cursors_and_ranges(
                     *e = n;
                 }
                 rowids_by_table.entry(table).or_default().push(n);
-            }
-            if let Some((sid, n, gen)) = parse_startrace_seq_coordinate_gen(c) {
-                if gen != active_gen {
-                    continue;
-                }
-                let e = star_seq_max.entry(sid.clone()).or_insert(-1);
-                if n > *e {
-                    *e = n;
-                }
-                star_seqs_by_session.entry(sid).or_default().push(n);
-            }
-            // Capture sess:<id>:meta markers for O(1) session meta presence (active gen only).
-            // Generation tag `:gN` when present must match active_gen; untagged → assume active.
-            let gen_ok = coord_generation_tag(c)
-                .map(|g| g == active_gen)
-                .unwrap_or(true);
-            if gen_ok {
-                if let Some(rest) = c.strip_prefix("sess:") {
-                    if let Some((sid, tail)) = rest.split_once(':') {
-                        if tail.starts_with("meta") {
-                            meta_coord_needles.insert(sid.to_string());
-                        }
-                    }
-                }
-                // Also accept sid#meta style coordinate fragments.
-                if let Some((sid, _tail)) = c.split_once("#meta") {
-                    if !sid.is_empty() && !sid.contains(':') {
-                        meta_coord_needles.insert(sid.to_string());
-                    }
-                }
             }
         }
 
@@ -1824,7 +1780,7 @@ fn reconcile_source_cursors_and_ranges(
         }
 
         if is_sqlite {
-            // Composite JSON HWM (opencode/hermes/openclaw) or StarTrace per-session seq map
+            // Composite JSON HWM for rowid-coordinate providers (opencode/hermes/openclaw).
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&pos) {
                 if let Some(map) = v.as_object() {
                     if !rowid_max.is_empty() {
@@ -1838,89 +1794,6 @@ fn reconcile_source_cursors_and_ranges(
                             notes,
                             &mut note_budget,
                         );
-                    }
-                    // StarTrace: keys are session_ids (and sid#meta / sid#head markers).
-                    // Compare max seq AND detect middle gaps in retained sequence sets.
-                    if !star_seq_max.is_empty() {
-                        for (sid, mx) in &star_seq_max {
-                            if sid.contains('#') {
-                                continue;
-                            }
-                            let h = map.get(sid).and_then(|x| x.as_i64()).unwrap_or(-1);
-                            if *mx > h {
-                                sqlite_issues += 1;
-                                if note_budget > 0 {
-                                    notes.push(format!(
-                                        "startrace_seq source={source_id} session={sid}: max_raw_seq={mx} > cursor={h}"
-                                    ));
-                                    note_budget -= 1;
-                                }
-                            } else if h >= 0 && *mx < h {
-                                sqlite_issues += 1;
-                                if note_budget > 0 {
-                                    notes.push(format!(
-                                        "startrace_seq source={source_id} session={sid}: cursor={h} > max_raw_seq={mx}"
-                                    ));
-                                    note_budget -= 1;
-                                }
-                            } else if h > 0 && *mx == 0 {
-                                // h==0 with mx==0 is a valid single-event session at seq 0
-                                // (audit re-P0-6 false-positive).
-                                sqlite_issues += 1;
-                                if note_budget > 0 {
-                                    notes.push(format!(
-                                        "startrace_seq source={source_id} session={sid}: cursor={h} but no raw seq retained"
-                                    ));
-                                    note_budget -= 1;
-                                }
-                            }
-                            // StarTrace sequences are 0-based. Require dense 0..=h when
-                            // max == cursor (audit re-P0-3: starting at 1 is a drop of seq 0).
-                            if let Some(seqs) = star_seqs_by_session.get(sid) {
-                                if h >= 0 && *mx == h && !seqs.is_empty() {
-                                    let mut sorted = seqs.clone();
-                                    sorted.sort_unstable();
-                                    sorted.dedup();
-                                    let min = *sorted.first().unwrap_or(&-1);
-                                    if min > 0 {
-                                        sqlite_issues += 1;
-                                        if note_budget > 0 {
-                                            notes.push(format!(
-                                                "startrace_seq source={source_id} session={sid}: first retained seq={min} > 0 (missing seq 0)"
-                                            ));
-                                            note_budget -= 1;
-                                        }
-                                    } else if min == 0 {
-                                        let expected = h + 1;
-                                        if sorted.len() as i64 != expected {
-                                            sqlite_issues += 1;
-                                            if note_budget > 0 {
-                                                notes.push(format!(
-                                                    "startrace_seq source={source_id} session={sid}: missing middle seq (have {} of cursor={h})",
-                                                    sorted.len()
-                                                ));
-                                                note_budget -= 1;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            // session#meta cursor keys require exact session meta raw evidence
-                            // for this source's active generation (no global fallback).
-                            let meta_key = format!("{sid}#meta");
-                            if map.contains_key(&meta_key) {
-                                let has_meta_raw = meta_coord_needles.contains(sid);
-                                if !has_meta_raw {
-                                    sqlite_issues += 1;
-                                    if note_budget > 0 {
-                                        notes.push(format!(
-                                            "startrace_meta source={source_id} session={sid} gen={active_gen}: cursor has {meta_key} but no raw session meta observation"
-                                        ));
-                                        note_budget -= 1;
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             } else if !rowid_max.is_empty() && kind == "sqlite_db" {

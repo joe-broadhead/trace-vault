@@ -74,7 +74,7 @@ fn hwm_key_to_table(key: &str) -> Option<&'static str> {
         "message" => Some("message"),
         "part" => Some("part"),
         "event" => Some("event"),
-        // StarTrace session ids and #meta/#head markers are not tables
+        // Unknown cursor keys (e.g. non-table markers) map to no physical table.
         _ => None,
     }
 }

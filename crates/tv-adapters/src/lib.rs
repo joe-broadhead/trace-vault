@@ -10,7 +10,7 @@ pub mod sdk;
 pub use capability::CapabilityManifest;
 pub use providers::{
     ClaudeCodeAdapter, CodexAdapter, GrokAdapter, HermesAdapter, OpenClawAdapter, OpenCodeAdapter,
-    PiAdapter, StarTraceAdapter,
+    PiAdapter,
 };
 pub use reference::{quarantine_record, ReferenceJsonlAdapter, ReferenceSqliteAdapter};
 pub use sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
