@@ -7,13 +7,13 @@
 | Fingerprints | `grok-events-v1`, `grok-chat-history-v1` |
 | Parser | `0.2.0` |
 | Fixture | `fixtures/providers/grok/events.jsonl` |
-| Support state | **tested** (local sessions); optional exported-trace enrichment is partial |
+| Support state | **tested** (local sessions and exported cloud traces) |
 
 ## Discovery
 `~/.grok/sessions/**/events.jsonl`, `chat_history.jsonl`.
 
 ## Notes
-Local session files are primary. Exported cloud traces may differ in schema → **partial** until fingerprint matches fixtures.
+Local session files are primary. Exported cloud traces may differ in schema; every parseable line is ingested with the `complete` state (the Grok adapter never emits `partial`).
 
 ## Usage / costs
 - Session identity: nested `params.sessionId` / `_meta.sessionId`, then session directory name, then `src:<source.id>` (never global `default`).

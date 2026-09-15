@@ -29,6 +29,8 @@ jobs:
         run: ./scripts/version_check.sh
       - name: action pin policy
         run: ./scripts/check_action_pins.sh
+      - name: dependency boundaries
+        run: ./scripts/check_deps.sh
       - name: test
         run: cargo test --locked --workspace
       - name: smoke
@@ -54,6 +56,8 @@ jobs:
         run: |
           cargo build --locked --release -p tv-cli
           SOAK_CYCLES=20 TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/soak.sh
+      - name: jsonl rewrite regression (quarantine, no double-count)
+        run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/regression-jsonl-rewrite.sh
       - name: dogfood qualify
         run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/dogfood-qualify.sh /tmp/dogfood-report.json
       - name: fixture accounting
