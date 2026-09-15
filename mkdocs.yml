@@ -157,6 +157,8 @@ nav:
   - Development:
       - Contributing: development/contributing.md
       - Agents (AGENTS.md): development/agents.md
+      - CI: development/ci.md
+      - Release process: development/release.md
       - Changelog: development/changelog.md
       - Support: development/support.md
       - Code of Conduct: development/code-of-conduct.md
