@@ -9,7 +9,7 @@ every provider as production-supported.
 | Pi | `pi` | jsonl_file | pi-jsonl-v3 | 0.2.0 | **GA** |
 | Claude Code | `claude-code` | jsonl_file | claude-code-jsonl-v1 | 0.2.0 | **GA** |
 | Grok | `grok` | jsonl_file | grok-events-v1, grok-chat-history-v1 | 0.2.0 | **GA** (usage tick scale provisional) |
-| OpenCode | `opencode` | sqlite_db | opencode-sqlite-v1:* | 0.2.0 | **GA** (parts depth may quarantine unresolved rows) |
+| OpenCode | `opencode` | sqlite_db | opencode-sqlite-v1:* | 0.2.0 | **GA** (parts depth may quarantine unresolved rows; also reads the OpenCode **v2** `session_v2`/`session_message` tables written by `opencode2` in the same file) |
 | Codex | `codex` | jsonl_file | codex-rollout-v1 | 0.2.0 | **Experimental** (shallow session model) |
 | Hermes | `hermes` | sqlite_db | hermes-state-v1:schema=* | 0.2.0 | **Experimental** (sessions/messages only; FTS never ingested) |
 | OpenClaw | `openclaw` | sqlite_db, jsonl_file | openclaw-sqlite-v1, openclaw-jsonl-v3 | 0.2.0 | **Experimental** |

@@ -74,6 +74,8 @@ fn hwm_key_to_table(key: &str) -> Option<&'static str> {
         "message" => Some("message"),
         "part" => Some("part"),
         "event" => Some("event"),
+        "session_v2" => Some("session_v2"),
+        "session_message" => Some("session_message"),
         // Unknown cursor keys (e.g. non-table markers) map to no physical table.
         _ => None,
     }
