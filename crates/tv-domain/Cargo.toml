@@ -15,8 +15,3 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 blake3 = { workspace = true }
 chrono = { workspace = true }
-uuid = { workspace = true }
-indexmap = { workspace = true }
-
-[dev-dependencies]
-tempfile = { workspace = true }

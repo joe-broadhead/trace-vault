@@ -1,4 +1,3 @@
-use crate::ids::DeterministicId;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -180,10 +179,4 @@ fn hostname_best_effort() -> Option<String> {
                 .ok()
                 .map(|s| s.trim().to_string())
         })
-}
-
-// silence unused import
-#[allow(dead_code)]
-fn _use_id() -> DeterministicId {
-    DeterministicId::from_parts("x", &["y"])
 }

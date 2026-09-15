@@ -55,10 +55,6 @@ pub fn session_id(installation_id: &str, provider: &str, native: &str) -> String
     DeterministicId::from_parts("sess", &[installation_id, provider, native]).into_string()
 }
 
-pub fn occurrence_id(canonical_event_id: &str, raw_record_id: &str) -> String {
-    DeterministicId::from_parts("occ", &[canonical_event_id, raw_record_id]).into_string()
-}
-
 /// Apply a `[trace-vault:handoff …]` marker found anywhere in `value` to the
 /// emissions produced for it: tag the (most recently emitted) session's metadata
 /// with the logical session id, and emit a canonical `handoff` edge from the
@@ -141,25 +137,6 @@ fn marker_at_string_start(s: &str) -> Option<tv_domain::context_pack::HandoffMar
     }
     let end = trimmed.find(']')?;
     tv_domain::context_pack::parse_handoff_marker(&trimmed[..=end])
-}
-
-pub fn emit_occurrence(
-    raw_id: &str,
-    canonical_event_id: &str,
-    context: &str,
-    is_copied_ancestry: bool,
-) -> CanonicalEmission {
-    CanonicalEmission {
-        raw_record_id: raw_id.into(),
-        confidence: 1.0,
-        entity: CanonicalEntity::Occurrence(tv_domain::canonical::OccurrenceEntity {
-            id: occurrence_id(canonical_event_id, raw_id),
-            canonical_event_id: canonical_event_id.into(),
-            raw_record_id: raw_id.into(),
-            context: context.into(),
-            is_copied_ancestry,
-        }),
-    }
 }
 
 pub fn event_id(session: &str, parts: &[&str]) -> String {
@@ -272,38 +249,6 @@ pub fn emit_event(
             parent_event_id,
         }),
     }
-}
-
-/// Convenience: event emission + occurrence for this physical observation.
-#[allow(clippy::too_many_arguments)]
-pub fn emit_event_with_occurrence(
-    raw_id: &str,
-    eid: &str,
-    sid: &str,
-    sequence: Option<i64>,
-    event_type: &str,
-    native_type: &str,
-    occurred_at: Option<String>,
-    content_hash: ContentHash,
-    payload: Value,
-    parent_event_id: Option<String>,
-    context: &str,
-) -> Vec<CanonicalEmission> {
-    vec![
-        emit_event(
-            raw_id,
-            eid,
-            sid,
-            sequence,
-            event_type,
-            native_type,
-            occurred_at,
-            content_hash,
-            payload,
-            parent_event_id,
-        ),
-        emit_occurrence(raw_id, eid, context, false),
-    ]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -440,11 +385,6 @@ pub fn empty_sqlite(
 
 pub fn not_jsonl() -> crate::sdk::AdapterError {
     crate::sdk::AdapterError::Message("this adapter does not read jsonl".into())
-}
-
-#[allow(dead_code)]
-pub fn _json_unit() -> Value {
-    json!({})
 }
 
 #[cfg(test)]
