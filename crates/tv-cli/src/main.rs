@@ -353,6 +353,7 @@ fn run_ingest(
     fail_fast: bool,
     force_rescan: bool,
     rebuild: bool,
+    rebuild_if_changed: bool,
     json: bool,
     ndjson: bool,
     quiet: bool,
@@ -375,8 +376,11 @@ fn run_ingest(
         let _ = v.purge_expired_tombstones();
     }
     let out = ingest(&mut v, &cfg).map_err(|e| anyhow::anyhow!(e))?;
+    let changed = force_rescan || out.stats.inserted > 0;
     let mut derive_stats = None;
-    if rebuild {
+    // A refresh (`rebuild_if_changed`) skips the derived rebuild when nothing
+    // new landed, so a no-op refresh stays fast instead of re-deriving.
+    if rebuild && (!rebuild_if_changed || changed) {
         derive_stats = Some(v.rebuild_derived()?);
     }
     if quiet {
@@ -563,6 +567,7 @@ fn run() -> Result<i32> {
             fail_fast,
             force_rescan,
             rebuild,
+            false,
             json,
             ndjson,
             false,
@@ -590,7 +595,7 @@ fn run() -> Result<i32> {
                 roots
             };
             run_ingest(
-                &root, roots, provider, batch_size, false, false, true, json, ndjson, false,
+                &root, roots, provider, batch_size, false, false, true, true, json, ndjson, false,
             )
         }
         Command::Verify => {
@@ -916,6 +921,7 @@ fn run() -> Result<i32> {
                         false,
                         false,
                         true,
+                        true,
                         false,
                         false,
                         true,
@@ -931,9 +937,30 @@ fn run() -> Result<i32> {
                 if provider.is_empty() || native.is_empty() {
                     bail!("--native-session must be provider:native_id, got {raw}");
                 }
+                // `provider:latest` resolves the newest ingested session for that
+                // provider (after any `--refresh`), so a caller needn't know the id.
+                let native = if native == "latest" {
+                    v.list_sessions(1000)?
+                        .into_iter()
+                        .find(|s| {
+                            s.provider == provider
+                                && s.native_session_id
+                                    .as_deref()
+                                    .is_some_and(|n| !n.is_empty())
+                        })
+                        .and_then(|s| s.native_session_id)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "no ingested {provider} session to use as 'latest' \
+                                 (run `trace-vault sync --root <dir>` once)"
+                            )
+                        })?
+                } else {
+                    native.to_string()
+                };
                 native_refs.push(NativeSessionRef {
                     provider: provider.to_string(),
-                    native_session_id: native.to_string(),
+                    native_session_id: native,
                 });
             }
             let spec = ContextPackSpec {

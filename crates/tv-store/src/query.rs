@@ -15,6 +15,9 @@ pub struct SessionSummary {
     pub ended_at: Option<String>,
     pub event_count: i64,
     pub turn_count: i64,
+    /// The source file this session was first observed in (e.g. a JSONL path).
+    /// Lets a caller match a session to a working directory.
+    pub source_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -71,8 +74,14 @@ impl Vault {
         let mut stmt = self.conn().prepare(
             "SELECT s.id, s.provider, s.native_session_id, s.parent_session_id, s.started_at, s.ended_at,
                     (SELECT COUNT(*) FROM events e WHERE e.session_id = s.id),
-                    (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id)
-             FROM sessions s ORDER BY COALESCE(s.started_at, s.id) DESC LIMIT ?1",
+                    (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id),
+                    (SELECT so.path FROM raw_records rr JOIN source_objects so ON so.id = rr.source_id
+                     WHERE rr.id = s.raw_record_id)
+             FROM sessions s
+             ORDER BY COALESCE(
+                 (SELECT MAX(e.occurred_at) FROM events e WHERE e.session_id = s.id),
+                 s.ended_at, s.started_at, s.id
+             ) DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |r| {
             Ok(SessionSummary {
@@ -84,6 +93,7 @@ impl Vault {
                 ended_at: r.get(5)?,
                 event_count: r.get(6)?,
                 turn_count: r.get(7)?,
+                source_path: r.get(8)?,
             })
         })?;
         Ok(rows.filter_map(|x| x.ok()).collect())
