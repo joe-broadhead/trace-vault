@@ -81,6 +81,23 @@ enum Command {
         #[arg(long, default_value_t = 64)]
         batch_size: usize,
     },
+    /// Continuously ingest the roots this vault tracks (foreground; **not** a
+    /// daemon). Ctrl-C stops it. Each pass is incremental, so it is cheap.
+    Watch {
+        /// Explicit roots; when omitted, the roots this vault already tracks.
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        #[arg(long)]
+        provider: Vec<String>,
+        /// Seconds between incremental passes.
+        #[arg(long, default_value_t = 5)]
+        interval_secs: u64,
+        /// Run one pass and exit (useful for scripts and tests).
+        #[arg(long)]
+        once: bool,
+        #[arg(long, default_value_t = 64)]
+        batch_size: usize,
+    },
     /// Verify raw/canonical integrity (read-only; exit 0 clean, 2 warnings, 3 integrity fail)
     Verify,
     /// Doctor: health + adapter matrix
@@ -357,7 +374,7 @@ fn run_ingest(
     json: bool,
     ndjson: bool,
     quiet: bool,
-) -> Result<i32> {
+) -> Result<(i32, u64)> {
     let mut v = Vault::open(root).or_else(|_| Vault::init(root))?;
     let mut cfg = IngestConfig {
         roots,
@@ -384,14 +401,18 @@ fn run_ingest(
         derive_stats = Some(v.rebuild_derived()?);
     }
     if quiet {
-        eprintln!(
-            "refreshed: sources={} inserted={} previously_seen={} quarantined={} failed={}",
-            out.sources_processed,
-            out.stats.inserted,
-            out.stats.previously_seen,
-            out.stats.quarantined,
-            out.stats.failed
-        );
+        // Only report activity, so a refresh/watch pass that found nothing new
+        // stays silent.
+        if changed {
+            eprintln!(
+                "refreshed: sources={} inserted={} previously_seen={} quarantined={} failed={}",
+                out.sources_processed,
+                out.stats.inserted,
+                out.stats.previously_seen,
+                out.stats.quarantined,
+                out.stats.failed
+            );
+        }
     } else {
         let payload = serde_json::json!({
             "ingest": out,
@@ -419,7 +440,22 @@ fn run_ingest(
             }
         })?;
     }
-    Ok(if out.errors.is_empty() { 0 } else { 2 })
+    Ok((
+        if out.errors.is_empty() { 0 } else { 2 },
+        out.stats.inserted,
+    ))
+}
+
+/// Roots for `sync`/`watch`: the explicit `--root`s, else the roots this vault
+/// already tracks (`None` means the vault tracks nothing yet, so the caller can
+/// guide instead of walking a store the user never opted into).
+fn resolve_sync_roots(root: &Path, explicit: Vec<PathBuf>) -> Result<Option<Vec<PathBuf>>> {
+    if !explicit.is_empty() {
+        return Ok(Some(explicit));
+    }
+    let v = Vault::open(root).or_else(|_| Vault::init(root))?;
+    let known = v.known_roots()?;
+    Ok(if known.is_empty() { None } else { Some(known) })
 }
 
 fn main() {
@@ -571,32 +607,70 @@ fn run() -> Result<i32> {
             json,
             ndjson,
             false,
-        ),
+        )
+        .map(|(code, _)| code),
         Command::Sync {
             roots,
             provider,
             batch_size,
         } => {
-            let roots = if roots.is_empty() {
-                // Prefer the roots this vault already tracks: a refresh must
-                // never walk a store the user never opted into (a live
-                // ~/.grok or ~/.local/share/opencode can be multi-GB).
-                let v = Vault::open(&root).or_else(|_| Vault::init(&root))?;
-                let known = v.known_roots()?;
-                if known.is_empty() {
-                    eprintln!(
-                        "nothing tracked yet; run `trace-vault ingest --root <dir>` once \
-                         (or `sync --root <dir>`), then `sync` keeps it fresh"
-                    );
-                    return Ok(0);
-                }
-                known
-            } else {
-                roots
+            let Some(roots) = resolve_sync_roots(&root, roots)? else {
+                eprintln!(
+                    "nothing tracked yet; run `trace-vault ingest --root <dir>` once \
+                     (or `sync --root <dir>`), then `sync` keeps it fresh"
+                );
+                return Ok(0);
             };
             run_ingest(
                 &root, roots, provider, batch_size, false, false, true, true, json, ndjson, false,
             )
+            .map(|(code, _)| code)
+        }
+        Command::Watch {
+            roots,
+            provider,
+            interval_secs,
+            once,
+            batch_size,
+        } => {
+            if interval_secs == 0 {
+                bail!("--interval-secs must be at least 1");
+            }
+            let Some(roots) = resolve_sync_roots(&root, roots)? else {
+                eprintln!(
+                    "nothing tracked yet; run `trace-vault ingest --root <dir>` once \
+                     (or `watch --root <dir>`), then `watch` keeps it fresh"
+                );
+                return Ok(0);
+            };
+            eprintln!(
+                "watching {} root(s) every {}s (foreground; Ctrl-C to stop):{}",
+                roots.len(),
+                interval_secs,
+                roots
+                    .iter()
+                    .map(|r| format!("\n  {}", r.display()))
+                    .collect::<String>()
+            );
+            loop {
+                let _ = run_ingest(
+                    &root,
+                    roots.clone(),
+                    provider.clone(),
+                    batch_size,
+                    false,
+                    false,
+                    true,
+                    true,
+                    false,
+                    false,
+                    true,
+                )?;
+                if once {
+                    return Ok(0);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(interval_secs));
+            }
         }
         Command::Verify => {
             let v = Vault::open(&root)?;
