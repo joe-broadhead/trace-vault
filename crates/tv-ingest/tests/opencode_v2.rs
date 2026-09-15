@@ -82,7 +82,7 @@ fn opencode_v2_session_ingests_and_links_its_handoff() {
 
     // Now add the v2 store, pointing at the real origin vault session id.
     write_v2_store(src.path(), &origin_sid);
-    ingest(&mut v, &cfg()).unwrap();
+    let out = ingest(&mut v, &cfg()).unwrap();
 
     // The v2 session resolves under the opencode provider.
     let v2_sid: String = v
@@ -92,7 +92,22 @@ fn opencode_v2_session_ingests_and_links_its_handoff() {
             [],
             |r| r.get(0),
         )
-        .expect("the v2 session must be ingested under provider opencode");
+        .unwrap_or_else(|e| {
+            let mut stmt = v
+                .conn()
+                .prepare("SELECT provider, native_session_id FROM sessions")
+                .unwrap();
+            let sessions: Vec<(String, Option<String>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .filter_map(|x| x.ok())
+                .collect();
+            panic!(
+                "v2 session must be ingested under provider opencode ({e}).\n\
+                 sources_processed={}\n discoveries={:#?}\n errors={:#?}\n sessions={sessions:#?}",
+                out.sources_processed, out.discoveries, out.errors
+            )
+        });
 
     // And the quoted marker still produced the handoff edge from the origin.
     let (from, to): (String, String) = v
