@@ -1,7 +1,13 @@
 # trace-vault
 
+[![ci](https://github.com/joe-broadhead/trace-vault/actions/workflows/ci.yml/badge.svg)](https://github.com/joe-broadhead/trace-vault/actions/workflows/ci.yml)
+[![docs](https://github.com/joe-broadhead/trace-vault/actions/workflows/docs.yml/badge.svg)](https://github.com/joe-broadhead/trace-vault/actions/workflows/docs.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+
 **v1.0.0** — local-first vault for agent work traces (repository **private** until S3 GO).
 
+> 📖 Docs: <https://joe-broadhead.github.io/trace-vault/> (published when the repository is public)
+>
 > See [`docs/release/STATUS.md`](docs/release/STATUS.md) and [`docs/release/RC_GATE.md`](docs/release/RC_GATE.md).  
 > **Not a sole archive.** No network listeners, telemetry, or cloud services.
 
@@ -118,10 +124,16 @@ Exit codes: `0` ok · `1` error · `2` ingest warnings · `3` verify fail · `4`
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
-just ci   # if just is installed
+just ci                    # if just is installed
+make ci                    # equivalent Make targets
+./scripts/version_check.sh # VERSION ↔ Cargo ↔ CHANGELOG
+./scripts/check_action_pins.sh
+mkdocs build --strict      # docs site
 ./scripts/soak.sh
 ./scripts/dogfood-qualify.sh
 ```
+
+Agent/contributor conventions: [`AGENTS.md`](AGENTS.md).
 
 ## Release candidate
 

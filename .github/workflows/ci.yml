@@ -25,6 +25,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: version sync
+        run: ./scripts/version_check.sh
+      - name: action pin policy
+        run: ./scripts/check_action_pins.sh
       - name: test
         run: cargo test --locked --workspace
       - name: smoke
@@ -62,6 +66,24 @@ jobs:
         run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/encrypted-backup-drill.sh /tmp/encrypted-backup-drill.json
       - name: dual-build identity (hard gate)
         run: ./scripts/dual-build-compare.sh /tmp/dual-build-report.json
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: docs/requirements.txt
+      - name: install docs dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r docs/requirements.txt
+      - name: build docs (strict)
+        run: mkdocs build --strict
 
   msrv:
     # Declared MSRV check (audit re-P0-19). Keep in sync with workspace rust-version.

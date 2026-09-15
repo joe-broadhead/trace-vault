@@ -22,7 +22,7 @@
 - Sign: `./scripts/sign-release.sh`
 
 ## Adding a provider
-See [`docs/providers/ADAPTER_AUTHORING.md`](docs/providers/ADAPTER_AUTHORING.md).
+See [`docs/providers/ADAPTER_AUTHORING.md`](https://github.com/joe-broadhead/trace-vault/blob/main/docs/providers/ADAPTER_AUTHORING.md).
 
 ## Architecture decisions
 Record ADRs under `docs/adr/`.
