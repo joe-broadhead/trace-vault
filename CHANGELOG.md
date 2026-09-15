@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Added
+- `trace-vault sync`: incrementally re-ingest the roots this vault already tracks
+  (from its installations), so a vault stays fresh without a daemon and without
+  walking a store the user never opted into. `sync --root <dir>` bootstraps.
+- `context-pack --refresh`: ingest the **origin providers'** default stores (plus
+  anything already tracked) immediately before building a pack, so handoff is
+  always fresh in one call. Refreshing a `pi` origin touches only `~/.pi`.
+- `Vault::known_roots()` and `tv_ingest::{provider_roots, default_roots}`.
 - Cross-harness handoff lineage: the in-band `[trace-vault:handoff …]` marker
   ingests as a canonical `handoff` edge plus a session `logical_session_id`.
   `verify` reports an un-ingested origin as incompleteness and a handoff cycle as

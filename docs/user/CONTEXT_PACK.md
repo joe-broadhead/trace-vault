@@ -63,6 +63,21 @@ Exit codes: `0` ok · `5` no session matched · `1` error.
 - **Read-only.** Building a pack never mutates raw or canonical tables, and never
   touches a native store.
 
+## Keeping the vault fresh
+
+A pack reflects whatever is already in the vault. Two commands keep it current
+without a daemon (the vault stays on-demand by design):
+
+- `context-pack --refresh` ingests the **origin providers'** default stores (plus
+  anything the vault already tracks) immediately before building. Handing off a
+  `pi` origin touches only `~/.pi` — unrelated stores, which can be many GB, are
+  never walked. This is the flag `harness-relay` passes.
+- `trace-vault sync` re-ingests the roots the vault already tracks; `sync --root
+  DIR` bootstraps a root you have not ingested yet.
+
+Both are incremental: cursors mean only new or changed records are read, so a
+refresh right after a turn is cheap.
+
 ## Handoff lineage and deletion
 
 A seeded session's first prompt begins with an in-band marker

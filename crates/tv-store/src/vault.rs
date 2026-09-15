@@ -274,6 +274,29 @@ impl Vault {
         Ok(())
     }
 
+    /// Every root this vault has recorded across its installations, deduplicated,
+    /// sorted, and restricted to paths that still exist.
+    ///
+    /// This is what `trace-vault sync` (and `context-pack --refresh`) re-ingests
+    /// by default: exactly the stores this vault already tracks, so a refresh
+    /// never walks a directory the user did not explicitly ingest.
+    pub fn known_roots(&self) -> Result<Vec<PathBuf>, StoreError> {
+        let mut stmt = self.conn.prepare("SELECT roots_json FROM installations")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for row in rows {
+            let roots: Vec<PathBuf> = serde_json::from_str(&row?).unwrap_or_default();
+            for root in roots {
+                if root.exists() && seen.insert(root.clone()) {
+                    out.push(root);
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
     /// Upsert a source and return the **authoritative** source id (audit re-P1-1).
     /// When (installation, provider, path) already exists under a different id,
     /// that existing id is reused so callers must replace `src.id` with the result.

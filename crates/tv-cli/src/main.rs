@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tv_adapters::conformance;
 use tv_adapters::registry;
 use tv_domain::context_pack::{
@@ -69,6 +69,17 @@ enum Command {
         /// Rebuild derived projections after ingest
         #[arg(long, default_value_t = true)]
         rebuild: bool,
+    },
+    /// Incrementally ingest every well-known agent store that exists (no --root
+    /// needed). Idempotent and cheap: cursors mean only new/changed data is read.
+    Sync {
+        /// Explicit roots; when omitted, the well-known agent-store locations are used.
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        #[arg(long)]
+        provider: Vec<String>,
+        #[arg(long, default_value_t = 64)]
+        batch_size: usize,
     },
     /// Verify raw/canonical integrity (read-only; exit 0 clean, 2 warnings, 3 integrity fail)
     Verify,
@@ -140,6 +151,13 @@ enum Command {
         /// Write to a file instead of stdout
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Incrementally ingest the well-known agent stores (or `--refresh-root`s)
+        /// before building the pack, so the vault is fresh at pack time.
+        #[arg(long, default_value_t = false)]
+        refresh: bool,
+        /// Root(s) to refresh from; repeatable. Only used with `--refresh`.
+        #[arg(long = "refresh-root")]
+        refresh_roots: Vec<PathBuf>,
     },
     /// Export evidence bundle
     Export {
@@ -323,6 +341,83 @@ fn print_out(
     Ok(())
 }
 
+/// Open (or init) the vault at `root` and run one incremental ingest over
+/// `roots`. `quiet` suppresses the human summary — used by
+/// `context-pack --refresh`, where stdout must carry only the pack.
+#[allow(clippy::too_many_arguments)]
+fn run_ingest(
+    root: &Path,
+    roots: Vec<PathBuf>,
+    providers: Vec<String>,
+    batch_size: usize,
+    fail_fast: bool,
+    force_rescan: bool,
+    rebuild: bool,
+    json: bool,
+    ndjson: bool,
+    quiet: bool,
+) -> Result<i32> {
+    let mut v = Vault::open(root).or_else(|_| Vault::init(root))?;
+    let mut cfg = IngestConfig {
+        roots,
+        batch_size,
+        fail_fast,
+        force_rescan,
+        ..IngestConfig::default()
+    };
+    if !providers.is_empty() {
+        cfg.providers = Some(providers);
+    }
+    let ep = v.get_config("exclude_providers").ok().flatten();
+    let ex = v.get_config("exclude_path_substrings").ok().flatten();
+    cfg.merge_exclusions_from_vault(ep.as_deref(), ex.as_deref());
+    if force_rescan {
+        let _ = v.purge_expired_tombstones();
+    }
+    let out = ingest(&mut v, &cfg).map_err(|e| anyhow::anyhow!(e))?;
+    let mut derive_stats = None;
+    if rebuild {
+        derive_stats = Some(v.rebuild_derived()?);
+    }
+    if quiet {
+        eprintln!(
+            "refreshed: sources={} inserted={} previously_seen={} quarantined={} failed={}",
+            out.sources_processed,
+            out.stats.inserted,
+            out.stats.previously_seen,
+            out.stats.quarantined,
+            out.stats.failed
+        );
+    } else {
+        let payload = serde_json::json!({
+            "ingest": out,
+            "derived": derive_stats,
+        });
+        print_out(json, ndjson, &payload, || {
+            println!("run {}", out.run_id);
+            println!(
+                "sources={} observed={} inserted={} previously_seen={} quarantined={} failed={}",
+                out.sources_processed,
+                out.stats.observed,
+                out.stats.inserted,
+                out.stats.previously_seen,
+                out.stats.quarantined,
+                out.stats.failed
+            );
+            if let Some(d) = &derive_stats {
+                println!(
+                    "derived turns={} search_docs={} branches={} correlations={}",
+                    d.turns, d.search_docs, d.branches, d.correlations
+                );
+            }
+            for e in &out.errors {
+                eprintln!("warn: {e}");
+            }
+        })?;
+    }
+    Ok(if out.errors.is_empty() { 0 } else { 2 })
+}
+
 fn main() {
     let code = match run() {
         Ok(c) => c,
@@ -460,55 +555,43 @@ fn run() -> Result<i32> {
             fail_fast,
             force_rescan,
             rebuild,
+        } => run_ingest(
+            &root,
+            roots,
+            provider,
+            batch_size,
+            fail_fast,
+            force_rescan,
+            rebuild,
+            json,
+            ndjson,
+            false,
+        ),
+        Command::Sync {
+            roots,
+            provider,
+            batch_size,
         } => {
-            let mut v = Vault::open(&root).or_else(|_| Vault::init(&root))?;
-            let mut cfg = IngestConfig {
-                roots,
-                batch_size,
-                fail_fast,
-                force_rescan,
-                ..IngestConfig::default()
-            };
-            if !provider.is_empty() {
-                cfg.providers = Some(provider);
-            }
-            let ep = v.get_config("exclude_providers").ok().flatten();
-            let ex = v.get_config("exclude_path_substrings").ok().flatten();
-            cfg.merge_exclusions_from_vault(ep.as_deref(), ex.as_deref());
-            if force_rescan {
-                let _ = v.purge_expired_tombstones();
-            }
-            let out = ingest(&mut v, &cfg).map_err(|e| anyhow::anyhow!(e))?;
-            let mut derive_stats = None;
-            if rebuild {
-                derive_stats = Some(v.rebuild_derived()?);
-            }
-            let payload = serde_json::json!({
-                "ingest": out,
-                "derived": derive_stats,
-            });
-            print_out(json, ndjson, &payload, || {
-                println!("run {}", out.run_id);
-                println!(
-                    "sources={} observed={} inserted={} previously_seen={} quarantined={} failed={}",
-                    out.sources_processed,
-                    out.stats.observed,
-                    out.stats.inserted,
-                    out.stats.previously_seen,
-                    out.stats.quarantined,
-                    out.stats.failed
-                );
-                if let Some(d) = &derive_stats {
-                    println!(
-                        "derived turns={} search_docs={} branches={} correlations={}",
-                        d.turns, d.search_docs, d.branches, d.correlations
+            let roots = if roots.is_empty() {
+                // Prefer the roots this vault already tracks: a refresh must
+                // never walk a store the user never opted into (a live
+                // ~/.grok or ~/.local/share/opencode can be multi-GB).
+                let v = Vault::open(&root).or_else(|_| Vault::init(&root))?;
+                let known = v.known_roots()?;
+                if known.is_empty() {
+                    eprintln!(
+                        "nothing tracked yet; run `trace-vault ingest --root <dir>` once \
+                         (or `sync --root <dir>`), then `sync` keeps it fresh"
                     );
+                    return Ok(0);
                 }
-                for e in &out.errors {
-                    eprintln!("warn: {e}");
-                }
-            })?;
-            Ok(if out.errors.is_empty() { 0 } else { 2 })
+                known
+            } else {
+                roots
+            };
+            run_ingest(
+                &root, roots, provider, batch_size, false, false, true, json, ndjson, false,
+            )
         }
         Command::Verify => {
             let v = Vault::open(&root)?;
@@ -797,7 +880,48 @@ fn run() -> Result<i32> {
             include_file_effects,
             format,
             out,
+            refresh,
+            refresh_roots,
         } => {
+            if refresh {
+                let rr = if !refresh_roots.is_empty() {
+                    refresh_roots
+                } else {
+                    // Refresh only the origin providers' stores (plus whatever
+                    // this vault already tracks) — never an unrelated tree.
+                    let mut rr: Vec<PathBuf> = Vec::new();
+                    for raw in &native_sessions {
+                        if let Some((provider, _)) = raw.split_once(':') {
+                            for r in tv_ingest::provider_roots(provider) {
+                                if !rr.contains(&r) {
+                                    rr.push(r);
+                                }
+                            }
+                        }
+                    }
+                    let vv = Vault::open(&root).or_else(|_| Vault::init(&root))?;
+                    for r in vv.known_roots()? {
+                        if !rr.contains(&r) {
+                            rr.push(r);
+                        }
+                    }
+                    rr
+                };
+                if !rr.is_empty() {
+                    let _ = run_ingest(
+                        &root,
+                        rr,
+                        Vec::new(),
+                        64,
+                        false,
+                        false,
+                        true,
+                        false,
+                        false,
+                        true,
+                    )?;
+                }
+            }
             let v = Vault::open(&root)?;
             let mut native_refs = Vec::new();
             for raw in native_sessions {
