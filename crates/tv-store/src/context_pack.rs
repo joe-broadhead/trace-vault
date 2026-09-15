@@ -235,7 +235,20 @@ impl Vault {
                 }
             }
         }
-        if let Some(ls) = &spec.logical_session_id {
+        // `--logical-session` is the identity recorded on the pack. It only
+        // *selects* sessions when no explicit selector was given; otherwise it
+        // is record-only, so `--session`/`--native-session` alone determine the
+        // origin (and thus the marker's `origin=`) rather than every session
+        // sharing the logical id. Without this, a handoff given both a
+        // `--from` origin and a logical id produced a marker whose origin could
+        // be an arbitrary sibling segment.
+        let has_explicit_selector =
+            !spec.session_ids.is_empty() || !spec.native_sessions.is_empty();
+        if let Some(ls) = spec
+            .logical_session_id
+            .as_ref()
+            .filter(|_| !has_explicit_selector)
+        {
             let sql = format!(
                 "SELECT {SESSION_COLUMNS} FROM sessions \
                  WHERE json_extract(metadata_json, '$.logical_session_id')=?1"

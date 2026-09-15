@@ -337,3 +337,34 @@ fn a_quoted_marker_mid_text_is_not_a_handoff() {
         .unwrap();
     assert_eq!(n, 0, "a quoted marker must not create a handoff edge");
 }
+
+/// An explicit origin selector wins over a logical-session tag: the tag is
+/// recorded on the pack but must not drag in every session sharing it. (Found
+/// live: a handoff given both `--from` and a logical id produced a marker whose
+/// `origin=` was an arbitrary sibling segment.)
+#[test]
+fn an_explicit_origin_selector_is_not_widened_by_a_logical_tag() {
+    let src = tempdir().unwrap();
+    write_grok_session(src.path()); // explicit origin, provider grok
+    write_pi_seed(src.path(), "sess_origin"); // seeded session tagged ls_abc
+    let (_vault_dir, v) = ingest_root(src.path());
+
+    let spec = tv_domain::context_pack::ContextPackSpec {
+        native_sessions: vec![tv_domain::context_pack::NativeSessionRef {
+            provider: "grok".into(),
+            native_session_id: "grok-sess-1".into(),
+        }],
+        logical_session_id: Some("ls_abc".into()),
+        ..Default::default()
+    };
+    let pack = v.build_context_pack(&spec).unwrap();
+    assert_eq!(
+        pack.origin.segments.len(),
+        1,
+        "the logical tag must not widen the explicit origin: {:?}",
+        pack.origin.segments
+    );
+    assert_eq!(pack.origin.segments[0].harness, "grok");
+    // The tag is still recorded on the pack itself.
+    assert_eq!(pack.logical_session_id.as_deref(), Some("ls_abc"));
+}
