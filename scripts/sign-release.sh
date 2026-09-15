@@ -18,7 +18,6 @@ if [[ ! -f "$KEY" ]]; then
 fi
 
 shopt -s nullglob
-files=("$DIST"/*.tar.gz "$DIST"/**/SHA256SUMS "$DIST"/**/PROVENANCE.json)
 # also top-level sha256 sidecars
 for f in "$DIST"/*.tar.gz "$DIST"/*.sha256; do
   [[ -f "$f" ]] || continue

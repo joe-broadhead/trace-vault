@@ -211,8 +211,3 @@ fn classify_file(
         reason: format!("matched {provider} source at {}", path.display()),
     })
 }
-
-#[allow(dead_code)]
-fn _pb() -> PathBuf {
-    PathBuf::new()
-}

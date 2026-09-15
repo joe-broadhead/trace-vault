@@ -328,39 +328,3 @@ pub fn quarantine_record(
         native_json: None,
     }
 }
-
-/// Deliberately broken adapter for conformance negative tests.
-pub struct BrokenDroppingAdapter;
-impl Adapter for BrokenDroppingAdapter {
-    fn name(&self) -> &str {
-        "broken-drop"
-    }
-    fn parser_version(&self) -> &str {
-        "0.0.0-broken"
-    }
-    fn capabilities(&self) -> CapabilityManifest {
-        let mut m = CapabilityManifest::reference_jsonl();
-        m.name = "broken-drop".into();
-        m.provider = "broken-drop".into();
-        m
-    }
-    fn schema_fingerprint(&self, _ctx: &AdapterContext) -> Result<String, AdapterError> {
-        Ok("broken".into())
-    }
-    fn normalize_jsonl(
-        &self,
-        _ctx: &AdapterContext,
-        _line: &JsonlLine,
-    ) -> Result<(RawRecordEnvelope, Vec<CanonicalEmission>), AdapterError> {
-        // Violates losslessness: pretend success but would drop — suite detects missing raw.
-        Err(AdapterError::Message("deliberately drops records".into()))
-    }
-    fn read_sqlite_batch(
-        &self,
-        _ctx: &AdapterContext,
-        cursor: &SourceCursor,
-        _limit: usize,
-    ) -> Result<(Vec<RawRecordEnvelope>, Vec<CanonicalEmission>, SourceCursor), AdapterError> {
-        Ok((vec![], vec![], cursor.clone()))
-    }
-}

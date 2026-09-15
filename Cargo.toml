@@ -42,8 +42,6 @@ aes-gcm = "0.10"
 rand = "0.8"
 base64 = "0.22"
 zstd = "0.13"
-indexmap = { version = "2", features = ["serde"] }
-tracing = "0.1"
 directories = "5"
 
 [profile.release]
