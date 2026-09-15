@@ -36,7 +36,10 @@ BASE_EVENT=$(vjson | field event_count)
 BASE_OCC=$(vjson | field occurrence_count)
 
 # Rewrite ONE content byte in record id=3, keeping id + valid JSON.
-sed -i 's/"testing"/"tasting"/' "$SRC/rewrite-doublecount.jsonl"
+# `-i.bak` + `rm` is the portable form: BSD sed requires a suffix argument to
+# `-i` (macOS), GNU sed accepts the same spelling.
+sed -i.bak 's/"testing"/"tasting"/' "$SRC/rewrite-doublecount.jsonl"
+rm -f "$SRC/rewrite-doublecount.jsonl.bak"
 "$BIN" --vault "$VAULT" ingest --root "$SRC" >/dev/null
 
 AFTER_EVENT=$(vjson | field event_count)

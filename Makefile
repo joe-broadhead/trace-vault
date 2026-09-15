@@ -1,6 +1,6 @@
 SHELL := /bin/bash
 
-.PHONY: build test lint fmt docs docs-serve clean ci version-check smoke conformance
+.PHONY: build test lint fmt docs docs-serve clean ci version-check smoke conformance deps regression
 
 build:
 	cargo build --locked --release -p tv-cli
@@ -35,9 +35,15 @@ smoke:
 conformance:
 	cargo run --locked -p tv-cli -- conformance
 
+deps:
+	@./scripts/check_deps.sh
+
+regression:
+	./scripts/regression-jsonl-rewrite.sh
+
 clean:
 	cargo clean
 	rm -rf site .venv
 
-ci: fmt lint test version-check smoke conformance
+ci: fmt lint test version-check smoke conformance deps regression
 	@echo "ci ok"
