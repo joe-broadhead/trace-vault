@@ -20,7 +20,10 @@ pub fn provider_roots(provider: &str) -> Vec<PathBuf> {
         "pi" => &[".pi"],
         "claude" | "claude-code" => &[".claude"],
         "codex" => &[".codex"],
-        "grok" => &[".grok"],
+        // Narrow to the session tree: a live ~/.grok can hold tens of GB of
+        // unrelated caches (e.g. startrace-engineering), and discovery walks
+        // the whole root.
+        "grok" => &[".grok/sessions"],
         "hermes" => &[".hermes"],
         "opencode" | "opencode2" => &[".local/share/opencode"],
         "openclaw" => &[".openclaw"],

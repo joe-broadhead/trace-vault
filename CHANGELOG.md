@@ -12,6 +12,15 @@ All notable changes to this project are documented in this file.
   anything already tracked) immediately before building a pack, so handoff is
   always fresh in one call. Refreshing a `pi` origin touches only `~/.pi`.
 - `Vault::known_roots()` and `tv_ingest::{provider_roots, default_roots}`.
+- `context-pack --native-session <provider>:latest` resolves the newest ingested
+  session for a provider (after any `--refresh`), so a caller need not know the
+  id.
+- `sessions` now reports each session's `source_path` and orders by real event
+  time (newest first), so a caller can match a session to a working directory.
+- A refresh skips the derived rebuild when nothing new was ingested, keeping a
+  no-op `--refresh` fast.
+- Grok's default root is narrowed to `~/.grok/sessions`; a live `~/.grok` can
+  hold tens of GB of unrelated caches.
 - Cross-harness handoff lineage: the in-band `[trace-vault:handoff …]` marker
   ingests as a canonical `handoff` edge plus a session `logical_session_id`.
   `verify` reports an un-ingested origin as incompleteness and a handoff cycle as
