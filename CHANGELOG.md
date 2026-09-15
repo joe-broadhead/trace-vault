@@ -12,6 +12,9 @@ All notable changes to this project are documented in this file.
   anything already tracked) immediately before building a pack, so handoff is
   always fresh in one call. Refreshing a `pi` origin touches only `~/.pi`.
 - `Vault::known_roots()` and `tv_ingest::{provider_roots, default_roots}`.
+- `trace-vault watch`: a foreground polling loop that incrementally re-ingests
+  the roots the vault tracks (default every 5s; `--once` for a single pass). It
+  is not a daemon — Ctrl-C stops it — consistent with the on-demand design.
 - `context-pack --native-session <provider>:latest` resolves the newest ingested
   session for a provider (after any `--refresh`), so a caller need not know the
   id.

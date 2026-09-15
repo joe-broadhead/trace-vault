@@ -74,6 +74,11 @@ without a daemon (the vault stays on-demand by design):
   never walked. This is the flag `harness-relay` passes.
 - `trace-vault sync` re-ingests the roots the vault already tracks; `sync --root
   DIR` bootstraps a root you have not ingested yet.
+- `trace-vault watch` keeps those roots fresh continuously in the foreground
+  (polling every `--interval-secs`, default 5). It is **not** a daemon: it is a
+  normal foreground process you stop with Ctrl-C, and it only ever touches the
+  roots the vault already tracks. Use it when you want the vault current without
+  a handoff to trigger a refresh.
 
 Both are incremental: cursors mean only new or changed records are read, so a
 refresh right after a turn is cheap.
