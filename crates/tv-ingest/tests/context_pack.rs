@@ -198,3 +198,35 @@ fn no_selector_yields_empty_origin() {
     assert!(pack.turns.is_empty());
     assert!(pack.verify_integrity());
 }
+
+/// With explicit selectors, the first one is the primary origin (the marker
+/// names `origin.segments[0]`), so the caller's order must be preserved rather
+/// than re-sorted by a content-hash id tiebreak.
+#[test]
+fn explicit_origin_order_is_preserved() {
+    let (_dir, v) = ingested_vault();
+    let grok = NativeSessionRef {
+        provider: "grok".into(),
+        native_session_id: "grok-sess-1".into(),
+    };
+    let pi = NativeSessionRef {
+        provider: "pi".into(),
+        native_session_id: "sess-pi-1".into(),
+    };
+
+    let grok_first = v
+        .build_context_pack(&ContextPackSpec {
+            native_sessions: vec![grok.clone(), pi.clone()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(grok_first.origin.segments[0].harness, "grok");
+
+    let pi_first = v
+        .build_context_pack(&ContextPackSpec {
+            native_sessions: vec![pi, grok],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(pi_first.origin.segments[0].harness, "pi");
+}
