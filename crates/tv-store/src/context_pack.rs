@@ -43,7 +43,12 @@ impl Vault {
     /// callers decide whether that is an error (the CLI exits 5).
     pub fn build_context_pack(&self, spec: &ContextPackSpec) -> Result<ContextPack, StoreError> {
         let sessions = self.resolve_context_sessions(spec)?;
-        let generated_at = now_utc().to_rfc3339();
+        // Fixed-width timestamp: chrono's default `to_rfc3339()` prints a
+        // variable number of fractional-second digits, so the serialized length
+        // (and therefore `budget.token_estimate`, and therefore the
+        // content-addressed `pack_id`) could differ between two builds of the
+        // same evidence. Millisecond precision is fixed-width.
+        let generated_at = now_utc().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
         let mut turns: Vec<PackTurn> = Vec::new();
         let mut elided: Vec<Elision> = Vec::new();
