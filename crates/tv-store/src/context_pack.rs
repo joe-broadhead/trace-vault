@@ -460,7 +460,9 @@ impl Vault {
                     "SELECT r.canonical_remote, rl.branch, rl.commit_hash
                      FROM repository_locations rl
                      JOIN repositories r ON r.id = rl.repository_id
-                     WHERE rl.local_path = ?1 LIMIT ?2",
+                     WHERE rl.local_path = ?1
+                     ORDER BY r.id
+                     LIMIT ?2",
                 )?;
                 let rows = stmt.query_map(params![cwd, MAX_REPOS as i64], |r| {
                     Ok((
@@ -482,6 +484,28 @@ impl Vault {
                 }
             }
         }
+
+        // Deterministic order independent of query plan/row order: a Context
+        // Pack's `pack_id` is content-addressed, so every collection must have
+        // a stable order or two builds of the same evidence could differ.
+        files.sort_by(|a, b| {
+            (a.path.as_str(), a.effect.as_str()).cmp(&(b.path.as_str(), b.effect.as_str()))
+        });
+        tools.sort_by(|a, b| {
+            (a.name.as_str(), a.status.as_str()).cmp(&(b.name.as_str(), b.status.as_str()))
+        });
+        repos.sort_by(|a, b| {
+            (
+                a.remote.as_deref(),
+                a.branch.as_deref(),
+                a.commit.as_deref(),
+            )
+                .cmp(&(
+                    b.remote.as_deref(),
+                    b.branch.as_deref(),
+                    b.commit.as_deref(),
+                ))
+        });
 
         files.truncate(MAX_FILES);
         tools.truncate(MAX_TOOLS);
