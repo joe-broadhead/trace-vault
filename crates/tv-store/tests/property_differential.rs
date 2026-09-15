@@ -1,4 +1,4 @@
-//! Property, differential, and corruption-oriented tests (M4 JOE-1432).
+//! Property and differential tests (M4 JOE-1432).
 
 use tempfile::tempdir;
 use tv_domain::encoding::canonical_json_string;

@@ -1179,9 +1179,9 @@ pub(crate) fn parse_byte_coordinate(coord: &str) -> Option<ByteRange> {
 }
 
 /// Parse `table:rowid:N` (opencode session/message/part/event, hermes sessions/messages,
-/// openclaw acp_replay/subagent).
-/// Parse `table:rowid:N` or `table:rowid:N:gG` → (table, rowid, generation).
-/// Generation defaults to 1 when absent (legacy coordinates).
+/// openclaw acp_replay/subagent), discarding any generation suffix.
+/// For the generation-aware form (`table:rowid:N:gG`), see
+/// [`parse_rowid_coordinate_gen`].
 pub fn parse_rowid_coordinate(coord: &str) -> Option<(String, i64)> {
     parse_rowid_coordinate_gen(coord).map(|(t, n, _)| (t, n))
 }

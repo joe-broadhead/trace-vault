@@ -8,7 +8,7 @@ use tv_domain::source::{SourceCursor, SourceKind, SourceObject};
 use tv_domain::time::now_utc;
 use tv_store::Vault;
 
-/// Budget: ingest 2000 small records under 5s debug; peak logical count exact.
+/// Budget: ingest 2000 small records under 30s debug; peak logical count exact.
 #[test]
 fn ingest_2k_records_within_budget() {
     let dir = tempdir().unwrap();

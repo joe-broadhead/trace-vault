@@ -32,8 +32,6 @@ python3 - "$OUT" "$HA" "$HB" "$IDENTICAL" <<'PY'
 import json,sys
 out,ha,hb,ident=sys.argv[1:5]
 identical = ident.lower()=="true"
-# Soft-fail on identity: both builds must succeed; report identity truthfully.
-# CI can use hard-fail via DUAL_BUILD_REQUIRE_IDENTICAL=1
 import os
 # Default hard-fail on non-identity (audit re-P0 dual-build gate). Opt out with DUAL_BUILD_REQUIRE_IDENTICAL=0.
 require = os.environ.get("DUAL_BUILD_REQUIRE_IDENTICAL","1") not in ("0","false","no")

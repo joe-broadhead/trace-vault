@@ -1,6 +1,6 @@
 # Third-party notices
 
-Generated from `cargo metadata` on 2026-07-30.
+Generated from `cargo metadata` on 2026-09-15.
 
 This project depends on the following crates (direct and transitive).
 License strings are as reported by each package on crates.io / Cargo.toml.
@@ -44,7 +44,6 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **digest** 0.10.7 — MIT OR Apache-2.0
 - **directories** 5.0.1 — MIT OR Apache-2.0
 - **dirs-sys** 0.4.1 — MIT OR Apache-2.0
-- **equivalent** 1.0.2 — Apache-2.0 OR MIT
 - **errno** 0.3.14 — MIT OR Apache-2.0
 - **fallible-iterator** 0.3.0 — MIT/Apache-2.0
 - **fallible-streaming-iterator** 0.1.9 — MIT/Apache-2.0
@@ -59,13 +58,11 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **getrandom** 0.4.3 — MIT OR Apache-2.0
 - **ghash** 0.5.1 — Apache-2.0 OR MIT
 - **hashbrown** 0.14.5 — MIT OR Apache-2.0
-- **hashbrown** 0.17.1 — MIT OR Apache-2.0
 - **hashlink** 0.9.1 — MIT OR Apache-2.0
 - **heck** 0.5.0 — MIT OR Apache-2.0
 - **hex** 0.4.3 — MIT OR Apache-2.0
 - **iana-time-zone** 0.1.65 — MIT OR Apache-2.0
 - **iana-time-zone-haiku** 0.1.2 — MIT OR Apache-2.0
-- **indexmap** 2.14.0 — Apache-2.0 OR MIT
 - **inout** 0.1.4 — MIT OR Apache-2.0
 - **is_terminal_polyfill** 1.70.2 — MIT OR Apache-2.0
 - **itoa** 1.0.18 — MIT OR Apache-2.0
@@ -117,14 +114,11 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **thiserror** 2.0.19 — MIT OR Apache-2.0
 - **thiserror-impl** 1.0.69 — MIT OR Apache-2.0
 - **thiserror-impl** 2.0.19 — MIT OR Apache-2.0
-- **tracing** 0.1.44 — MIT
-- **tracing-attributes** 0.1.31 — MIT
-- **tracing-core** 0.1.36 — MIT
-- **tv-adapters** 0.1.0-rc.1 — Apache-2.0 OR MIT
-- **tv-cli** 0.1.0-rc.1 — Apache-2.0 OR MIT
-- **tv-domain** 0.1.0-rc.1 — Apache-2.0 OR MIT
-- **tv-ingest** 0.1.0-rc.1 — Apache-2.0 OR MIT
-- **tv-store** 0.1.0-rc.1 — Apache-2.0 OR MIT
+- **tv-adapters** 1.0.0 — Apache-2.0 OR MIT
+- **tv-cli** 1.0.0 — Apache-2.0 OR MIT
+- **tv-domain** 1.0.0 — Apache-2.0 OR MIT
+- **tv-ingest** 1.0.0 — Apache-2.0 OR MIT
+- **tv-store** 1.0.0 — Apache-2.0 OR MIT
 - **typenum** 1.20.1 — MIT OR Apache-2.0
 - **unicode-ident** 1.0.24 — (MIT OR Apache-2.0) AND Unicode-3.0
 - **universal-hash** 0.5.1 — MIT OR Apache-2.0
