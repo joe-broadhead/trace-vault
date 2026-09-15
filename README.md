@@ -161,6 +161,7 @@ Dependency direction is enforced: `tv-domain` ← `tv-store`/`tv-adapters` ←
 trace-vault init [--vault DIR]
 trace-vault discover --root DIR [--root DIR ...]
 trace-vault ingest   --root DIR [--rebuild]
+trace-vault sync     [--root DIR]      # re-ingest tracked roots incrementally
 trace-vault status | verify | doctor | rebuild
 
 trace-vault search "query"          # FTS over redacted canonical text

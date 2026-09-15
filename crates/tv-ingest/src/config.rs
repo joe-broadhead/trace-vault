@@ -1,6 +1,65 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// The conventional store location(s) for one provider, restricted to those
+/// that exist on this machine.
+///
+/// Used by `context-pack --refresh` to ingest **only the origin providers'**
+/// stores, so refreshing a `pi` origin never walks an unrelated 80 GB tree.
+pub fn provider_roots(provider: &str) -> Vec<PathBuf> {
+    let Some(home) = home_dir() else {
+        return Vec::new();
+    };
+    let rel: &[&str] = match provider {
+        "pi" => &[".pi"],
+        "claude" | "claude-code" => &[".claude"],
+        "codex" => &[".codex"],
+        "grok" => &[".grok"],
+        "hermes" => &[".hermes"],
+        "opencode" | "opencode2" => &[".local/share/opencode"],
+        "openclaw" => &[".openclaw"],
+        _ => return Vec::new(),
+    };
+    rel.iter()
+        .map(|c| home.join(c))
+        .filter(|p| p.exists())
+        .collect()
+}
+
+/// Every well-known agent-store location that exists on this machine, in a
+/// stable order.
+///
+/// Paths are only candidates: discovery classifies each file by provider, so a
+/// root that holds nothing relevant is a no-op. Note some roots are very large
+/// (an active `~/.grok` or `~/.local/share/opencode` can be multi-GB), which is
+/// why `sync` prefers `provider_roots` for a specific origin and the vault's own
+/// recorded roots over this full list.
+pub fn default_roots() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for provider in [
+        "pi",
+        "claude-code",
+        "codex",
+        "grok",
+        "hermes",
+        "opencode",
+        "openclaw",
+    ] {
+        for root in provider_roots(provider) {
+            if !out.contains(&root) {
+                out.push(root);
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IngestConfig {
     pub roots: Vec<PathBuf>,
