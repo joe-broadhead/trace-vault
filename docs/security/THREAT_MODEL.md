@@ -1,4 +1,4 @@
-# Threat model — trace-vault v0.3 (M4)
+# Threat model — trace-vault v1.0.0
 
 ## Assets
 - Native agent traces (prompts, tool output, paths, secrets)
@@ -31,8 +31,8 @@
 - Keys must not be committed; loss of key = loss of encrypted blobs
 - Native stores remain outside vault deletion scope
 - Optional encryption covers **blob files on disk** after `encrypt-key`; small inline `payload_json` / FTS / metadata in SQLite remain plaintext
-- No cosign/GPG signatures on RC artifacts yet; multi-day soak is operator-owned
-- Fuzz/mutation testing is not a release gate in v0.1.0-rc.1 (property identity tests only)
+- Release artifacts carry OpenSSL detached signatures (`.sig`); cosign/sigstore is deliberately not a release requirement. Multi-day soak is operator-owned.
+- Fuzz/mutation testing is not a release gate; the default suite covers property-identity, fault-injection, scale-budget and atomic-restore tests.
 
 ## Mapped controls
 | Claim | Implementation |

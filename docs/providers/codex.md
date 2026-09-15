@@ -5,7 +5,7 @@
 | Adapter | `codex` |
 | Source kind | `jsonl_file` |
 | Fingerprint | `codex-rollout-v1` |
-| Parser | `0.2.0` |
+| Parser | `0.2.1` |
 | Fixture | `fixtures/providers/codex/rollout.jsonl` |
 | Support state | **tested** (fixture ingest + normalize) |
 

@@ -1,6 +1,6 @@
-# Canonical data model (private alpha — contract 0.3.0)
+# Canonical data model (contract 0.3.1)
 
-## Core tables (schema user_version 3)
+## Core tables (schema user_version 4)
 - installations, source_objects, source_cursors
 - ingest_runs, ingest_batches, snapshots, schema_observations
 - blobs, raw_records, quarantine
@@ -37,8 +37,9 @@
 - JSONL: `byte:{start}-{end}:g{generation}` — ranges must be non-overlapping and contiguous per generation; cursor byte position must equal max end for that generation.
 - SQLite table HWM: `session|message|part|event|sessions|messages|acp_replay|subagent|session_v2|session_message:rowid:{n}` — cursor JSON high-water marks must equal max observed rowid per table. OpenCode's `opencode` adapter reads both the v1 tables and the v2 `session_v2`/`session_message` tables (written by `opencode2`) from the same file.
 - repositories, repository_locations, file_effects
+- source_observation_manifests, blob_delete_outbox
 - search_docs, search_fts
 - tombstones, audit_log, encryption_meta, vault_config, derivation_runs, meta
 
 ## Migrations
-Ordered SQL in `crates/tv-store/src/schema.rs` (`MIGRATION_V1`…`V3`). Opening a newer user_version fails closed.
+Ordered SQL in `crates/tv-store/src/schema.rs` (`MIGRATION_V1`…`V4`). Opening a newer user_version fails closed.

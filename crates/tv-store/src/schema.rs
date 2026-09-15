@@ -1,4 +1,4 @@
-//! SQL for schema version 1.
+//! SQL migrations for the trace-vault schema, `MIGRATION_V1` through `MIGRATION_V4`.
 
 pub const MIGRATION_V1: &str = r#"
 PRAGMA foreign_keys = ON;

@@ -4,7 +4,7 @@
 Email the repository owner privately. Do not open public issues with exploit details.
 
 ## Supported versions
-Private pre-release; security fixes land on `main`.
+1.0.0 (repository private until public launch); security fixes land on `main`.
 
 ## Hardening checklist
 - [x] Private filesystem modes
