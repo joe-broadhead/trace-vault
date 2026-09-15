@@ -278,12 +278,19 @@ impl Vault {
             }
         }
 
-        // Deterministic origin ordering (oldest first, id tiebreak).
-        out.sort_by(|a, b| {
-            a.started_at
-                .cmp(&b.started_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        // Preserve the caller's explicit selector order when one was given: the
+        // first `--session`/`--native-session` is the primary origin (the segment
+        // being handed off from), and the marker names `origin.segments.first()`.
+        // Re-sorting here would let a content-hash id tiebreak pick an arbitrary
+        // sibling instead (observed live on the Telegram chain). Only sort when
+        // selection was by the logical id alone, to stay deterministic.
+        if !has_explicit_selector {
+            out.sort_by(|a, b| {
+                a.started_at
+                    .cmp(&b.started_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
         Ok(out)
     }
 
