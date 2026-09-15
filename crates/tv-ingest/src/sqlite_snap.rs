@@ -22,7 +22,7 @@ pub fn snapshot_sqlite(source: &Path, dest_dir: &Path) -> Result<PathBuf, Snapsh
     let dest = dest_dir.join(format!("snap-{}.sqlite3", Uuid::new_v4()));
 
     // Open source URI read-only
-    let uri = format!("file:{}?mode=ro", path_as_uri(source));
+    let uri = tv_domain::encoding::sqlite_file_uri(source);
     let src = Connection::open_with_flags(
         &uri,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
@@ -223,7 +223,7 @@ pub fn sqlite_hwm_content_parts(path: &Path, position: &str) -> Result<String, S
     let Some(map) = v.as_object() else {
         return Ok(String::new());
     };
-    let uri = format!("file:{}?mode=ro", path_as_uri(path));
+    let uri = tv_domain::encoding::sqlite_file_uri(path);
     let conn = Connection::open_with_flags(
         &uri,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
@@ -341,7 +341,7 @@ pub fn hwm_sample_mutated(prev_parts: &str, new_parts: &str) -> bool {
 pub fn sqlite_independent_source_inventory(
     path: &Path,
 ) -> Result<serde_json::Value, SnapshotError> {
-    let uri = format!("file:{}?mode=ro", path_as_uri(path));
+    let uri = tv_domain::encoding::sqlite_file_uri(path);
     let conn = Connection::open_with_flags(
         &uri,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
@@ -470,12 +470,6 @@ pub fn sqlite_observation_manifest(
         "snapshot_file_fp": file_fp,
         "native_rowids_schema": "v2_independent",
     }))
-}
-
-fn path_as_uri(path: &Path) -> String {
-    let s = path.display().to_string();
-    // crude escape for spaces
-    s.replace(' ', "%20")
 }
 
 #[cfg(test)]
