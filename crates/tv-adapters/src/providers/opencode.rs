@@ -407,6 +407,148 @@ impl Adapter for OpenCodeAdapter {
             }
         }
 
+        // OpenCode v2 (the `opencode2` CLI) writes a parallel schema into the
+        // same file: `session_v2` + `session_message`. Read it too, so a v2
+        // session is a first-class origin (e.g. for a cross-harness handoff)
+        // rather than invisible to the vault.
+        if remaining > 0 && table_exists(&conn, "session_v2") {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, id, parent_id, fork_session_id, directory, title,
+                        time_created, time_updated, version, model
+                 FROM session_v2 WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![hw.session_v2, remaining as i64], |r| {
+                Ok(json!({
+                    "rowid": r.get::<_, i64>(0)?,
+                    "id": r.get::<_, String>(1)?,
+                    "parent_id": r.get::<_, Option<String>>(2)?,
+                    "fork_session_id": r.get::<_, Option<String>>(3)?,
+                    "directory": r.get::<_, Option<String>>(4)?,
+                    "title": r.get::<_, Option<String>>(5)?,
+                    "time_created": r.get::<_, Option<i64>>(6)?,
+                    "time_updated": r.get::<_, Option<i64>>(7)?,
+                    "version": r.get::<_, Option<String>>(8)?,
+                    "model": r.get::<_, Option<String>>(9)?,
+                }))
+            })?;
+            for row in rows {
+                let payload = row?;
+                let rowid = payload.get("rowid").and_then(|x| x.as_i64()).unwrap_or(0);
+                let id = payload
+                    .get("id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                hw.session_v2 = rowid;
+                remaining = remaining.saturating_sub(1);
+                let bytes = payload.to_string().into_bytes();
+                let hash = ContentHash::sha256_bytes(&bytes);
+                let (raw_id, env) = raw_envelope(
+                    ctx,
+                    hash.clone(),
+                    &bytes,
+                    rowid_coord("session_v2", rowid, ctx.source.generation),
+                    "session_v2",
+                    Some(id.clone()),
+                    ParseState::Complete,
+                    None,
+                    Some(payload.clone()),
+                    fp.clone(),
+                    self.parser_version(),
+                );
+                let sid = session_id(&ctx.installation_id, "opencode", &id);
+                ems.push(emit_session(
+                    &raw_id,
+                    "opencode",
+                    &sid,
+                    Some(id),
+                    None,
+                    json!({ "schema": "opencode-v2" }),
+                ));
+                apply_handoff_to_emissions(&payload, &mut ems);
+                raws.push(env);
+            }
+        }
+
+        if remaining > 0 && table_exists(&conn, "session_message") {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, id, session_id, type, seq, time_created, time_updated, data
+                 FROM session_message WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                rusqlite::params![hw.session_message, remaining as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, String>(7)?,
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (rowid, id, sess, ty, seq, tc, tu, data_s) = row?;
+                hw.session_message = rowid;
+                remaining = remaining.saturating_sub(1);
+                let data: Value = serde_json::from_str(&data_s).unwrap_or(json!({ "raw": data_s }));
+                let full = json!({
+                    "rowid": rowid,
+                    "id": id,
+                    "session_id": sess,
+                    "type": ty,
+                    "seq": seq,
+                    "time_created": tc,
+                    "time_updated": tu,
+                    "data": data,
+                });
+                let bytes = full.to_string().into_bytes();
+                let hash = ContentHash::sha256_bytes(&bytes);
+                let (raw_id, env) = raw_envelope(
+                    ctx,
+                    hash.clone(),
+                    &bytes,
+                    rowid_coord("session_message", rowid, ctx.source.generation),
+                    "session_message",
+                    Some(id.clone()),
+                    ParseState::Complete,
+                    None,
+                    Some(full.clone()),
+                    fp.clone(),
+                    self.parser_version(),
+                );
+                let sid = session_id(&ctx.installation_id, "opencode", &sess);
+                ems.push(emit_session(
+                    &raw_id,
+                    "opencode",
+                    &sid,
+                    Some(sess.clone()),
+                    None,
+                    json!({ "schema": "opencode-v2" }),
+                ));
+                // Emit the message's own `data` as the event payload (so role and
+                // text extraction work); the full native row is preserved in the
+                // raw envelope.
+                ems.push(emit_event(
+                    &raw_id,
+                    &event_id(&sid, &["v2", &id]),
+                    &sid,
+                    seq,
+                    "message",
+                    &ty,
+                    None,
+                    hash,
+                    data,
+                    None,
+                ));
+                apply_handoff_to_emissions(&full, &mut ems);
+                raws.push(env);
+            }
+        }
+
         let new_cursor = SourceCursor {
             position: hw.to_position(),
             generation: cursor.generation,
@@ -417,10 +559,7 @@ impl Adapter for OpenCodeAdapter {
 }
 
 fn open_ro(path: &std::path::Path) -> Result<Connection, AdapterError> {
-    let uri = format!(
-        "file:{}?mode=ro",
-        path.display().to_string().replace(' ', "%20")
-    );
+    let uri = tv_domain::encoding::sqlite_file_uri(path);
     Ok(Connection::open_with_flags(
         &uri,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
@@ -443,6 +582,9 @@ struct HwCursor {
     message: i64,
     part: i64,
     event: i64,
+    /// OpenCode v2 (`opencode2`) tables, present in the same file.
+    session_v2: i64,
+    session_message: i64,
 }
 
 impl HwCursor {
@@ -452,6 +594,8 @@ impl HwCursor {
             "message": self.message,
             "part": self.part,
             "event": self.event,
+            "session_v2": self.session_v2,
+            "session_message": self.session_message,
         })
         .to_string()
     }
@@ -476,6 +620,11 @@ fn parse_hw_cursor(cursor: &SourceCursor, _conn: &Connection) -> HwCursor {
                 message: obj.get("message").and_then(|x| x.as_i64()).unwrap_or(0),
                 part: obj.get("part").and_then(|x| x.as_i64()).unwrap_or(0),
                 event: obj.get("event").and_then(|x| x.as_i64()).unwrap_or(0),
+                session_v2: obj.get("session_v2").and_then(|x| x.as_i64()).unwrap_or(0),
+                session_message: obj
+                    .get("session_message")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0),
             };
         }
     }

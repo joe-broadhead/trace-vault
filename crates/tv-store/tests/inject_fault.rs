@@ -7,6 +7,11 @@ use tv_domain::source::{SourceCursor, SourceKind, SourceObject};
 use tv_domain::time::now_utc;
 use tv_store::Vault;
 
+/// `TRACE_VAULT_INJECT_*` are process-global env vars, so the tests below that
+/// set them must not run concurrently: without this lock one test's injected
+/// failure leaks into another's commit and fails it spuriously.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn one_rec(inst: &str, src: &str, run: &str, n: u8) -> RawRecordEnvelope {
     let bytes = format!(r#"{{"type":"m","id":"{n}"}}"#);
     let hash = ContentHash::sha256_bytes(bytes.as_bytes());
@@ -33,6 +38,7 @@ fn one_rec(inst: &str, src: &str, run: &str, n: u8) -> RawRecordEnvelope {
 
 #[test]
 fn inject_commit_fail_leaves_cursor_unmoved() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir().unwrap();
     let mut v = Vault::init(dir.path()).unwrap();
     let inst = tv_domain::source::make_installation(vec![dir.path().to_path_buf()]);
@@ -100,6 +106,7 @@ fn inject_commit_fail_leaves_cursor_unmoved() {
 
 #[test]
 fn inject_fail_after_batch_index() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir().unwrap();
     let mut v = Vault::init(dir.path()).unwrap();
     let inst = tv_domain::source::make_installation(vec![dir.path().to_path_buf()]);

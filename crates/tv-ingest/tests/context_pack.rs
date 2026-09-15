@@ -79,12 +79,18 @@ fn pack_id_is_content_addressed_and_deterministic() {
     let (_dir, v) = ingested_vault();
     let a = v.build_context_pack(&pi_spec()).unwrap();
     let b = v.build_context_pack(&pi_spec()).unwrap();
+    // Granular first, so a failure names the field that drifted.
+    assert_eq!(a.origin, b.origin, "origin must be deterministic");
+    assert_eq!(a.turns, b.turns, "turns must be deterministic");
+    assert_eq!(
+        a.working_state, b.working_state,
+        "working_state must be deterministic"
+    );
+    assert_eq!(a.budget, b.budget, "budget must be deterministic");
     assert_eq!(
         a.pack_id, b.pack_id,
         "content-addressed id must ignore generated_at"
     );
-    assert_eq!(a.turns, b.turns);
-    assert_eq!(a.budget, b.budget);
 }
 
 #[test]

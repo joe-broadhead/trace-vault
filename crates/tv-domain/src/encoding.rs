@@ -1,6 +1,41 @@
 use crate::error::{DomainError, DomainResult};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::path::Path;
+
+/// Build a SQLite `file:` URI that opens `path` read-only.
+///
+/// SQLite's URI parser does not accept Windows backslashes, so a naive
+/// `file:C:\...` URI silently fails to open on Windows. Normalize `\` to `/`,
+/// prefix a `/` for a Windows drive path, and percent-encode the characters
+/// that would otherwise terminate or mis-parse the URI.
+pub fn sqlite_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    // Strip the Windows verbatim prefix (`\\?\` / `//?/`): SQLite would otherwise
+    // parse `//?/...` as a URI authority and reject it.
+    let stripped = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(&raw);
+    // Percent-encode reserved characters. `%` first so the others aren't
+    // double-encoded.
+    let s = stripped
+        .replace('\\', "/")
+        .replace('%', "%25")
+        .replace('#', "%23")
+        .replace('?', "%3F")
+        .replace(' ', "%20");
+    let body = if s.starts_with('/') {
+        // Unix absolute (`/tmp/...`) or UNC (`//server/share/...`).
+        s
+    } else if s.as_bytes().get(1) == Some(&b':') {
+        // Windows drive path (`C:/Users/...`) -> `file:/C:/Users/...`.
+        format!("/{s}")
+    } else {
+        s
+    };
+    format!("file:{body}?mode=ro")
+}
 
 /// RFC 8785-inspired canonical JSON: object keys sorted recursively, no whitespace.
 pub fn canonical_json_bytes<T: Serialize>(value: &T) -> DomainResult<Vec<u8>> {
@@ -36,6 +71,28 @@ fn sort_value(v: Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sqlite_uri_is_windows_safe() {
+        assert_eq!(
+            sqlite_file_uri(Path::new("/tmp/a.db")),
+            "file:/tmp/a.db?mode=ro"
+        );
+        assert_eq!(
+            sqlite_file_uri(Path::new("C:\\Users\\me\\a.db")),
+            "file:/C:/Users/me/a.db?mode=ro"
+        );
+        assert_eq!(
+            sqlite_file_uri(Path::new("/tmp/a b#c?.db")),
+            "file:/tmp/a%20b%23c%3F.db?mode=ro"
+        );
+        // The Windows verbatim prefix `\\?\` must be stripped, not turned into
+        // a URI authority (`//?/...` -> "invalid uri authority").
+        assert_eq!(
+            sqlite_file_uri(Path::new(r"\\?\C:\Users\me\a.db")),
+            "file:/C:/Users/me/a.db?mode=ro"
+        );
+    }
 
     #[test]
     fn key_order_independent() {

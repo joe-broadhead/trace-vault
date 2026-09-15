@@ -132,7 +132,10 @@ fn handoff_marker_in(value: &Value) -> Option<tv_domain::context_pack::HandoffMa
 }
 
 fn marker_at_string_start(s: &str) -> Option<tv_domain::context_pack::HandoffMarker> {
-    let trimmed = s.trim_start();
+    // Tolerate a harness that wraps the prompt in quotes (e.g. OpenCode v2 stores
+    // a seed user message with a leading `"`), but still require the marker to be
+    // at the very start of the message, not quoted mid-text.
+    let trimmed = s.trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
     if !trimmed.starts_with(tv_domain::context_pack::HANDOFF_MARKER_PREFIX) {
         return None;
     }

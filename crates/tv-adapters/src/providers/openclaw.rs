@@ -325,10 +325,7 @@ fn parse_openclaw_hw(cursor: &SourceCursor, conn: &Connection) -> OpenClawHw {
 }
 
 fn open_ro(path: &std::path::Path) -> Result<Connection, AdapterError> {
-    let uri = format!(
-        "file:{}?mode=ro",
-        path.display().to_string().replace(' ', "%20")
-    );
+    let uri = tv_domain::encoding::sqlite_file_uri(path);
     Ok(Connection::open_with_flags(
         &uri,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
