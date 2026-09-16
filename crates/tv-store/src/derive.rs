@@ -40,6 +40,20 @@ pub struct DeriveStats {
 }
 
 impl Vault {
+    /// Whether a derived rebuild has ever completed for this vault.
+    ///
+    /// A no-op refresh uses this so it still rebuilds when the vault holds data
+    /// but was never derived (otherwise it would skip the rebuild and serve a
+    /// pack with no turns).
+    pub fn has_derivation(&self) -> Result<bool, crate::vault::StoreError> {
+        let n: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM derivation_runs WHERE status = 'completed'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     /// Rebuild all derived projections from immutable raw/canonical tables.
     ///
     /// Atomic: clear + rederive run inside a single `BEGIN IMMEDIATE` transaction.

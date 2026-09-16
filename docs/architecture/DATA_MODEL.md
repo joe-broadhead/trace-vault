@@ -1,6 +1,6 @@
 # Canonical data model (contract 0.3.1)
 
-## Core tables (schema user_version 4)
+## Core tables (schema user_version 5)
 - installations, source_objects, source_cursors
 - ingest_runs, ingest_batches, snapshots, schema_observations
 - blobs, raw_records, quarantine
@@ -42,4 +42,4 @@
 - tombstones, audit_log, encryption_meta, vault_config, derivation_runs, meta
 
 ## Migrations
-Ordered SQL in `crates/tv-store/src/schema.rs` (`MIGRATION_V1`…`V4`). Opening a newer user_version fails closed.
+Ordered SQL in `crates/tv-store/src/schema.rs` (`MIGRATION_V1`…`V5`). Opening a newer user_version fails closed.

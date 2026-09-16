@@ -13,9 +13,14 @@ fn home_dir() -> Option<PathBuf> {
 /// Used by `context-pack --refresh` to ingest **only the origin providers'**
 /// stores, so refreshing a `pi` origin never walks an unrelated 80 GB tree.
 pub fn provider_roots(provider: &str) -> Vec<PathBuf> {
-    let Some(home) = home_dir() else {
-        return Vec::new();
-    };
+    match home_dir() {
+        Some(home) => provider_roots_in(&home, provider),
+        None => Vec::new(),
+    }
+}
+
+/// Testable core of [`provider_roots`] against an explicit home directory.
+fn provider_roots_in(home: &Path, provider: &str) -> Vec<PathBuf> {
     let rel: &[&str] = match provider {
         "pi" => &[".pi"],
         "claude" | "claude-code" => &[".claude"],
@@ -153,6 +158,25 @@ fn parse_string_list(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_roots_map_providers_and_filter_to_existing() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".pi")).unwrap();
+        std::fs::create_dir_all(home.path().join(".local/share/opencode")).unwrap();
+        assert_eq!(
+            provider_roots_in(home.path(), "pi"),
+            vec![home.path().join(".pi")]
+        );
+        assert_eq!(
+            provider_roots_in(home.path(), "opencode2"),
+            vec![home.path().join(".local/share/opencode")]
+        );
+        // A provider whose store does not exist yields nothing.
+        assert!(provider_roots_in(home.path(), "codex").is_empty());
+        // Unknown providers are inert.
+        assert!(provider_roots_in(home.path(), "not-a-provider").is_empty());
+    }
 
     #[test]
     fn path_and_provider_exclusions() {

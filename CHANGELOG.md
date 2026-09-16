@@ -34,6 +34,20 @@ All notable changes to this project are documented in this file.
   consumes it to seed a new native segment). Contract:
   `docs/contracts/context-pack.v1.schema.json`; see `docs/user/CONTEXT_PACK.md`.
 
+### Fixed
+- `installations.roots_json` now records the **union** of every ingest's roots.
+  The installation id is a stable per-vault UUID, so the row is inserted once and
+  the roots were previously frozen at the first `ingest` — a `--root` ingested
+  later was silently missing from `sync`/`known_roots`.
+- A no-op refresh still rebuilds derived projections when the vault has never
+  derived (`Vault::has_derivation`), so a pack can never be empty for that reason.
+- `sessions` orders by a covering index (`events(session_id, occurred_at)`, added
+  in `MIGRATION_V5`) instead of scanning every event of every session.
+
+### Changed
+- Schema `user_version` 4 → 5 (`MIGRATION_V5` adds an index only; no data
+  migration). Opening a v5 vault with an older binary fails closed, as designed.
+
 ### Removed
 - **StarTrace provider support** (adapter, discovery rules, conformance suite, fixtures,
   and the StarTrace-specific per-session sequence/meta checks in `verify`). Current

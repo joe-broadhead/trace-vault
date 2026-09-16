@@ -396,8 +396,9 @@ fn run_ingest(
     let changed = force_rescan || out.stats.inserted > 0;
     let mut derive_stats = None;
     // A refresh (`rebuild_if_changed`) skips the derived rebuild when nothing
-    // new landed, so a no-op refresh stays fast instead of re-deriving.
-    if rebuild && (!rebuild_if_changed || changed) {
+    // new landed, so a no-op refresh stays fast instead of re-deriving. It still
+    // rebuilds if the vault has never derived, or the pack would have no turns.
+    if rebuild && (!rebuild_if_changed || changed || !v.has_derivation()?) {
         derive_stats = Some(v.rebuild_derived()?);
     }
     if quiet {
