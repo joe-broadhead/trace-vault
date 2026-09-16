@@ -3,7 +3,7 @@
 use crate::vault::{StoreError, Vault};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
-use rand::RngCore;
+use rand::Rng;
 use rusqlite::params;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -162,7 +162,7 @@ pub fn generate_and_store_key(vault_root: &Path) -> Result<PathBuf, StoreError> 
         ));
     }
     let mut key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut key);
+    rand::rng().fill_bytes(&mut key);
     fs::write(&path, hex::encode(key))?;
     #[cfg(unix)]
     {
@@ -177,7 +177,7 @@ pub fn encrypt_blob(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, StoreEr
     let cipher =
         Aes256Gcm::new_from_slice(key).map_err(|e| StoreError::Invalid(format!("bad key: {e}")))?;
     let mut nonce_bytes = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    rand::rng().fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ct = cipher
         .encrypt(nonce, plaintext)
