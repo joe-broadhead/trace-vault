@@ -40,6 +40,20 @@ pub struct DeriveStats {
 }
 
 impl Vault {
+    /// Whether a derived rebuild has ever completed for this vault.
+    ///
+    /// A no-op refresh uses this so it still rebuilds when the vault holds data
+    /// but was never derived (otherwise it would skip the rebuild and serve a
+    /// pack with no turns).
+    pub fn has_derivation(&self) -> Result<bool, crate::vault::StoreError> {
+        let n: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM derivation_runs WHERE status = 'completed'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
     /// Rebuild all derived projections from immutable raw/canonical tables.
     ///
     /// Atomic: clear + rederive run inside a single `BEGIN IMMEDIATE` transaction.
@@ -670,15 +684,7 @@ impl Vault {
             let v: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
             let path = extract_path(&v);
             let Some(path) = path else { continue };
-            let effect = if payload.contains("patch") || payload.contains("edit") {
-                "edit"
-            } else if payload.contains("write") || payload.contains("create") {
-                "write"
-            } else if payload.contains("delete") || payload.contains("remove") {
-                "delete"
-            } else {
-                "touch"
-            };
+            let effect = classify_effect(&payload);
             let id = DeterministicId::from_parts("filefx", &[&eid, &path]).into_string();
             c.execute(
                 "INSERT OR IGNORE INTO file_effects(id, session_id, event_id, repository_id, path, portable_path, effect_type, metadata_json, raw_record_id)
@@ -697,6 +703,49 @@ impl Vault {
             count += 1;
         }
         Ok(count)
+    }
+
+    /// Canonical file effects for one session, newest-first, **without** the
+    /// derived `file_effects` table.
+    ///
+    /// Same gating and classification as `derive_file_effects`, scoped to the
+    /// session, so a Context Pack's working state is fresh even when no global
+    /// derived rebuild has run for the latest events.
+    pub fn file_effects_for_session(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<(Option<String>, String, String)>, crate::vault::StoreError> {
+        let mut stmt = self.conn().prepare(
+            "SELECT e.id, e.payload_json FROM events e
+             JOIN raw_records r ON r.id = e.raw_record_id
+             WHERE e.session_id = ?1
+               AND r.parse_state != 'excluded'
+               AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
+               AND (e.payload_json LIKE '%\"path\"%' OR e.payload_json LIKE '%patch%'
+                    OR e.native_type LIKE '%File%' OR e.event_type='file_effect')
+             ORDER BY COALESCE(e.sequence, 0) DESC, e.id DESC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            let (eid, payload) = row?;
+            let v: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
+            let Some(path) = extract_path(&v) else {
+                continue;
+            };
+            let effect = classify_effect(&payload).to_string();
+            if seen.insert((path.clone(), effect.clone())) {
+                out.push((Some(eid), path, effect));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn derive_repositories(&self) -> Result<u64, crate::vault::StoreError> {
@@ -1421,6 +1470,20 @@ fn estimate_cost(
         Ok((Some(usd), Some(id)))
     } else {
         Ok((None, Some(id)))
+    }
+}
+
+/// Classify a payload's file effect from its own text. Shared by the global
+/// derivation and the per-session canonical read below, so they never drift.
+fn classify_effect(payload: &str) -> &'static str {
+    if payload.contains("patch") || payload.contains("edit") {
+        "edit"
+    } else if payload.contains("write") || payload.contains("create") {
+        "write"
+    } else if payload.contains("delete") || payload.contains("remove") {
+        "delete"
+    } else {
+        "touch"
     }
 }
 

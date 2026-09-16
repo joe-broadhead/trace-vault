@@ -258,16 +258,39 @@ impl Vault {
     }
 
     pub fn upsert_installation(&self, inst: &Installation) -> Result<(), StoreError> {
+        // The installation id is a stable per-vault UUID, so this row is
+        // inserted once and updated thereafter. Union roots across calls: a
+        // vault that ingests a new `--root` *later* (e.g. `ingest --root ~/.pi`
+        // today, `--root ~/.claude` tomorrow) must still report every root it
+        // tracks, or `known_roots`/`sync` would silently miss the new one.
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT roots_json FROM installations WHERE id=?1",
+                params![inst.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut roots: Vec<PathBuf> = existing
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default();
+        for root in &inst.roots {
+            if !roots.contains(root) {
+                roots.push(root.clone());
+            }
+        }
         self.conn.execute(
             "INSERT INTO installations(id, fingerprint, hostname, username, roots_json, created_at)
              VALUES (?1,?2,?3,?4,?5,?6)
-             ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint",
+             ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,
+                                           roots_json=excluded.roots_json",
             params![
                 inst.id,
                 inst.fingerprint,
                 inst.hostname,
                 inst.username,
-                serde_json::to_string(&inst.roots).unwrap(),
+                serde_json::to_string(&roots).unwrap(),
                 inst.created_at
             ],
         )?;
@@ -1283,6 +1306,36 @@ mod tests {
         let s2 = v.status().unwrap();
         assert_eq!(s2.raw_records, 0);
         assert_eq!(s2.sources, s1.sources);
+    }
+
+    #[test]
+    fn upsert_installation_unions_roots_and_known_roots_reports_them() {
+        let vault_dir = tempdir().unwrap();
+        let r1 = tempdir().unwrap();
+        let r2 = tempdir().unwrap();
+        let v = Vault::init(vault_dir.path()).unwrap();
+        // Same stable installation id (as the pipeline uses), two root sets.
+        let mut a = tv_domain::source::make_installation(vec![r1.path().to_path_buf()]);
+        a.id = "install-1".into();
+        v.upsert_installation(&a).unwrap();
+        let mut b = tv_domain::source::make_installation(vec![r2.path().to_path_buf()]);
+        b.id = "install-1".into();
+        v.upsert_installation(&b).unwrap();
+
+        let mut got = v.known_roots().unwrap();
+        got.sort();
+        let mut want = vec![r1.path().to_path_buf(), r2.path().to_path_buf()];
+        want.sort();
+        assert_eq!(got, want, "a later ingest's root must not be lost");
+    }
+
+    #[test]
+    fn has_derivation_is_false_until_a_rebuild_completes() {
+        let dir = tempdir().unwrap();
+        let v = Vault::init(dir.path()).unwrap();
+        assert!(!v.has_derivation().unwrap());
+        v.rebuild_derived().unwrap();
+        assert!(v.has_derivation().unwrap());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! SQL migrations for the trace-vault schema, `MIGRATION_V1` through `MIGRATION_V4`.
+//! SQL migrations for the trace-vault schema, `MIGRATION_V1` through `MIGRATION_V5`.
 
 pub const MIGRATION_V1: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -389,4 +389,12 @@ CREATE TABLE IF NOT EXISTS blob_delete_outbox (
     last_error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_blob_outbox_state ON blob_delete_outbox(state);
+"#;
+
+/// v5: a covering index so `MAX(occurred_at) WHERE session_id = ?` (the
+/// recency key `list_sessions` orders by) is a single index seek rather than a
+/// scan of every event for the session.
+pub const MIGRATION_V5: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_events_session_occurred
+  ON events(session_id, occurred_at);
 "#;

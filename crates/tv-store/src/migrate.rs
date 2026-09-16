@@ -1,4 +1,4 @@
-use crate::schema::{MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4};
+use crate::schema::{MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5};
 use rusqlite::Connection;
 use tv_domain::{CONTRACT_VERSION, SCHEMA_USER_VERSION};
 
@@ -86,6 +86,22 @@ pub fn migrate(conn: &Connection) -> Result<(), MigrateError> {
         tx.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
             rusqlite::params!["schema_user_version", "4"],
+        )?;
+        tx.commit()?;
+    }
+
+    let user_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if user_version < 5 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_V5)?;
+        tx.execute_batch("PRAGMA user_version = 5;")?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+            rusqlite::params!["contract_version", CONTRACT_VERSION],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+            rusqlite::params!["schema_user_version", "5"],
         )?;
         tx.commit()?;
     }
