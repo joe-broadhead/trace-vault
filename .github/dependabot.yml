@@ -9,6 +9,12 @@ updates:
         update-types:
           - minor
           - patch
+      # Major bumps are batched into one PR: they usually need a code migration
+      # and a lock refresh, so one reviewable PR beats a trickle of
+      # individually-red ones.
+      cargo-major:
+        update-types:
+          - major
     open-pull-requests-limit: 5
 
   # Every action in this repo is pinned to a commit SHA with a trailing
@@ -26,6 +32,9 @@ updates:
         update-types:
           - minor
           - patch
+      actions-major:
+        update-types:
+          - major
     open-pull-requests-limit: 5
     ignore:
       - dependency-name: dtolnay/rust-toolchain
@@ -37,4 +46,12 @@ updates:
     directory: /docs
     schedule:
       interval: monthly
+    groups:
+      pip-minor-patch:
+        update-types:
+          - minor
+          - patch
+      pip-major:
+        update-types:
+          - major
     open-pull-requests-limit: 3
