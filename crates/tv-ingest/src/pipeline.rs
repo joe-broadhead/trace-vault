@@ -217,10 +217,14 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         // SQLite HWM row samples MUST come from the snapshot we actually ingest
         // (audit re-P0-1: never sample live path after snapshot).
         let mut file_fp_opt: Option<String> = None;
+        // Captured for the JSONL boundary-digest decision below, and reused to
+        // avoid re-reading the consumed prefix when the file is unchanged.
+        let prev_fp_full = cursor.content_fingerprint.clone().unwrap_or_default();
+        let mut jsonl_fp_unchanged = false;
+        let mut source_reset = false;
         if matches!(src.kind, SourceKind::JsonlFile | SourceKind::SqliteDb) {
             match file_fingerprint(&src.path) {
                 Ok(file_fp) => {
-                    let prev_fp_full = cursor.content_fingerprint.clone().unwrap_or_default();
                     let (prev_file, _) = split_content_fingerprint(&prev_fp_full);
                     let mut reset = false;
                     if !prev_file.is_empty() && prev_file != file_fp {
@@ -230,9 +234,17 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                             reset = true;
                         }
                     }
-                    // JSONL append-only: full consumed-prefix commitment (audit re-P0-4).
-                    // v3 root covers every byte in [0, cursor); mismatch → generation reset.
-                    // Legacy non-v3 cb tags force one-time reset to rebind to v3.
+                    // JSONL append-only: full consumed-prefix commitment (audit
+                    // re-P0-4). v3 root covers every byte in [0, cursor); a
+                    // mismatch forces a generation reset. Legacy non-v3 cb tags
+                    // force a one-time reset to rebind to v3.
+                    //
+                    // The prefix digest re-reads the whole consumed prefix, so it
+                    // only runs when the file fingerprint actually changed: an
+                    // identical fingerprint (size/mtime/dev/ino/head/tail) cannot
+                    // hide a consumed-prefix rewrite, and skipping it keeps a
+                    // no-op refresh cheap on large histories.
+                    let file_changed = prev_file.is_empty() || prev_file != file_fp;
                     if !reset && matches!(src.kind, SourceKind::JsonlFile) {
                         if let Some(prev_cb) = extract_tag(&prev_fp_full, "cb") {
                             let pos: u64 = cursor.position.parse().unwrap_or(0);
@@ -240,7 +252,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                                 if !prev_cb.starts_with("v3:") {
                                     // Upgrade path: rebind to full prefix commitment.
                                     reset = true;
-                                } else {
+                                } else if file_changed {
                                     match crate::jsonl::cursor_boundary_digest(&src.path, pos) {
                                         Ok(now_cb) if !now_cb.is_empty() && now_cb != prev_cb => {
                                             reset = true;
@@ -254,6 +266,8 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                             }
                         }
                     }
+                    source_reset = reset;
+                    jsonl_fp_unchanged = !prev_file.is_empty() && prev_file == file_fp;
                     if reset {
                         let reset_pos = if matches!(src.kind, SourceKind::SqliteDb) {
                             sqlite_reset_position(&cursor)
@@ -338,7 +352,16 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         } else if let Some(file_fp) = &file_fp_opt {
             // JSONL: attach multi-window boundary digest; keep prior session tag.
             let pos: u64 = cursor.position.parse().unwrap_or(0);
-            let cb = crate::jsonl::cursor_boundary_digest(&src.path, pos).unwrap_or_default();
+            // When the file is byte-identical and this source was not reset, the
+            // stored digest is still valid — reuse it. Recomputing re-reads the
+            // entire consumed prefix on every pass (seconds on large files).
+            let cb = if !source_reset && jsonl_fp_unchanged {
+                extract_tag(&prev_fp_full, "cb").unwrap_or_else(|| {
+                    crate::jsonl::cursor_boundary_digest(&src.path, pos).unwrap_or_default()
+                })
+            } else {
+                crate::jsonl::cursor_boundary_digest(&src.path, pos).unwrap_or_default()
+            };
             let sess = prior_sess.clone().unwrap_or_default();
             cursor.content_fingerprint = Some(compose_fp_full(file_fp, "", &cb, &sess));
         }

@@ -988,6 +988,10 @@ fn run() -> Result<i32> {
                     rr
                 };
                 if !rr.is_empty() {
+                    // Ingest only: a Context Pack reads canonical events, so it
+                    // does not need the global derived rebuild (which scans
+                    // every event — seconds to minutes on a large vault). Derived
+                    // projections are refreshed by `sync`/`watch`/`rebuild`.
                     let _ = run_ingest(
                         &root,
                         rr,
@@ -995,8 +999,8 @@ fn run() -> Result<i32> {
                         64,
                         false,
                         false,
-                        true,
-                        true,
+                        false,
+                        false,
                         false,
                         false,
                         true,

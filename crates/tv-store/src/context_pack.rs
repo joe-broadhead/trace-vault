@@ -424,19 +424,10 @@ impl Vault {
 
         for s in sessions {
             if spec.include_file_effects {
-                let mut stmt = self.conn().prepare(
-                    "SELECT path, effect_type, event_id FROM file_effects
-                     WHERE session_id=?1 ORDER BY rowid DESC LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![s.id, MAX_FILES as i64], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                    ))
-                })?;
-                for row in rows {
-                    let (path, effect, event_id) = row?;
+                // Read canonical events for this session, not the global derived
+                // `file_effects` table: a pack's working state is then fresh
+                // without a full derived rebuild (which scans every event).
+                for (event_id, path, effect) in self.file_effects_for_session(&s.id, MAX_FILES)? {
                     let path = redact_opt(spec, &path);
                     if seen_files.insert((path.clone(), effect.clone())) {
                         files.push(FileEffect {

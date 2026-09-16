@@ -47,6 +47,13 @@ All notable changes to this project are documented in this file.
 ### Changed
 - Schema `user_version` 4 → 5 (`MIGRATION_V5` adds an index only; no data
   migration). Opening a v5 vault with an older binary fails closed, as designed.
+- `context-pack --refresh` now **ingests only** (no global derived rebuild): a
+  Context Pack's turns, tools, and now file effects all come from canonical
+  events, so a handoff refresh is incremental. A no-op refresh on a
+  25k-record vault went from ~17s to ~0.01s.
+- A no-op JSONL ingest reuses the stored boundary digest instead of re-reading
+  the entire consumed prefix; the digest runs only when a file's fingerprint
+  changed.
 
 ### Removed
 - **StarTrace provider support** (adapter, discovery rules, conformance suite, fixtures,
