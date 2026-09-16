@@ -71,7 +71,11 @@ without a daemon (the vault stays on-demand by design):
 - `context-pack --refresh` ingests the **origin providers'** default stores (plus
   anything the vault already tracks) immediately before building. Handing off a
   `pi` origin touches only `~/.pi` — unrelated stores, which can be many GB, are
-  never walked. This is the flag `harness-relay` passes.
+  never walked. This is the flag `harness-relay` passes. It **ingests only**: a
+  pack's turns, tools, and file effects all read canonical events, so building
+  one never triggers the global derived rebuild (which scans every event).
+  Derived projections such as `search` and `usage` are refreshed by `sync`,
+  `watch`, `rebuild`, or `ingest`.
 - `trace-vault sync` re-ingests the roots the vault already tracks; `sync --root
   DIR` bootstraps a root you have not ingested yet.
 - `trace-vault watch` keeps those roots fresh continuously in the foreground
