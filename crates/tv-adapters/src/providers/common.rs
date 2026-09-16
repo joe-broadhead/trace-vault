@@ -281,20 +281,6 @@ pub fn parse_jsonl_value(line: &JsonlLine) -> Result<Value, String> {
     serde_json::from_slice(&line.line_bytes).map_err(|e| e.to_string())
 }
 
-pub fn str_field(v: &Value, keys: &[&str]) -> Option<String> {
-    for k in keys {
-        if let Some(x) = v.get(*k) {
-            if let Some(s) = x.as_str() {
-                return Some(s.to_string());
-            }
-            if let Some(n) = x.as_i64() {
-                return Some(n.to_string());
-            }
-        }
-    }
-    None
-}
-
 pub fn jsonl_base(
     ctx: &AdapterContext,
     line: &JsonlLine,
@@ -323,7 +309,7 @@ pub fn jsonl_base(
                 map(&v, &line.content_hash.hex, provider);
             // In-band handoff provenance: no-op unless this line carries a marker.
             apply_handoff_to_emissions(&v, &mut emissions);
-            let (raw_id, mut env) = raw_envelope(
+            let (raw_id, env) = raw_envelope(
                 ctx,
                 line.content_hash.clone(),
                 &line.line_bytes,
@@ -351,7 +337,6 @@ pub fn jsonl_base(
                     e
                 })
                 .collect();
-            let _ = &mut env;
             Ok((env, emissions))
         }
         Err(e) => {

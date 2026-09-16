@@ -30,16 +30,6 @@ pub enum StoreError {
     Invalid(String),
 }
 
-pub struct OpenOptions {
-    pub create: bool,
-}
-
-impl Default for OpenOptions {
-    fn default() -> Self {
-        Self { create: true }
-    }
-}
-
 pub struct Vault {
     pub root: PathBuf,
     pub db_path: PathBuf,

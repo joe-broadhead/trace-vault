@@ -2,9 +2,7 @@ name: release-candidate
 on:
   push:
     tags:
-      - "v0.1.0-alpha.*"
-      - "v0.1.0-rc.*"
-      - "v0.1.0"
+      - "v*"
   workflow_dispatch:
 
 # Least privilege: read code + upload artifacts only.

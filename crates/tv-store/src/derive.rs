@@ -527,7 +527,6 @@ impl Vault {
                 let (est, price_id) = estimate_cost(c, &u)?;
                 // Prefer native cost when positive; still fill estimated for comparison.
                 // Native 0.0 (common in OpenCode) falls through to estimate for usability.
-                let _native = u.native_cost.filter(|c| *c > 0.0);
                 let estimated = est.or(u.native_cost.filter(|c| *c == 0.0));
                 let model_key = u.model.clone().unwrap_or_else(|| "_".into());
                 // Epoch participates in identity for non-cumulative rows (audit re-P0-14).

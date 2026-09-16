@@ -46,9 +46,7 @@ for p in sorted(root.rglob("*.sqlite*")):
         # Table-by-table inventory (audit exact reconciliation).
         # Count rows adapters typically ingest (not sqlite internal).
         ingestible = 0
-        for t, n in counts.items():
-            if t.startswith("sqlite_"):
-                continue
+        for _t, n in counts.items():
             ingestible += int(n)
         manifest.append({"path":str(p),"kind":"sqlite","tables":counts,"source_records":ingestible,"table_sum":ingestible})
     except Exception as e:

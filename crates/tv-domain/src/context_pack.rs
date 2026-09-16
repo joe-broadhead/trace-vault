@@ -329,13 +329,6 @@ impl ContextPack {
             _ => false,
         }
     }
-
-    /// Estimated token size of the serialized pack (`bytes / 4`).
-    pub fn estimate_tokens(&self) -> usize {
-        serde_json::to_vec(self)
-            .map(|b| b.len().div_ceil(4))
-            .unwrap_or(0)
-    }
 }
 
 /// A parsed `[trace-vault:handoff …]` marker.

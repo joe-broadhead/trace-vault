@@ -17,5 +17,5 @@ pub use derive::{DeriveStats, DERIVATION_VERSION};
 pub use export::ExportManifest;
 pub use migrate::migrate;
 pub use security::{confine_path, decrypt_blob, encrypt_blob, is_hostile_path};
-pub use vault::{OpenOptions, Vault, VaultStatus};
+pub use vault::{Vault, VaultStatus};
 pub use verify::VerifyReport;

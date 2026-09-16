@@ -35,6 +35,10 @@ All notable changes to this project are documented in this file.
   `docs/contracts/context-pack.v1.schema.json`; see `docs/user/CONTEXT_PACK.md`.
 
 ### Fixed
+- `release-candidate.yml` triggers on `v*` (it still matched only the retired
+  `v0.1.0` line, so no current tag could fire it).
+- `verify`'s `sqlite_hwm` "no raw rowids retained" diagnostic was unreachable
+  (shadowed by the preceding `mx < h` branch); it now reports the specific note.
 - `installations.roots_json` now records the **union** of every ingest's roots.
   The installation id is a stable per-vault UUID, so the row is inserted once and
   the roots were previously frozen at the first `ingest` — a `--root` ingested
@@ -56,6 +60,11 @@ All notable changes to this project are documented in this file.
   changed.
 
 ### Removed
+- Dead code found by the second dead-material audit: `DomainError::Compatibility`,
+  `JsonlError::InvalidUtf8`, `HWM_FULL_SAMPLE_MAX`, `ContextPack::estimate_tokens`,
+  `Vault`'s unused `OpenOptions`, the `tv-adapters` duplicate `str_field`, a no-op
+  `let _ = &mut env;` binding, and the no-op `--force-dev-insecure` flag. The
+  `uuid` `serde` feature is dropped too (no serialized type contains a `Uuid`).
 - **StarTrace provider support** (adapter, discovery rules, conformance suite, fixtures,
   and the StarTrace-specific per-session sequence/meta checks in `verify`). Current
   provider set is Pi, Claude Code, Grok, OpenCode, Codex, Hermes, OpenClaw. Historical

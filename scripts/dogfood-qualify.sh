@@ -40,7 +40,7 @@ out,s1,s2,soak_path=sys.argv[1:5]
 soak=json.load(open(soak_path))
 report={
   "kind":"private_dogfood_qualification",
-  "passed": bool(soak.get("passed")) and True,
+  "passed": bool(soak.get("passed")),
   "environments": ["synthetic-fixtures"],
   "steps": [
     "init","ingest","verify","search","rebuild","backup","re-ingest","restore","soak"
