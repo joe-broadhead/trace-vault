@@ -220,10 +220,7 @@ enum Command {
         out: PathBuf,
     },
     /// Enable optional at-rest encryption (writes keys/master.key)
-    EncryptKey {
-        #[arg(long)]
-        force_dev_insecure: bool,
-    },
+    EncryptKey,
     /// Delete by provenance (tombstone; native sources untouched)
     Delete {
         /// Raw record id (mutually exclusive with --source-id)
@@ -1182,8 +1179,7 @@ fn run() -> Result<i32> {
             })?;
             Ok(0)
         }
-        Command::EncryptKey { force_dev_insecure } => {
-            let _ = force_dev_insecure; // reserved: refuse key-next-to-ciphertext modes
+        Command::EncryptKey => {
             let v = Vault::open(&root).or_else(|_| Vault::init(&root))?;
             let path = v.enable_encryption()?;
             print_out(

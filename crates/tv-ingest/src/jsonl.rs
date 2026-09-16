@@ -11,8 +11,6 @@ pub enum JsonlError {
     Io(#[from] std::io::Error),
     #[error("record exceeds max size {0}")]
     TooLarge(usize),
-    #[error("invalid utf-8 at offset {0}")]
-    InvalidUtf8(u64),
 }
 
 #[derive(Debug, Clone)]

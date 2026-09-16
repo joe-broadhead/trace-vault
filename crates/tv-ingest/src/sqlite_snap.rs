@@ -171,8 +171,6 @@ pub fn scavenge_stale_snapshots(snap_dir: &Path) {
 /// How many trailing rowids (including HWM) to content-sample per table.
 /// Used only for *legacy* sample-format comparison; integrity path uses full commits.
 pub const HWM_SAMPLE_WINDOW: i64 = 256;
-/// @deprecated integrity no longer samples — kept for parser compatibility.
-pub const HWM_FULL_SAMPLE_MAX: i64 = i64::MAX;
 /// Cap for storing explicit native rowid lists in the observation manifest body.
 /// Above this, only the cryptographic set commitment is stored.
 pub const NATIVE_ROWID_LIST_MAX: i64 = 100_000;

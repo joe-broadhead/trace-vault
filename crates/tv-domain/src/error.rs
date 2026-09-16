@@ -8,8 +8,6 @@ pub enum DomainError {
     InvalidId(String),
     #[error("canonical encoding error: {0}")]
     Encoding(String),
-    #[error("schema compatibility: {0}")]
-    Compatibility(String),
 }
 
 pub type DomainResult<T> = Result<T, DomainError>;

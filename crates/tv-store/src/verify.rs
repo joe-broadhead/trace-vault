@@ -1440,20 +1440,20 @@ pub(crate) fn check_sqlite_hwm_with_native(
             } else {
                 issues += 1;
                 if *note_budget > 0 {
-                    notes.push(format!(
-                        "sqlite_hwm source={source_id} table={table}: hwm={h} > max_raw_rowid={mx} (cursor past evidence)"
-                    ));
+                    // `mx == 0` (no raw rowids retained at all) is also `mx < h`,
+                    // so it is reported here rather than in a separate,
+                    // unreachable branch.
+                    if mx == 0 {
+                        notes.push(format!(
+                            "sqlite_hwm source={source_id} table={table}: hwm={h} but no raw rowids retained"
+                        ));
+                    } else {
+                        notes.push(format!(
+                            "sqlite_hwm source={source_id} table={table}: hwm={h} > max_raw_rowid={mx} (cursor past evidence)"
+                        ));
+                    }
                     *note_budget -= 1;
                 }
-            }
-        } else if *h > 0 && mx == 0 {
-            // HWM set but zero retained raw for table
-            issues += 1;
-            if *note_budget > 0 {
-                notes.push(format!(
-                    "sqlite_hwm source={source_id} table={table}: hwm={h} but no raw rowids retained"
-                ));
-                *note_budget -= 1;
             }
         }
         // Source-accounting under HWM (audit re-P0-1):

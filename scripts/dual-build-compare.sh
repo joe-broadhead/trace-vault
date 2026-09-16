@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 OUT="${1:-$ROOT/dist/dual-build-report.json}"
-mkdir -p "$(dirname "$OUT")" dist/a dist/b
+mkdir -p "$(dirname "$OUT")"
 A=$(mktemp -d /tmp/tv-build-a.XXXXXX)
 B=$(mktemp -d /tmp/tv-build-b.XXXXXX)
 export SOURCE_DATE_EPOCH=1700000000
