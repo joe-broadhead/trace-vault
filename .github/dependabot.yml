@@ -1,0 +1,40 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo-minor-patch:
+        update-types:
+          - minor
+          - patch
+    open-pull-requests-limit: 5
+
+  # Every action in this repo is pinned to a commit SHA with a trailing
+  # `# vX.Y.Z` comment; Dependabot understands that form and bumps both the
+  # SHA and the comment together. `dtolnay/rust-toolchain` is the exception:
+  # it publishes one *branch* per toolchain and has no releases, so Dependabot
+  # cannot model its pins and would collapse them onto one branch. Re-pin it
+  # by hand when the pinned toolchains move.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions-minor-patch:
+        update-types:
+          - minor
+          - patch
+    open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: dtolnay/rust-toolchain
+
+  # `docs/requirements.txt` pins the MkDocs toolchain exactly, so the docs
+  # build is reproducible -- which also means it only moves when something
+  # bumps it.
+  - package-ecosystem: pip
+    directory: /docs
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
