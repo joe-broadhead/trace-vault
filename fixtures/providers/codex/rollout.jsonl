@@ -1,0 +1,6 @@
+{"timestamp":"2026-07-01T12:00:00.000Z","type":"session_meta","payload":{"id":"codex-sess-1","timestamp":"2026-07-01T12:00:00.000Z","cwd":"/tmp/demo","cli_version":"0.1.0-fixture","source":"fixture"}}
+{"timestamp":"2026-07-01T12:00:01.000Z","type":"turn_context","payload":{"turn_id":"t1","model":"test-model"}}
+{"timestamp":"2026-07-01T12:00:02.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello fixture"}]}}
+{"timestamp":"2026-07-01T12:00:03.000Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell","arguments":"{\"cmd\":\"echo ok\"}"}}
+{"timestamp":"2026-07-01T12:00:04.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}
+{"timestamp":"2026-07-01T12:00:05.000Z","type":"event_msg","payload":{"type":"agent_message","message":"done"}}

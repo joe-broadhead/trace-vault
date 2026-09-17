@@ -1,0 +1,516 @@
+use rusqlite::Connection;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tv_domain::hash::ContentHash;
+use uuid::Uuid;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotError {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+/// Create a WAL-consistent read-only snapshot using SQLite online backup API.
+/// Source is opened read-only; snapshot is a separate file under `dest_dir`.
+///
+/// Callers must [`cleanup_snapshot`] when finished so temporary files do not
+/// accumulate under the vault (audit re-P0 privacy/lifecycle).
+pub fn snapshot_sqlite(source: &Path, dest_dir: &Path) -> Result<PathBuf, SnapshotError> {
+    fs::create_dir_all(dest_dir)?;
+    let dest = dest_dir.join(format!("snap-{}.sqlite3", Uuid::new_v4()));
+
+    // Open source URI read-only
+    let uri = tv_domain::encoding::sqlite_file_uri(source);
+    let src = Connection::open_with_flags(
+        &uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    let mut dst = Connection::open(&dest)?;
+    {
+        let backup = rusqlite::backup::Backup::new(&src, &mut dst)?;
+        backup.run_to_completion(100, std::time::Duration::from_millis(1), None)?;
+    }
+    // Ensure WAL state is folded into the snapshot file via backup API.
+    Ok(dest)
+}
+
+/// Remove a temporary snapshot and SQLite sidecars (`-wal`/`-shm`).
+pub fn cleanup_snapshot(path: &Path) {
+    // Windows holds locks until all handles drop; retry briefly for AV/indexers.
+    let remove = |p: &Path| {
+        for attempt in 0..8 {
+            match fs::remove_file(p) {
+                Ok(()) => return,
+                Err(e) if attempt + 1 < 8 && p.exists() => {
+                    let _ = e;
+                    std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1) as u64));
+                }
+                Err(_) => return,
+            }
+        }
+    };
+    remove(path);
+    let wal = path.with_extension("sqlite3-wal");
+    // path is snap-UUID.sqlite3 → also try path + "-wal"
+    let wal2 = PathBuf::from(format!("{}-wal", path.display()));
+    let shm2 = PathBuf::from(format!("{}-shm", path.display()));
+    remove(&wal);
+    remove(&wal2);
+    remove(&shm2);
+    let journal = PathBuf::from(format!("{}-journal", path.display()));
+    remove(&journal);
+}
+
+/// Map composite HWM cursor keys to physical SQLite table names.
+fn hwm_key_to_table(key: &str) -> Option<&'static str> {
+    match key {
+        "acp" | "acp_replay" => Some("acp_replay_events"),
+        "subagent" => Some("subagent_runs"),
+        "sessions" => Some("sessions"),
+        "messages" => Some("messages"),
+        "session" => Some("session"),
+        "message" => Some("message"),
+        "part" => Some("part"),
+        "event" => Some("event"),
+        "session_v2" => Some("session_v2"),
+        "session_message" => Some("session_message"),
+        // Unknown cursor keys (e.g. non-table markers) map to no physical table.
+        _ => None,
+    }
+}
+
+/// Compose file fingerprint + optional row-content sample for cursor storage.
+pub fn compose_content_fingerprint(file_fp: &str, row_sample: &str) -> String {
+    if row_sample.is_empty() {
+        file_fp.to_string()
+    } else {
+        format!("{file_fp}#rs:{row_sample}")
+    }
+}
+
+pub fn compose_fp_full(
+    file_fp: &str,
+    row_sample: &str,
+    cursor_boundary: &str,
+    session_ctx: &str,
+) -> String {
+    let mut s = compose_content_fingerprint(file_fp, row_sample);
+    if !cursor_boundary.is_empty() {
+        s.push_str("#cb:");
+        s.push_str(cursor_boundary);
+    }
+    if !session_ctx.is_empty() {
+        s.push_str("#sess:");
+        s.push_str(session_ctx);
+    }
+    s
+}
+
+/// Split a stored content fingerprint into file part and optional row sample.
+/// File part is everything before the first `#` tag.
+pub fn split_content_fingerprint(fp: &str) -> (&str, Option<String>) {
+    let file = fp.split('#').next().unwrap_or(fp);
+    let rs = extract_tag(fp, "rs");
+    (file, rs)
+}
+
+/// Extract a `#tag:value` segment (value ends at next `#` or EOS).
+pub fn extract_tag(fp: &str, tag: &str) -> Option<String> {
+    let needle = format!("#{tag}:");
+    let rest = fp.split_once(&needle)?.1;
+    let val = rest.split('#').next().unwrap_or(rest);
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+/// Remove crash-left temporary snapshots older than a few minutes.
+pub fn scavenge_stale_snapshots(snap_dir: &Path) {
+    let Ok(rd) = fs::read_dir(snap_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for ent in rd.flatten() {
+        let path = ent.path();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !name.starts_with("snap-") || !name.ends_with(".sqlite3") {
+            continue;
+        }
+        let stale = ent
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_secs() > 300)
+            .unwrap_or(false);
+        if stale {
+            cleanup_snapshot(&path);
+        }
+    }
+}
+
+/// How many trailing rowids (including HWM) to content-sample per table.
+/// Used only for *legacy* sample-format comparison; integrity path uses full commits.
+pub const HWM_SAMPLE_WINDOW: i64 = 256;
+/// Cap for storing explicit native rowid lists in the observation manifest body.
+/// Above this, only the cryptographic set commitment is stored.
+pub const NATIVE_ROWID_LIST_MAX: i64 = 100_000;
+
+/// Full SHA-256 hex of type-tagged row content (audit re-P0-2: not a 16-char prefix).
+fn hash_sqlite_row(conn: &Connection, table: &str, rowid: i64) -> Option<String> {
+    let sql = format!("SELECT * FROM \"{table}\" WHERE rowid=?1");
+    let mut stmt = conn.prepare(&sql).ok()?;
+    let col_count = stmt.column_count();
+    let row = stmt
+        .query_row([rowid], |r| {
+            let mut cells = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                // Type-tagged cells so integer 1 ≠ text "1" ≠ NULL (audit re-P0-1).
+                let cell = if let Ok(n) = r.get_ref(i) {
+                    match n {
+                        rusqlite::types::ValueRef::Null => "N:".to_string(),
+                        rusqlite::types::ValueRef::Integer(v) => format!("I:{v}"),
+                        rusqlite::types::ValueRef::Real(v) => format!("F:{v}"),
+                        rusqlite::types::ValueRef::Text(t) => {
+                            format!("T:{}", String::from_utf8_lossy(t))
+                        }
+                        rusqlite::types::ValueRef::Blob(b) => {
+                            format!("B:{}", ContentHash::sha256_bytes(b).hex)
+                        }
+                    }
+                } else {
+                    "N:".into()
+                };
+                cells.push(cell);
+            }
+            Ok(cells.join("\x1f"))
+        })
+        .ok()?;
+    Some(ContentHash::sha256_bytes(row.as_bytes()).hex)
+}
+
+/// Row sample string for cross-run mutation compare.
+/// Format (v2 multi-row): `key@rid:hash16;key@rid2:hash16;…` (sorted).
+/// Legacy v1 `key=hwm:hash` is still parsed by [`hwm_sample_mutated`].
+pub fn sqlite_hwm_content_parts(path: &Path, position: &str) -> Result<String, SnapshotError> {
+    if position.is_empty() || position == "0" || position == "{}" {
+        return Ok(String::new());
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(position) else {
+        return Ok(String::new());
+    };
+    let Some(map) = v.as_object() else {
+        return Ok(String::new());
+    };
+    let uri = tv_domain::encoding::sqlite_file_uri(path);
+    let conn = Connection::open_with_flags(
+        &uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    let mut parts: Vec<String> = Vec::new();
+    for (key, val) in map {
+        if key.contains('#') {
+            continue;
+        }
+        let hwm = val.as_i64().unwrap_or(0);
+        if hwm <= 0 {
+            continue;
+        }
+        let Some(table) = hwm_key_to_table(key) else {
+            continue;
+        };
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            continue;
+        }
+        // Integrity: hash **every** native row actually present at or below HWM
+        // (audit re-P0-2). Sparse deletes appear as absence; no stride sampling.
+        let sql = format!(
+            "SELECT rowid FROM \"{table}\" WHERE rowid >= 1 AND rowid <= ?1 ORDER BY rowid"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rids: Vec<i64> = stmt
+            .query_map([hwm], |r| r.get(0))?
+            .filter_map(|x| x.ok())
+            .collect();
+        for rid in rids {
+            if let Some(h) = hash_sqlite_row(&conn, table, rid) {
+                parts.push(format!("{key}@{rid}:{h}"));
+            }
+        }
+    }
+    parts.sort();
+    Ok(parts.join(";"))
+}
+
+/// True when previously observed row content no longer matches.
+/// Compares overlapping `key@rid` samples; advances of HWM alone are not mutation.
+pub fn hwm_sample_mutated(prev_parts: &str, new_parts: &str) -> bool {
+    if prev_parts.is_empty() {
+        return false;
+    }
+    if new_parts.is_empty() {
+        return true;
+    }
+    // Parse v2 `key@rid:hash` and legacy v1 `key=hwm:hash`.
+    let parse = |s: &str| -> std::collections::BTreeMap<(String, i64), String> {
+        let mut m = std::collections::BTreeMap::new();
+        for part in s.split(';') {
+            if let Some((left, hash)) = part.split_once(':') {
+                if let Some((key, rid_s)) = left.split_once('@') {
+                    if let Ok(rid) = rid_s.parse::<i64>() {
+                        m.insert((key.to_string(), rid), hash.to_string());
+                        continue;
+                    }
+                }
+                // legacy key=hwm:hash
+                if let Some((key, hwm_s)) = left.split_once('=') {
+                    if let Ok(hwm) = hwm_s.parse::<i64>() {
+                        m.insert((key.to_string(), hwm), hash.to_string());
+                    }
+                }
+            }
+        }
+        m
+    };
+    let prev = parse(prev_parts);
+    let new = parse(new_parts);
+    // Max rid sampled per key in new (acts as HWM proxy).
+    let mut new_max: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for (k, rid) in new.keys() {
+        let e = new_max.entry(k.clone()).or_insert(0);
+        if *rid > *e {
+            *e = *rid;
+        }
+    }
+    for ((key, rid), prev_hash) in &prev {
+        if let Some(new_hash) = new.get(&(key.clone(), *rid)) {
+            if new_hash != prev_hash {
+                return true;
+            }
+            continue;
+        }
+        // Missing from new sample.
+        match new_max.get(key) {
+            None => return true,                   // table key gone
+            Some(&nh) if nh < *rid => return true, // cursor went backwards past this rid
+            Some(&nh) => {
+                // Missing while still in the sampled regions (first 8 + trailing window).
+                let in_first = *rid <= 8 && *rid <= nh;
+                let window_start = (nh - HWM_SAMPLE_WINDOW + 1).max(1);
+                let in_trail = *rid >= window_start && *rid <= nh;
+                if in_first || in_trail {
+                    return true;
+                }
+            }
+        }
+        let _ = prev_hash;
+    }
+    false
+}
+
+/// Independent native snapshot inventory (audit re-P0-1).
+/// Enumerates **all** user tables — not only adapter cursor keys.
+pub fn sqlite_independent_source_inventory(
+    path: &Path,
+) -> Result<serde_json::Value, SnapshotError> {
+    let uri = tv_domain::encoding::sqlite_file_uri(path);
+    let conn = Connection::open_with_flags(
+        &uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    let table_names: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.filter_map(|x| x.ok()).collect()
+    };
+    let mut tables = serde_json::Map::new();
+    let mut total: i64 = 0;
+    let mut commit_parts: Vec<String> = Vec::new();
+    let mut rid_parts: Vec<String> = Vec::new();
+    for table in &table_names {
+        let max_rid: i64 = conn
+            .query_row(
+                &format!("SELECT COALESCE(MAX(rowid), 0) FROM \"{table}\""),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let count: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        let mut stmt = conn.prepare(&format!("SELECT rowid FROM \"{table}\" ORDER BY rowid"))?;
+        let ids: Vec<i64> = stmt
+            .query_map([], |r| r.get(0))?
+            .filter_map(|x| x.ok())
+            .collect();
+        total += ids.len() as i64;
+        for id in &ids {
+            rid_parts.push(format!("{table}:{id}"));
+            if let Some(h) = hash_sqlite_row(&conn, table, *id) {
+                commit_parts.push(format!("{table}@{id}:{h}"));
+            }
+        }
+        let inline = ids.len() as i64 <= NATIVE_ROWID_LIST_MAX;
+        tables.insert(
+            table.clone(),
+            serde_json::json!({
+                "native_max_rowid": max_rid,
+                "native_count": count,
+                "rowids": if inline { serde_json::json!(ids) } else { serde_json::Value::Null },
+                "rowids_inline": inline,
+            }),
+        );
+    }
+    commit_parts.sort();
+    rid_parts.sort();
+    Ok(serde_json::json!({
+        "kind": "sqlite_independent_inventory",
+        "schema": 2,
+        "tables": tables,
+        "table_names": table_names,
+        "content_set_hash": ContentHash::sha256_bytes(commit_parts.join("\n").as_bytes()).hex,
+        "rowids_hash": ContentHash::sha256_bytes(rid_parts.join("\n").as_bytes()).hex,
+        "total_native_rowids": total,
+        "independent_of_adapter_cursor": true,
+    }))
+}
+
+/// Build a structured observation manifest for a SQLite snapshot + cursor.
+/// Inventory is independent of the adapter cursor (audit re-P0-1).
+pub fn sqlite_observation_manifest(
+    path: &Path,
+    position: &str,
+    generation: u64,
+) -> Result<serde_json::Value, SnapshotError> {
+    let parts = sqlite_hwm_content_parts(path, position)?;
+    let inventory = sqlite_independent_source_inventory(path)?;
+    let file_fp = crate::jsonl::file_fingerprint(path).unwrap_or_default();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(position) else {
+        return Ok(serde_json::json!({
+            "kind": "sqlite",
+            "generation": generation,
+            "position": position,
+            "provisional": false,
+            "independent_inventory": inventory,
+            "row_sample": parts,
+            "sample_format": "key@rid:sha256",
+            "snapshot_file_fp": file_fp,
+        }));
+    };
+    let mut cursor_tables = serde_json::Map::new();
+    if let Some(map) = v.as_object() {
+        for (key, val) in map {
+            if key.contains('#') {
+                continue;
+            }
+            let hwm = val.as_i64().unwrap_or(0);
+            cursor_tables.insert(
+                key.clone(),
+                serde_json::json!({
+                    "adapter_hwm": hwm,
+                }),
+            );
+        }
+    }
+    Ok(serde_json::json!({
+        "kind": "sqlite",
+        "generation": generation,
+        "position": position,
+        "provisional": false,
+        "adapter_cursor_tables": cursor_tables,
+        "independent_inventory": inventory,
+        "row_sample": parts,
+        "sample_format": "key@rid:sha256",
+        "snapshot_file_fp": file_fp,
+        "native_rowids_schema": "v2_independent",
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn backup_snapshot() {
+        let dir = tempdir().unwrap();
+        let src_path = dir.path().join("live.sqlite3");
+        {
+            let c = Connection::open(&src_path).unwrap();
+            c.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1),(2);")
+                .unwrap();
+        }
+        let snap = snapshot_sqlite(&src_path, dir.path()).unwrap();
+        {
+            let c = Connection::open(&snap).unwrap();
+            let n: i64 = c
+                .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 2);
+        }
+        // mutate source; snapshot unchanged
+        {
+            let c = Connection::open(&src_path).unwrap();
+            c.execute("INSERT INTO t VALUES (3)", []).unwrap();
+        }
+        {
+            let c = Connection::open(&snap).unwrap();
+            let n: i64 = c
+                .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 2);
+        }
+        // Drop all connections before unlink (required on Windows).
+        assert!(snap.exists());
+        cleanup_snapshot(&snap);
+        assert!(
+            !snap.exists(),
+            "snapshot file must be removed after cleanup"
+        );
+    }
+
+    #[test]
+    fn hwm_content_sample_changes_on_row_update() {
+        let dir = tempdir().unwrap();
+        let src_path = dir.path().join("msg.sqlite3");
+        {
+            let c = Connection::open(&src_path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE message(id TEXT, data TEXT);
+                 INSERT INTO message(id, data) VALUES ('a','hello');",
+            )
+            .unwrap();
+        }
+        let pos = r#"{"message":1}"#;
+        let s1 = sqlite_hwm_content_parts(&src_path, pos).unwrap();
+        assert!(!s1.is_empty());
+        {
+            let c = Connection::open(&src_path).unwrap();
+            c.execute("UPDATE message SET data='goodbye' WHERE rowid=1", [])
+                .unwrap();
+        }
+        let s2 = sqlite_hwm_content_parts(&src_path, pos).unwrap();
+        assert_ne!(s1, s2, "in-place update must change sample");
+        assert!(hwm_sample_mutated(&s1, &s2));
+        assert!(!hwm_sample_mutated(&s1, &s1));
+        let composed = compose_content_fingerprint("filefp", &s1);
+        let (f, rs) = split_content_fingerprint(&composed);
+        assert_eq!(f, "filefp");
+        assert_eq!(rs.as_deref(), Some(s1.as_str()));
+    }
+}

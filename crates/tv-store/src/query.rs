@@ -1,0 +1,412 @@
+//! Read-side query services for sessions, lineage, search, usage.
+
+use crate::vault::Vault;
+use rusqlite::params;
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Debug, Serialize)]
+pub struct SessionSummary {
+    pub id: String,
+    pub provider: String,
+    pub native_session_id: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub event_count: i64,
+    pub turn_count: i64,
+    /// The source file this session was first observed in (e.g. a JSONL path).
+    /// Lets a caller match a session to a working directory.
+    pub source_path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EventRow {
+    pub id: String,
+    pub session_id: String,
+    pub sequence: Option<i64>,
+    pub event_type: String,
+    pub native_type: String,
+    pub occurred_at: Option<String>,
+    pub parent_event_id: Option<String>,
+    pub raw_record_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LineageGraph {
+    pub session_id: String,
+    pub events: Vec<EventRow>,
+    pub branches: Vec<Value>,
+    pub correlations: Vec<Value>,
+    pub tools: Vec<Value>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SearchHit {
+    pub doc_id: String,
+    pub session_id: Option<String>,
+    pub event_id: Option<String>,
+    pub kind: String,
+    pub title: Option<String>,
+    pub snippet: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UsageSummary {
+    pub session_id: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub native_cost: Option<f64>,
+    pub estimated_cost: Option<f64>,
+    pub records: i64,
+}
+
+impl Vault {
+    pub fn list_sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<SessionSummary>, crate::vault::StoreError> {
+        let mut stmt = self.conn().prepare(
+            "SELECT s.id, s.provider, s.native_session_id, s.parent_session_id, s.started_at, s.ended_at,
+                    (SELECT COUNT(*) FROM events e WHERE e.session_id = s.id),
+                    (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id),
+                    (SELECT so.path FROM raw_records rr JOIN source_objects so ON so.id = rr.source_id
+                     WHERE rr.id = s.raw_record_id)
+             FROM sessions s
+             ORDER BY COALESCE(
+                 (SELECT MAX(e.occurred_at) FROM events e WHERE e.session_id = s.id),
+                 s.ended_at, s.started_at, s.id
+             ) DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(SessionSummary {
+                id: r.get(0)?,
+                provider: r.get(1)?,
+                native_session_id: r.get(2)?,
+                parent_session_id: r.get(3)?,
+                started_at: r.get(4)?,
+                ended_at: r.get(5)?,
+                event_count: r.get(6)?,
+                turn_count: r.get(7)?,
+                source_path: r.get(8)?,
+            })
+        })?;
+        Ok(rows.filter_map(|x| x.ok()).collect())
+    }
+
+    pub fn get_session(&self, id: &str) -> Result<Option<Value>, crate::vault::StoreError> {
+        let row = self
+            .conn()
+            .query_row(
+                "SELECT id, provider, native_session_id, parent_session_id, started_at, ended_at, metadata_json, raw_record_id
+                 FROM sessions WHERE id=?1 OR native_session_id=?1",
+                params![id],
+                |r| {
+                    Ok(serde_json::json!({
+                        "id": r.get::<_, String>(0)?,
+                        "provider": r.get::<_, String>(1)?,
+                        "native_session_id": r.get::<_, Option<String>>(2)?,
+                        "parent_session_id": r.get::<_, Option<String>>(3)?,
+                        "started_at": r.get::<_, Option<String>>(4)?,
+                        "ended_at": r.get::<_, Option<String>>(5)?,
+                        "metadata": serde_json::from_str::<Value>(&r.get::<_, String>(6)?).unwrap_or(serde_json::json!({})),
+                        "raw_record_id": r.get::<_, String>(7)?,
+                    }))
+                },
+            );
+        match row {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn lineage(&self, session_id: &str) -> Result<LineageGraph, crate::vault::StoreError> {
+        // resolve id
+        let sid = self
+            .conn()
+            .query_row(
+                "SELECT id FROM sessions WHERE id=?1 OR native_session_id=?1",
+                params![session_id],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap_or_else(|_| session_id.to_string());
+
+        let mut estmt = self.conn().prepare(
+            "SELECT id, session_id, sequence, event_type, native_type, occurred_at, parent_event_id, raw_record_id
+             FROM events WHERE session_id=?1 ORDER BY COALESCE(sequence,0), id",
+        )?;
+        let events = estmt
+            .query_map(params![sid], |r| {
+                Ok(EventRow {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    sequence: r.get(2)?,
+                    event_type: r.get(3)?,
+                    native_type: r.get(4)?,
+                    occurred_at: r.get(5)?,
+                    parent_event_id: r.get(6)?,
+                    raw_record_id: r.get(7)?,
+                })
+            })?
+            .filter_map(|x| x.ok())
+            .collect();
+
+        let mut bstmt = self.conn().prepare(
+            "SELECT id, native_branch_id, parent_branch_id, head_event_id, is_active, metadata_json FROM branches WHERE session_id=?1",
+        )?;
+        let branches = bstmt
+            .query_map(params![sid], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "native_branch_id": r.get::<_, Option<String>>(1)?,
+                    "parent_branch_id": r.get::<_, Option<String>>(2)?,
+                    "head_event_id": r.get::<_, Option<String>>(3)?,
+                    "is_active": r.get::<_, i64>(4)? == 1,
+                    "metadata": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or_default(),
+                }))
+            })?
+            .filter_map(|x| x.ok())
+            .collect();
+
+        let mut cstmt = self.conn().prepare(
+            "SELECT id, from_id, to_id, correlation_type, confidence, evidence_json FROM correlations
+             WHERE from_id IN (SELECT id FROM events WHERE session_id=?1)
+                OR to_id IN (SELECT id FROM events WHERE session_id=?1)",
+        )?;
+        let correlations = cstmt
+            .query_map(params![sid], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "from_id": r.get::<_, String>(1)?,
+                    "to_id": r.get::<_, String>(2)?,
+                    "type": r.get::<_, String>(3)?,
+                    "confidence": r.get::<_, f64>(4)?,
+                    "evidence": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or_default(),
+                }))
+            })?
+            .filter_map(|x| x.ok())
+            .collect();
+
+        let mut tstmt = self.conn().prepare(
+            "SELECT id, call_event_id, result_event_id, tool_name, status FROM tool_executions WHERE session_id=?1",
+        )?;
+        let tools = tstmt
+            .query_map(params![sid], |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, String>(0)?,
+                    "call_event_id": r.get::<_, Option<String>>(1)?,
+                    "result_event_id": r.get::<_, Option<String>>(2)?,
+                    "tool_name": r.get::<_, Option<String>>(3)?,
+                    "status": r.get::<_, String>(4)?,
+                }))
+            })?
+            .filter_map(|x| x.ok())
+            .collect();
+
+        Ok(LineageGraph {
+            session_id: sid,
+            events,
+            branches,
+            correlations,
+            tools,
+        })
+    }
+
+    pub fn search(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, crate::vault::StoreError> {
+        // Ensure FTS exists and is warm; if empty, rebuild
+        let n: i64 = self
+            .conn()
+            .query_row("SELECT COUNT(*) FROM search_docs", [], |r| r.get(0))
+            .unwrap_or(0);
+        if n == 0 {
+            let _ = self.rebuild_search_index();
+        }
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(vec![]);
+        }
+        // Escape FTS special chars lightly
+        let fts_q = q.replace('"', "\"\"");
+        let mut stmt = self.conn().prepare(
+            "SELECT doc_id, session_id, event_id, kind, title,
+                    snippet(search_fts, 5, '«', '»', '…', 12)
+             FROM search_fts WHERE search_fts MATCH ?1 LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![fts_q, limit as i64], |r| {
+            Ok(SearchHit {
+                doc_id: r.get(0)?,
+                session_id: r.get(1)?,
+                event_id: r.get(2)?,
+                kind: r.get(3)?,
+                title: r.get(4)?,
+                snippet: r.get(5)?,
+            })
+        });
+        match rows {
+            Ok(iter) => Ok(iter.filter_map(|x| x.ok()).collect()),
+            Err(_) => {
+                // fallback LIKE search
+                let mut stmt = self.conn().prepare(
+                    "SELECT doc_id, session_id, event_id, kind, title, substr(body_redacted,1,160)
+                     FROM search_docs WHERE body_redacted LIKE ?1 OR title LIKE ?1 LIMIT ?2",
+                )?;
+                let like = format!("%{q}%");
+                let rows = stmt.query_map(params![like, limit as i64], |r| {
+                    Ok(SearchHit {
+                        doc_id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        event_id: r.get(2)?,
+                        kind: r.get(3)?,
+                        title: r.get(4)?,
+                        snippet: r.get(5)?,
+                    })
+                })?;
+                Ok(rows.filter_map(|x| x.ok()).collect())
+            }
+        }
+    }
+
+    pub fn list_repositories(&self, limit: usize) -> Result<Vec<Value>, crate::vault::StoreError> {
+        let mut stmt = self.conn().prepare(
+            "SELECT id, canonical_remote, name, root_fingerprint, metadata_json FROM repositories LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "canonical_remote": r.get::<_, Option<String>>(1)?,
+                "name": r.get::<_, Option<String>>(2)?,
+                "root_fingerprint": r.get::<_, Option<String>>(3)?,
+                "metadata": serde_json::from_str::<Value>(&r.get::<_, String>(4)?).unwrap_or_default(),
+            }))
+        })?;
+        Ok(rows.filter_map(|x| x.ok()).collect())
+    }
+
+    pub fn list_file_effects(&self, limit: usize) -> Result<Vec<Value>, crate::vault::StoreError> {
+        let mut stmt = self.conn().prepare(
+            "SELECT id, session_id, event_id, path, effect_type, metadata_json FROM file_effects ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "session_id": r.get::<_, Option<String>>(1)?,
+                "event_id": r.get::<_, Option<String>>(2)?,
+                "path": r.get::<_, String>(3)?,
+                "effect_type": r.get::<_, String>(4)?,
+                "metadata": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or_default(),
+            }))
+        })?;
+        Ok(rows.filter_map(|x| x.ok()).collect())
+    }
+
+    pub fn usage_summary(&self) -> Result<Vec<UsageSummary>, crate::vault::StoreError> {
+        let mut stmt = self.conn().prepare(
+            "SELECT session_id, provider, model,
+                    COALESCE(SUM(input_tokens),0),
+                    COALESCE(SUM(output_tokens),0),
+                    COALESCE(SUM(cache_read_tokens),0),
+                    COALESCE(SUM(cache_write_tokens),0),
+                    COALESCE(SUM(reasoning_tokens),0),
+                    SUM(native_cost),
+                    SUM(estimated_cost),
+                    COUNT(*)
+             FROM usage_records
+             GROUP BY session_id, provider, model
+             ORDER BY COALESCE(SUM(estimated_cost), SUM(native_cost), 0) DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(UsageSummary {
+                session_id: r.get(0)?,
+                provider: r.get(1)?,
+                model: r.get(2)?,
+                input_tokens: r.get(3)?,
+                output_tokens: r.get(4)?,
+                cache_read_tokens: r.get(5)?,
+                cache_write_tokens: r.get(6)?,
+                reasoning_tokens: r.get(7)?,
+                native_cost: r.get(8)?,
+                estimated_cost: r.get(9)?,
+                records: r.get(10)?,
+            })
+        })?;
+        Ok(rows.filter_map(|x| x.ok()).collect())
+    }
+
+    /// Vault-wide usage rollup (all sessions).
+    pub fn usage_totals(&self) -> Result<serde_json::Value, crate::vault::StoreError> {
+        // Prefer session-aggregate rows when present (Grok multi-model) so vault
+        // totals do not double-count per-model + aggregate fields.
+        let has_agg: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM usage_records WHERE model='_session_aggregate'",
+            [],
+            |r| r.get(0),
+        )?;
+        // When a session has `_session_aggregate`, count ONLY that row for the
+        // session — never also sum model-null cumulative rows from the same
+        // session (audit re-P0-6: mixed Grok payload forms inflate totals).
+        let filter = if has_agg > 0 {
+            "WHERE model='_session_aggregate' OR (
+               (model IS NULL OR model != '_session_aggregate')
+               AND session_id NOT IN (
+                 SELECT DISTINCT session_id FROM usage_records WHERE model='_session_aggregate'
+               )
+             )"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(input_tokens),0),
+                    COALESCE(SUM(output_tokens),0),
+                    COALESCE(SUM(cache_read_tokens),0),
+                    COALESCE(SUM(cache_write_tokens),0),
+                    COALESCE(SUM(reasoning_tokens),0),
+                    SUM(native_cost),
+                    SUM(estimated_cost)
+             FROM usage_records {filter}"
+        );
+        let provisional_native: i64 = self.conn().query_row(
+            "SELECT COUNT(*) FROM usage_records
+             WHERE metadata_json LIKE '%provisional%'
+                OR metadata_json LIKE '%native_cost_confidence%'",
+            [],
+            |r| r.get(0),
+        )?;
+        let row = self.conn().query_row(&sql, [], |r| {
+            Ok(serde_json::json!({
+                "records": r.get::<_, i64>(0)?,
+                "input_tokens": r.get::<_, i64>(1)?,
+                "output_tokens": r.get::<_, i64>(2)?,
+                "cache_read_tokens": r.get::<_, i64>(3)?,
+                "cache_write_tokens": r.get::<_, i64>(4)?,
+                "reasoning_tokens": r.get::<_, i64>(5)?,
+                "native_cost_usd": r.get::<_, Option<f64>>(6)?,
+                "estimated_cost_usd": r.get::<_, Option<f64>>(7)?,
+                "prefers_session_aggregate": has_agg > 0,
+                // Pricing honesty (audit re-P0 usage authority).
+                "estimated_cost_is_approximate": true,
+                "native_cost_confidence": if provisional_native > 0 {
+                    "mixed_provisional"
+                } else {
+                    "provider_reported_or_absent"
+                },
+                "pricing_notes": [
+                    "estimated_cost_usd uses built-in pricing_snapshots rates and is non-authoritative",
+                    "Grok costUsdTicks→USD uses a provisional 1e-9 scale until vendor-confirmed",
+                    "Do not treat vault totals as invoice-grade billing data",
+                ],
+            }))
+        })?;
+        Ok(row)
+    }
+}

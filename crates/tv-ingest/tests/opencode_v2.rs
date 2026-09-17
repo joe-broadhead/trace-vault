@@ -1,0 +1,123 @@
+//! OpenCode v2 (`opencode2`) support: its `session_v2` / `session_message`
+//! tables live in the same `opencode.db` as v1 and must be ingestible.
+//!
+//! Found live: an `opencode2`-seeded handoff session was invisible to the vault
+//! (the adapter only read the v1 tables), so opencode2 could be a handoff
+//! *target* but never an *origin*. These v2 tables also store a seed's user text
+//! with a leading quote, which the marker detection must tolerate.
+
+use tempfile::tempdir;
+use tv_ingest::{ingest, IngestConfig};
+use tv_store::Vault;
+
+const PACK: &str = "cp_0123456789abcdef0123456789abcdef";
+
+fn write_grok_origin(root: &std::path::Path) {
+    let dir = root.join("grok");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("events.jsonl"),
+        "{\"ts\":\"2026-07-01T12:00:00.000Z\",\"type\":\"user_message\",\"session_id\":\"grok-sess-1\",\"text\":\"origin\"}\n",
+    )
+    .unwrap();
+}
+
+fn write_v2_store(root: &std::path::Path, origin_session: &str) {
+    let dir = root.join("opencode");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("opencode.db");
+    let con = rusqlite::Connection::open(&db).unwrap();
+    con.execute_batch(
+        "CREATE TABLE session_v2 (
+             id TEXT PRIMARY KEY, parent_id TEXT, fork_session_id TEXT,
+             directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER,
+             version TEXT, model TEXT);
+         CREATE TABLE session_message (
+             id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+             time_created INTEGER, time_updated INTEGER, data TEXT);",
+    )
+    .unwrap();
+    con.execute(
+        "INSERT INTO session_v2(id, directory, title, time_created, time_updated, version)
+         VALUES ('ses_v2_test', '/tmp/demo', 'handoff target', 1000, 1001, '0.0.0-beta')",
+        [],
+    )
+    .unwrap();
+    // OpenCode v2 stores the seed user text with a leading quote before the marker.
+    let user_text = format!(
+        "\"[trace-vault:handoff v1 pack={PACK} origin={origin_session} logical=ls_v2]\n\ncarried context"
+    );
+    let user_data = serde_json::json!({"time": {"created": 1000}, "text": user_text}).to_string();
+    let assistant_data =
+        serde_json::json!({"content": [{"type": "text", "text": "ack"}]}).to_string();
+    con.execute(
+        "INSERT INTO session_message(id, session_id, type, seq, time_created, time_updated, data)
+         VALUES ('msg_u', 'ses_v2_test', 'user', 1, 1000, 1000, ?1),
+                ('msg_a', 'ses_v2_test', 'assistant', 2, 1001, 1001, ?2)",
+        rusqlite::params![user_data, assistant_data],
+    )
+    .unwrap();
+}
+
+#[test]
+fn opencode_v2_session_ingests_and_links_its_handoff() {
+    let src = tempdir().unwrap();
+    write_grok_origin(src.path());
+    let vault_dir = tempdir().unwrap();
+    let mut v = Vault::init(vault_dir.path()).unwrap();
+    let cfg = || IngestConfig {
+        roots: vec![std::fs::canonicalize(src.path()).unwrap()],
+        ..Default::default()
+    };
+    ingest(&mut v, &cfg()).unwrap();
+
+    let origin_sid: String = v
+        .conn()
+        .query_row(
+            "SELECT id FROM sessions WHERE native_session_id='grok-sess-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // Now add the v2 store, pointing at the real origin vault session id.
+    write_v2_store(src.path(), &origin_sid);
+    let out = ingest(&mut v, &cfg()).unwrap();
+
+    // The v2 session resolves under the opencode provider.
+    let v2_sid: String = v
+        .conn()
+        .query_row(
+            "SELECT id FROM sessions WHERE native_session_id='ses_v2_test' AND provider='opencode'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|e| {
+            let mut stmt = v
+                .conn()
+                .prepare("SELECT provider, native_session_id FROM sessions")
+                .unwrap();
+            let sessions: Vec<(String, Option<String>)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .filter_map(|x| x.ok())
+                .collect();
+            panic!(
+                "v2 session must be ingested under provider opencode ({e}).\n\
+                 sources_processed={}\n discoveries={:#?}\n errors={:#?}\n sessions={sessions:#?}",
+                out.sources_processed, out.discoveries, out.errors
+            )
+        });
+
+    // And the quoted marker still produced the handoff edge from the origin.
+    let (from, to): (String, String) = v
+        .conn()
+        .query_row(
+            "SELECT from_id, to_id FROM edges WHERE edge_type='handoff'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("a handoff edge must be emitted despite the leading quote");
+    assert_eq!(from, origin_sid);
+    assert_eq!(to, v2_sid);
+}

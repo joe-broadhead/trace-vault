@@ -1,0 +1,6 @@
+{"type":"session","version":3,"id":"sess-pi-1","timestamp":"2026-07-01T12:00:00.000Z","cwd":"/tmp/demo"}
+{"type":"model_change","id":"e1","parentId":null,"timestamp":"2026-07-01T12:00:00.100Z","provider":"openrouter","modelId":"test/model"}
+{"type":"message","id":"e2","parentId":"e1","timestamp":"2026-07-01T12:00:01.000Z","role":"user","content":"hello fixture","sessionId":"sess-pi-1"}
+{"type":"message","id":"e3","parentId":"e2","timestamp":"2026-07-01T12:00:02.000Z","role":"assistant","content":"hi","sessionId":"sess-pi-1","toolCalls":[{"id":"call1","name":"bash","arguments":"{\"cmd\":\"echo ok\"}"}]}
+{"type":"message","id":"e4","parentId":"e3","timestamp":"2026-07-01T12:00:03.000Z","role":"toolResult","toolCallId":"call1","content":"ok","sessionId":"sess-pi-1"}
+{"type":"unknown_extension","id":"e5","parentId":"e4","timestamp":"2026-07-01T12:00:04.000Z","data":{"x":1}}

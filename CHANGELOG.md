@@ -1,0 +1,124 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+## [Unreleased]
+
+### Added
+- `trace-vault sync`: incrementally re-ingest the roots this vault already tracks
+  (from its installations), so a vault stays fresh without a daemon and without
+  walking a store the user never opted into. `sync --root <dir>` bootstraps.
+- `context-pack --refresh`: ingest the **origin providers'** default stores (plus
+  anything already tracked) immediately before building a pack, so handoff is
+  always fresh in one call. Refreshing a `pi` origin touches only `~/.pi`.
+- `Vault::known_roots()` and `tv_ingest::provider_roots`.
+- `trace-vault watch`: a foreground polling loop that incrementally re-ingests
+  the roots the vault tracks (default every 5s; `--once` for a single pass). It
+  is not a daemon — Ctrl-C stops it — consistent with the on-demand design.
+- `context-pack --native-session <provider>:latest` resolves the newest ingested
+  session for a provider (after any `--refresh`), so a caller need not know the
+  id.
+- `sessions` now reports each session's `source_path` and orders by real event
+  time (newest first), so a caller can match a session to a working directory.
+- A refresh skips the derived rebuild when nothing new was ingested, keeping a
+  no-op `--refresh` fast.
+- Grok's default root is narrowed to `~/.grok/sessions`; a live `~/.grok` can
+  hold tens of GB of unrelated caches.
+- Cross-harness handoff lineage: the in-band `[trace-vault:handoff …]` marker
+  ingests as a canonical `handoff` edge plus a session `logical_session_id`.
+  `verify` reports an un-ingested origin as incompleteness and a handoff cycle as
+  a hard failure; provenance deletion cascades to descendant seed records so
+  `rebuild` cannot resurrect embedded origin content.
+- `context-pack` command and `Vault::build_context_pack`: a bounded, deterministic,
+  provenance-exact Context Pack for cross-harness session handoff (harness-relay
+  consumes it to seed a new native segment). Contract:
+  `docs/contracts/context-pack.v1.schema.json`; see `docs/user/CONTEXT_PACK.md`.
+
+### Fixed
+- `release-candidate.yml` triggers on `v*` (it still matched only the retired
+  `v0.1.0` line, so no current tag could fire it).
+- `verify`'s `sqlite_hwm` "no raw rowids retained" diagnostic was unreachable
+  (shadowed by the preceding `mx < h` branch); it now reports the specific note.
+- `installations.roots_json` now records the **union** of every ingest's roots.
+  The installation id is a stable per-vault UUID, so the row is inserted once and
+  the roots were previously frozen at the first `ingest` — a `--root` ingested
+  later was silently missing from `sync`/`known_roots`.
+- A no-op refresh still rebuilds derived projections when the vault has never
+  derived (`Vault::has_derivation`), so a pack can never be empty for that reason.
+- `sessions` orders by a covering index (`events(session_id, occurred_at)`, added
+  in `MIGRATION_V5`) instead of scanning every event of every session.
+
+### Changed
+- Schema `user_version` 4 → 5 (`MIGRATION_V5` adds an index only; no data
+  migration). Opening a v5 vault with an older binary fails closed, as designed.
+- `context-pack --refresh` now **ingests only** (no global derived rebuild): a
+  Context Pack's turns, tools, and now file effects all come from canonical
+  events, so a handoff refresh is incremental. A no-op refresh on a
+  25k-record vault went from ~17s to ~0.01s.
+- A no-op JSONL ingest reuses the stored boundary digest instead of re-reading
+  the entire consumed prefix; the digest runs only when a file's fingerprint
+  changed.
+
+### Removed
+- Dead code found by the second dead-material audit: `DomainError::Compatibility`,
+  `JsonlError::InvalidUtf8`, `HWM_FULL_SAMPLE_MAX`, `ContextPack::estimate_tokens`,
+  `Vault`'s unused `OpenOptions`, the `tv-adapters` duplicate `str_field`, a no-op
+  `let _ = &mut env;` binding, and the no-op `--force-dev-insecure` flag. The
+  `uuid` `serde` feature is dropped too (no serialized type contains a `Uuid`).
+- **StarTrace provider support** (adapter, discovery rules, conformance suite, fixtures,
+  and the StarTrace-specific per-session sequence/meta checks in `verify`). Current
+  provider set is Pi, Claude Code, Grok, OpenCode, Codex, Hermes, OpenClaw. Historical
+  release/audit docs that mention StarTrace are left as written.
+
+## [1.0.0] — 2026-08-02
+
+### Added
+- Public **v1.0.0** ship track (Linear S0–S3): claim freeze, GA vs experimental provider matrix, sole-archive refusal
+- StarTrace `journal-upstream-pin.sqlite3` with filled PROVENANCE (upstream binary/API capture)
+- Release evidence for soak ship gate, backup→restore drill, integrity residual dispositions
+
+### Changed
+- Package version `1.0.0`; docs/STATUS/RC_GATE/CLAIM_MATRIX reframed from `0.1.0-alpha` RC language
+- Honest support classes: Pi / Claude Code / Grok / OpenCode **GA**; Codex / Hermes / OpenClaw / StarTrace **Experimental**
+
+### Notes
+- Not a sole archive. Calendar soak ≥500/21d remains the sole-archive upgrade bar.
+- Usage/cost extraction remains provisional (not invoice-grade).
+
+## [0.1.0-alpha.4] — 2026-07-30
+
+### Fixed (re-audit remediation)
+- StarTrace hash domain → `startrace.session.event.v1`; schema `created_ts_ms`/`has_plan`; chain+seq continuity; exact payload BLOB; session raw rows
+- SQLite empty-batch **cursor-only stage commits** (OpenCode/Hermes multi-table)
+- Stable vault `install_uuid` (not root-order identity)
+- Encryption **fail-closed** without key; `get_blob_secure` decrypt path
+- Deletion provenance-only (no global content-hash tombstones)
+- Verify fails on blob/tool/edge orphans; decode failures count
+- Docs demoted from overclaiming eight-provider production support
+
+## [0.1.0-alpha.3] — 2026-07-30
+
+### Added
+- Process-kill harness (`scripts/fault-kill-harness.sh`) and inject-fault env gates
+- Atomic restore staging with verify-before-adopt
+- Dual-build compare + fixture accounting scripts
+- CI Actions pinned by full commit SHA; dual-build + kill harness jobs
+
+## [0.1.0-alpha.2] — 2026-07-30
+
+### Fixed (external audit remediation)
+- Ingest cursor no longer advances past a failed batch (silent-loss path)
+- StarTrace adapter rewritten for binary schema + domain-separated hash + per-session cursor
+- Deletion redacts vault content and blocks FTS resurrection after rebuild
+- Expanded `verify` (integrity_check, raw/blob checks, tombstone search leaks)
+- Installation-scoped session IDs; tool call/result merge; auto-occurrences
+- Version/docs demoted from false RC to **alpha**; release gates reopened
+
+### Notes
+- Repository remains **private**. Not public-release-ready.
+- Dual license Apache-2.0 OR MIT.
+
+## [0.1.0-rc.1] — 2026-07-30 (superseded / rejected)
+
+Prior candidate rejected by audit; kept for history only.
+

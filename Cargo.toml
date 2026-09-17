@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tv-domain",
+    "crates/tv-store",
+    "crates/tv-ingest",
+    "crates/tv-adapters",
+    "crates/tv-cli",
+]
+default-members = ["crates/tv-cli"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0 OR MIT"
+publish = false
+
+[workspace.dependencies]
+tv-domain = { path = "crates/tv-domain" }
+tv-store = { path = "crates/tv-store" }
+tv-ingest = { path = "crates/tv-ingest" }
+tv-adapters = { path = "crates/tv-adapters" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+sha2 = "0.11"
+hex = "0.4"
+blake3 = "1"
+rusqlite = { version = "0.40", features = ["bundled", "backup"] }
+clap = { version = "4", features = ["derive", "env"] }
+chrono = { version = "0.4", features = ["serde", "clock"] }
+uuid = { version = "1", features = ["v4"] }
+tempfile = "3"
+fs2 = "0.4"
+walkdir = "2"
+regex = "1"
+aes-gcm = "0.10"
+rand = "0.10"
+base64 = "0.22"
+zstd = "0.14"
+directories = "5"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

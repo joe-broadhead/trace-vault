@@ -1,0 +1,18 @@
+# bash completion for trace-vault (generated, deterministic)
+_trace_vault() {
+  local cur prev
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  local cmds="init config status discover ingest verify doctor conformance adapters rebuild search sessions session lineage repositories files usage context-pack export backup restore gc retention completions support-bundle encrypt-key delete tombstones"
+  if [[ ${COMP_CWORD} -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W "${cmds}" -- ${cur}) )
+    return 0
+  fi
+  case "${COMP_WORDS[1]}" in
+    ingest|discover) COMPREPLY=( $(compgen -W "--root --provider --json --vault" -- ${cur}) ) ;;
+    export|backup|restore) COMPREPLY=( $(compgen -W "--out --from --to --include-raw --json --vault" -- ${cur}) ) ;;
+    *) COMPREPLY=( $(compgen -W "--json --vault --help" -- ${cur}) ) ;;
+  esac
+}
+complete -F _trace_vault trace-vault
