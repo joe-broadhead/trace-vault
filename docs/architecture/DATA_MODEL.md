@@ -35,7 +35,7 @@
 
 ### Source coordinate conventions (for reconciliation)
 - JSONL: `byte:{start}-{end}:g{generation}` — ranges must be non-overlapping and contiguous per generation; cursor byte position must equal max end for that generation.
-- SQLite table HWM: `session|message|part|event|sessions|messages|acp_replay|subagent|session_v2|session_message:rowid:{n}` — cursor JSON high-water marks must equal max observed rowid per table. OpenCode's `opencode` adapter reads both the v1 tables and the v2 `session_v2`/`session_message` tables (written by `opencode2`) from the same file.
+- SQLite table HWM: `session|message|part|event|sessions|messages|acp_replay|subagent|session_v2|session_message:rowid:{n}` — cursor JSON high-water marks must equal max observed rowid per table. OpenCode's `opencode` adapter reads the v1 tables and the v2 `session_v2`/`session_message` tables from the same file. A harness-relay bot database may contain only the v2 tables. Extra columns are ignored.
 - repositories, repository_locations, file_effects
 - source_observation_manifests, blob_delete_outbox
 - search_docs, search_fts

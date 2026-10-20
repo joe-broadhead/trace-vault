@@ -44,7 +44,9 @@ Requires **Rust 1.85+** (see `rust-toolchain.toml`). The default vault is
 | Hermes | SQLite | Experimental (messages/sessions only) |
 | OpenClaw | SQLite + JSONL | Experimental |
 
-See the [support matrix](providers/SUPPORT_MATRIX.md) for the current provider set.
+See the [support matrix](providers/SUPPORT_MATRIX.md) for the current provider set
+and [harness parity](providers/HARNESS_PARITY.md) for what a harness-relay handoff
+can refresh.
 
 ## Architecture
 

@@ -12,6 +12,8 @@ fn home_dir() -> Option<PathBuf> {
 ///
 /// Used by `context-pack --refresh` to ingest **only the origin providers'**
 /// stores, so refreshing a `pi` origin never walks an unrelated 80 GB tree.
+/// OpenCode also includes each harness-relay bot's own OpenCode home, because
+/// those sessions are not under `~/.local/share/opencode`.
 pub fn provider_roots(provider: &str) -> Vec<PathBuf> {
     match home_dir() {
         Some(home) => provider_roots_in(&home, provider),
@@ -26,18 +28,95 @@ fn provider_roots_in(home: &Path, provider: &str) -> Vec<PathBuf> {
         "claude" | "claude-code" => &[".claude"],
         "codex" => &[".codex"],
         // Narrow to the session tree: a live ~/.grok can hold tens of GB of
-        // unrelated caches (e.g. startrace-engineering), and discovery walks
-        // the whole root.
+        // unrelated caches, and discovery walks the whole root.
         "grok" => &[".grok/sessions"],
         "hermes" => &[".hermes"],
         "opencode" | "opencode2" => &[".local/share/opencode"],
         "openclaw" => &[".openclaw"],
         _ => return Vec::new(),
     };
-    rel.iter()
+    let mut roots: Vec<PathBuf> = rel
+        .iter()
         .map(|c| home.join(c))
         .filter(|p| p.exists())
-        .collect()
+        .collect();
+    if provider == "opencode" || provider == "opencode2" {
+        for extra in harness_relay_opencode_roots(home) {
+            if !roots.contains(&extra) {
+                roots.push(extra);
+            }
+        }
+    }
+    roots
+}
+
+/// OpenCode data dirs for harness-relay bots under `home`.
+///
+/// Each `~/.harness-relay/bots/*.toml` may set `assistant_root`. The bot
+/// wrapper pins `HOME` to `<assistant_root>/.home`, and OpenCode then writes
+/// `<HOME>/.local/share/opencode`. A root is included only when that directory
+/// exists. The rest of the profile is not interpreted.
+fn harness_relay_opencode_roots(home: &Path) -> Vec<PathBuf> {
+    let bots = home.join(".harness-relay").join("bots");
+    let Ok(entries) = std::fs::read_dir(&bots) else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for assistant_root in assistant_roots_from_profile(&text) {
+            for rel in [".home/.local/share/opencode", ".local/share/opencode"] {
+                let candidate = assistant_root.join(rel);
+                if candidate.is_dir() && !roots.contains(&candidate) {
+                    roots.push(candidate);
+                }
+            }
+        }
+    }
+    roots.sort();
+    roots
+}
+
+/// `assistant_root` assignments in one bot profile. Comments are ignored.
+fn assistant_roots_from_profile(text: &str) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("assistant_root") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim();
+        let value = if let Some(quoted) = rest.strip_prefix('"') {
+            let Some(end) = quoted.find('"') else {
+                continue;
+            };
+            &quoted[..end]
+        } else if let Some(quoted) = rest.strip_prefix('\'') {
+            let Some(end) = quoted.find('\'') else {
+                continue;
+            };
+            &quoted[..end]
+        } else {
+            rest.split_whitespace().next().unwrap_or("")
+        };
+        if !value.is_empty() {
+            roots.push(PathBuf::from(value));
+        }
+    }
+    roots
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -148,6 +227,59 @@ mod tests {
         assert!(provider_roots_in(home.path(), "codex").is_empty());
         // Unknown providers are inert.
         assert!(provider_roots_in(home.path(), "not-a-provider").is_empty());
+    }
+
+    #[test]
+    fn opencode_refresh_includes_harness_relay_bot_homes() {
+        let home = tempfile::tempdir().unwrap();
+        let desktop = home.path().join(".local/share/opencode");
+        std::fs::create_dir_all(&desktop).unwrap();
+        let bot = home.path().join("agents/opencode");
+        let bot_store = bot.join(".home/.local/share/opencode");
+        std::fs::create_dir_all(&bot_store).unwrap();
+        let other = home.path().join("agents/other");
+        std::fs::create_dir_all(other.join(".local/share/opencode")).unwrap();
+        let missing = home.path().join("agents/absent");
+        let bots = home.path().join(".harness-relay/bots");
+        std::fs::create_dir_all(&bots).unwrap();
+        std::fs::write(
+            bots.join("opencode.toml"),
+            format!(
+                "agent = \"opencode\"\nassistant_root = \"{}\"\n",
+                bot.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            bots.join("other.toml"),
+            format!("assistant_root = '{}'\n", other.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            bots.join("absent.toml"),
+            format!(
+                "# assistant_root = \"/should/not/count\"\nassistant_root = \"{}\"\n",
+                missing.display()
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.path().join(".harness-relay/bots.retired")).unwrap();
+        std::fs::write(
+            home.path().join(".harness-relay/bots.retired/old.toml"),
+            "assistant_root = \"/retired/opencode\"\n",
+        )
+        .unwrap();
+
+        let roots = provider_roots_in(home.path(), "opencode");
+        assert!(roots.contains(&desktop), "{roots:?}");
+        assert!(roots.contains(&bot_store), "{roots:?}");
+        assert!(
+            roots.contains(&other.join(".local/share/opencode")),
+            "{roots:?}"
+        );
+        assert_eq!(roots.len(), 3, "{roots:?}");
+        assert_eq!(provider_roots_in(home.path(), "opencode2"), roots);
+        assert_eq!(provider_roots_in(home.path(), "pi"), Vec::<PathBuf>::new());
     }
 
     #[test]

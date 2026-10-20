@@ -69,8 +69,11 @@ without a daemon (the vault stays on-demand by design):
 
 - `context-pack --refresh` ingests the **origin providers'** default stores (plus
   anything the vault already tracks) immediately before building. Handing off a
-  `pi` origin touches only `~/.pi` — unrelated stores, which can be many GB, are
-  never walked. This is the flag `harness-relay` passes. It **ingests only**: a
+  `pi` origin touches only `~/.pi`. An `opencode` origin also includes each
+  harness-relay bot OpenCode directory named by `assistant_root` in
+  `~/.harness-relay/bots/*.toml`, when that directory exists. Unrelated stores,
+  which can be many GB, are never walked. This is the flag `harness-relay`
+  passes. It **ingests only**: a
   pack's turns, tools, and file effects all read canonical events, so building
   one never triggers the global derived rebuild (which scans every event).
   Derived projections such as `search` and `usage` are refreshed by `sync`,

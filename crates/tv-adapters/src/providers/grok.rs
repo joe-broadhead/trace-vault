@@ -54,12 +54,13 @@ impl Adapter for GrokAdapter {
         "0.2.0"
     }
     fn capabilities(&self) -> CapabilityManifest {
+        // No subagent parent is recorded. Tool rows are paired on call_id.
         CapabilityManifest::new(
             "grok",
             self.parser_version(),
             vec!["jsonl_file".into()],
             false,
-            true,
+            false,
             true,
             16 * 1024 * 1024,
             vec!["grok-events-v1".into(), "grok-chat-history-v1".into()],

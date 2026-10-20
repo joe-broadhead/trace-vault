@@ -14,3 +14,5 @@
 
 ## Semantics
 Legacy JSONL and current SQLite may coexist — both ingested with distinct source objects; no silent preference that drops either.
+
+`subagent_runs` are emitted as sessions and events. There is no paired tool row.

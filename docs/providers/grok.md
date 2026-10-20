@@ -15,6 +15,8 @@
 ## Notes
 Local session files are primary. Exported cloud traces may differ in schema; every parseable line is ingested with the `complete` state (the Grok adapter never emits `partial`).
 
+The capability manifest does not claim subagents. Tool call and result rows are paired when `call_id` is present.
+
 ## Usage / costs
 - Session identity: nested `params.sessionId` / `_meta.sessionId`, then session directory name, then `src:<source.id>` (never global `default`).
 - Token fields: camelCase `inputTokens` / `outputTokens` / `cachedReadTokens` / `reasoningTokens`; per-model under `modelUsage`.

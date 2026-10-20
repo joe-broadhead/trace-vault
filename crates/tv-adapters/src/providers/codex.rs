@@ -82,11 +82,12 @@ impl Adapter for CodexAdapter {
         "0.2.1"
     }
     fn capabilities(&self) -> CapabilityManifest {
+        // Session parent is always empty. The rollout model stays shallow.
         CapabilityManifest::new(
             "codex",
             self.parser_version(),
             vec!["jsonl_file".into()],
-            true,
+            false,
             false,
             true,
             32 * 1024 * 1024,

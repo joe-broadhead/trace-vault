@@ -19,4 +19,4 @@ Not a sole archive of native provider stores. See `docs/release/V1_SOLE_ARCHIVE_
 
 ## See also
 
-README.md, docs/providers/SUPPORT_MATRIX.md, docs/release/STATUS.md
+README.md, docs/providers/SUPPORT_MATRIX.md, docs/providers/HARNESS_PARITY.md, docs/release/STATUS.md

@@ -7,8 +7,11 @@ pub struct CapabilityManifest {
     pub provider: String,
     pub parser_version: String,
     pub source_kinds: Vec<String>,
+    /// Native parent or branch link recorded by this adapter.
     pub supports_branches: bool,
+    /// Subagent relationship emitted by this adapter.
     pub supports_subagents: bool,
+    /// Paired tool-call and tool-result rows emitted by this adapter.
     pub supports_tool_pairing: bool,
     pub supports_native_ids: bool,
     pub privacy_classes: Vec<String>,
