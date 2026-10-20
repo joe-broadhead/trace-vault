@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Experimental adapters for Goose (`goose`), Prime (`prime`), Pi Durable
+  (`pi-durable`), and dsh (`dsh`). Each has a synthetic fixture, a discovery
+  rule, and a `context-pack --refresh` root. Goose reads `sessions` and
+  `messages` only. Prime treats `parentId` as an event parent. Pi Durable uses
+  the sqlite file stem as the native session id and also refreshes each
+  harness-relay bot `assistant_root`. dsh reads uncompressed `session*.jsonl`
+  and skips zstd and gzip frames. `generic` stays unwired: an argv template has
+  no store. These four are not in the GA class.
 - `context-pack --refresh` for OpenCode also ingests each harness-relay bot
   store. A profile in `~/.harness-relay/bots/*.toml` contributes
   `<assistant_root>/.home/.local/share/opencode` and

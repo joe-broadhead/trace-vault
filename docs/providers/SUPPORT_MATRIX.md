@@ -13,6 +13,10 @@ every provider as production-supported.
 | Codex | `codex` | jsonl_file | codex-rollout-v1 | 0.2.1 | **Experimental** (shallow session model) |
 | Hermes | `hermes` | sqlite_db | hermes-state-v1:schema=* | 0.2.0 | **Experimental** (sessions/messages only; FTS never ingested) |
 | OpenClaw | `openclaw` | sqlite_db, jsonl_file | openclaw-sqlite-v1, openclaw-jsonl-v3 | 0.2.0 | **Experimental** |
+| Goose | `goose` | sqlite_db | goose-sessions-v1 | 0.2.0 | **Experimental** (sessions/messages only; recipe JSON is not read; `sub_agent` is not a parent link) |
+| Prime | `prime` | jsonl_file | prime-jsonl-v1 | 0.2.0 | **Experimental** (`parentId` is an event parent) |
+| Pi Durable | `pi-durable` | sqlite_db | pi-durable-sqlite-v1 | 0.2.0 | **Experimental** (file stem is the native id; separate from Pi) |
+| dsh | `dsh` | jsonl_file | dsh-session-jsonl-v3 | 0.2.0 | **Experimental** (uncompressed `session*.jsonl` only; zstd is skipped) |
 
 > StarTrace support was removed after v1.0.0. Historical release/audit docs that
 > mention it describe the code as it was then and are not rewritten.
@@ -35,6 +39,10 @@ every provider as production-supported.
 | OpenCode | `~/.local/share/opencode/opencode.db`, plus each harness-relay bot store at `<assistant_root>/.home/.local/share/opencode` or `<assistant_root>/.local/share/opencode` when `~/.harness-relay/bots/*.toml` sets `assistant_root` and that directory exists. See [Harness parity](HARNESS_PARITY.md). |
 | Hermes | `~/.hermes/state.db` |
 | OpenClaw | `~/.openclaw/**/*.sqlite`, `**/sessions/*.jsonl` |
+| Goose | `~/.local/share/goose/sessions/sessions.db` |
+| Prime | `~/.prime/agent/sessions/**/*.jsonl`, `~/.prime/agent/sessions-archive/**/*.jsonl` |
+| Pi Durable | `~/.harness-relay/pi-durable/sessions/*.sqlite`, plus `<assistant_root>/.harness-relay/pi-durable/sessions` when a harness-relay bot profile names that root and the directory exists |
+| dsh | `~/.dsh/storages/**/session*.jsonl` (compressed frames skipped) |
 
 ## Privacy notes
 

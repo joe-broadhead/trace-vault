@@ -13,7 +13,8 @@ fn home_dir() -> Option<PathBuf> {
 /// Used by `context-pack --refresh` to ingest **only the origin providers'**
 /// stores, so refreshing a `pi` origin never walks an unrelated 80 GB tree.
 /// OpenCode also includes each harness-relay bot's own OpenCode home, because
-/// those sessions are not under `~/.local/share/opencode`.
+/// those sessions are not under `~/.local/share/opencode`. Pi Durable sessions
+/// live under the turn's work directory, including each bot `assistant_root`.
 pub fn provider_roots(provider: &str) -> Vec<PathBuf> {
     match home_dir() {
         Some(home) => provider_roots_in(&home, provider),
@@ -33,6 +34,10 @@ fn provider_roots_in(home: &Path, provider: &str) -> Vec<PathBuf> {
         "hermes" => &[".hermes"],
         "opencode" | "opencode2" => &[".local/share/opencode"],
         "openclaw" => &[".openclaw"],
+        "goose" => &[".local/share/goose/sessions"],
+        "prime" => &[".prime/agent/sessions", ".prime/agent/sessions-archive"],
+        "dsh" => &[".dsh/storages"],
+        "pi-durable" => &[".harness-relay/pi-durable/sessions"],
         _ => return Vec::new(),
     };
     let mut roots: Vec<PathBuf> = rel
@@ -41,22 +46,51 @@ fn provider_roots_in(home: &Path, provider: &str) -> Vec<PathBuf> {
         .filter(|p| p.exists())
         .collect();
     if provider == "opencode" || provider == "opencode2" {
-        for extra in harness_relay_opencode_roots(home) {
-            if !roots.contains(&extra) {
-                roots.push(extra);
-            }
-        }
+        push_new(
+            &mut roots,
+            dirs_under(
+                &assistant_roots(home),
+                &[".home/.local/share/opencode", ".local/share/opencode"],
+            ),
+        );
+    }
+    if provider == "pi-durable" {
+        push_new(
+            &mut roots,
+            dirs_under(
+                &assistant_roots(home),
+                &[".harness-relay/pi-durable/sessions"],
+            ),
+        );
     }
     roots
 }
 
-/// OpenCode data dirs for harness-relay bots under `home`.
-///
-/// Each `~/.harness-relay/bots/*.toml` may set `assistant_root`. The bot
-/// wrapper pins `HOME` to `<assistant_root>/.home`, and OpenCode then writes
-/// `<HOME>/.local/share/opencode`. A root is included only when that directory
-/// exists. The rest of the profile is not interpreted.
-fn harness_relay_opencode_roots(home: &Path) -> Vec<PathBuf> {
+fn push_new(roots: &mut Vec<PathBuf>, extra: Vec<PathBuf>) {
+    for path in extra {
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+}
+
+/// Existing directories `base/rel` for each assistant root.
+fn dirs_under(bases: &[PathBuf], rels: &[&str]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for base in bases {
+        for rel in rels {
+            let candidate = base.join(rel);
+            if candidate.is_dir() && !roots.contains(&candidate) {
+                roots.push(candidate);
+            }
+        }
+    }
+    roots.sort();
+    roots
+}
+
+/// `assistant_root` values from `~/.harness-relay/bots/*.toml` only.
+fn assistant_roots(home: &Path) -> Vec<PathBuf> {
     let bots = home.join(".harness-relay").join("bots");
     let Ok(entries) = std::fs::read_dir(&bots) else {
         return Vec::new();
@@ -71,11 +105,8 @@ fn harness_relay_opencode_roots(home: &Path) -> Vec<PathBuf> {
             continue;
         };
         for assistant_root in assistant_roots_from_profile(&text) {
-            for rel in [".home/.local/share/opencode", ".local/share/opencode"] {
-                let candidate = assistant_root.join(rel);
-                if candidate.is_dir() && !roots.contains(&candidate) {
-                    roots.push(candidate);
-                }
+            if !roots.contains(&assistant_root) {
+                roots.push(assistant_root);
             }
         }
     }
@@ -280,6 +311,37 @@ mod tests {
         assert_eq!(roots.len(), 3, "{roots:?}");
         assert_eq!(provider_roots_in(home.path(), "opencode2"), roots);
         assert_eq!(provider_roots_in(home.path(), "pi"), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn refresh_roots_cover_goose_prime_dsh_and_pi_durable() {
+        let home = tempfile::tempdir().unwrap();
+        let goose = home.path().join(".local/share/goose/sessions");
+        let prime = home.path().join(".prime/agent/sessions");
+        let archive = home.path().join(".prime/agent/sessions-archive");
+        let dsh = home.path().join(".dsh/storages");
+        let bot = home.path().join("agents/opencode");
+        let bot_pi = bot.join(".harness-relay/pi-durable/sessions");
+        for dir in [&goose, &prime, &archive, &dsh, &bot_pi] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let bots = home.path().join(".harness-relay/bots");
+        std::fs::create_dir_all(&bots).unwrap();
+        std::fs::write(
+            bots.join("opencode.toml"),
+            format!("assistant_root = \"{}\"\n", bot.display()),
+        )
+        .unwrap();
+
+        assert_eq!(provider_roots_in(home.path(), "goose"), vec![goose]);
+        assert_eq!(
+            provider_roots_in(home.path(), "prime"),
+            vec![prime, archive]
+        );
+        assert_eq!(provider_roots_in(home.path(), "dsh"), vec![dsh]);
+        let pi = provider_roots_in(home.path(), "pi-durable");
+        assert!(pi.contains(&bot_pi), "{pi:?}");
+        assert_eq!(pi.len(), 1, "{pi:?}");
     }
 
     #[test]

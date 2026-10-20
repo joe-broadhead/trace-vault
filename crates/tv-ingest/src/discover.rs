@@ -99,7 +99,8 @@ fn classify_file(
         .replace('\\', "/")
         .to_ascii_lowercase();
     // Gzip JSONL is not yet streamed; do not claim support (audit re-P0-3).
-    if name.ends_with(".jsonl.gz") || name.ends_with(".jsonl.zst") {
+    if name.ends_with(".jsonl.gz") || name.ends_with(".jsonl.zst") || name.ends_with(".jsonl.zstd")
+    {
         return Some(DiscoveryResult {
             source: None,
             decision: DiscoveryDecision::Skipped,
@@ -117,6 +118,13 @@ fn classify_file(
             "codex"
         } else if path_l.contains("/.grok/") || path_l.contains("grok") {
             "grok"
+        } else if path_l.contains("/.prime/agent/sessions") || path_l.contains("/providers/prime/")
+        {
+            "prime"
+        } else if name.starts_with("session")
+            && (path_l.contains("/.dsh/") || path_l.contains("/providers/dsh/"))
+        {
+            "dsh"
         } else if path_l.contains("/.pi/") || path_l.contains("/pi/") {
             "pi"
         } else if path_l.contains("openclaw") {
@@ -130,7 +138,13 @@ fn classify_file(
     } else if name == "state.db" || path_l.contains("hermes") && name.ends_with(".db") {
         ("hermes", SourceKind::SqliteDb)
     } else if name.ends_with(".sqlite") || name.ends_with(".sqlite3") || name.ends_with(".db") {
-        let provider = if path_l.contains("openclaw") {
+        let provider = if path_l.contains("/pi-durable/sessions/")
+            || path_l.contains("/providers/pi-durable/")
+        {
+            "pi-durable"
+        } else if name == "sessions.db" && path_l.contains("/goose/") {
+            "goose"
+        } else if path_l.contains("openclaw") {
             "openclaw"
         } else if path_l.contains("opencode") {
             "opencode"
@@ -208,4 +222,71 @@ fn classify_file(
         decision: DiscoveryDecision::Included,
         reason: format!("matched {provider} source at {}", path.display()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::discover_sources;
+    use crate::config::IngestConfig;
+    use std::fs;
+    use tv_domain::source::DiscoveryDecision;
+
+    #[test]
+    fn classifies_goose_prime_dsh_and_pi_durable() {
+        let root = tempfile::tempdir().unwrap();
+        let files = [
+            (
+                ".prime/agent/sessions/sess.jsonl",
+                "prime",
+                DiscoveryDecision::Included,
+            ),
+            (
+                ".dsh/storages/sess-1/session.v3.jsonl",
+                "dsh",
+                DiscoveryDecision::Included,
+            ),
+            (
+                ".local/share/goose/sessions/sessions.db",
+                "goose",
+                DiscoveryDecision::Included,
+            ),
+            (
+                "work/.harness-relay/pi-durable/sessions/hr-1.sqlite",
+                "pi-durable",
+                DiscoveryDecision::Included,
+            ),
+        ];
+        for (rel, _, _) in &files {
+            let path = root.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"\n").unwrap();
+        }
+        let zstd = root
+            .path()
+            .join(".dsh/storages/sess-1/session.v3.jsonl.zstd");
+        fs::write(&zstd, b"frame").unwrap();
+
+        let cfg = IngestConfig {
+            roots: vec![root.path().to_path_buf()],
+            ..IngestConfig::default()
+        };
+        let report = discover_sources(&cfg);
+        let provider = |rel: &str| {
+            report
+                .results
+                .iter()
+                .find(|r| r.source.as_ref().is_some_and(|s| s.path.ends_with(rel)))
+                .map(|r| r.source.as_ref().unwrap().provider.as_str())
+        };
+        assert_eq!(provider("sess.jsonl"), Some("prime"));
+        assert_eq!(provider("session.v3.jsonl"), Some("dsh"));
+        assert_eq!(provider("sessions.db"), Some("goose"));
+        assert_eq!(provider("hr-1.sqlite"), Some("pi-durable"));
+        let skipped = report.results.iter().any(|r| {
+            r.decision == DiscoveryDecision::Skipped
+                && r.reason.contains("compressed jsonl")
+                && r.source.is_none()
+        });
+        assert!(skipped, "{:?}", report.results);
+    }
 }

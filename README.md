@@ -51,9 +51,9 @@ trace-vault is a **private CLI and Rust library** for agent work traces:
    `restore`, and provenance-aware `delete`.
 
 It is the **evidence plane**, not a harness: agent work is fragmented across Pi,
-OpenCode, Grok, Claude Code, Codex, Hermes, and OpenClaw, and each keeps partial
-history. trace-vault unifies that evidence **without becoming the source of truth**
-for any native tool.
+OpenCode, Grok, Claude Code, Codex, Hermes, OpenClaw, Goose, Prime, Pi Durable,
+and dsh, and each keeps partial history. trace-vault unifies that evidence
+**without becoming the source of truth** for any native tool.
 
 | It is | It is not |
 |-------|-----------|
@@ -71,7 +71,9 @@ for any native tool.
 ## Highlights
 
 - **One vault, many harnesses** — unify Pi, Claude Code, Grok, OpenCode, Codex,
-  Hermes, and OpenClaw traces without becoming the source of truth for any of them.
+  Hermes, OpenClaw, Goose, Prime, Pi Durable, and dsh traces without becoming
+  the source of truth for any of them. A generic argv harness has no store of
+  its own.
 - **Evidence, not inference** — seal what was observed with hashes and
   coordinates, then rebuild search, turns, and lineage on demand.
 - **Local and private** — owner-only filesystem modes, no network calls, and
@@ -122,6 +124,10 @@ Prefer a packaged build (checksums + SBOM) by running
 | Codex | rollout JSONL | Experimental (shallow session model) |
 | Hermes | SQLite | Experimental (messages/sessions only) |
 | OpenClaw | SQLite + JSONL | Experimental |
+| Goose | SQLite | Experimental (sessions and messages only) |
+| Prime | JSONL | Experimental |
+| Pi Durable | SQLite | Experimental (separate from Pi) |
+| dsh | JSONL | Experimental (uncompressed session logs only) |
 
 Full capability rows, fingerprints, parser versions, and class definitions live in
 the [support matrix](docs/providers/SUPPORT_MATRIX.md). What harness-relay can

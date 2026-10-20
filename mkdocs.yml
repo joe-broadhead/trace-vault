@@ -108,6 +108,10 @@ nav:
       - Codex: providers/codex.md
       - Hermes: providers/hermes.md
       - OpenClaw: providers/openclaw.md
+      - Goose: providers/goose.md
+      - Prime: providers/prime.md
+      - Pi Durable: providers/pi-durable.md
+      - dsh: providers/dsh.md
       - Adapter authoring: providers/ADAPTER_AUTHORING.md
   - Architecture:
       - Layers: architecture/LAYERS.md

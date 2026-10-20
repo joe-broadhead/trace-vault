@@ -29,11 +29,11 @@ this machine on 2026-10-20.
 | `opencode2` | `opencode` | GA | Same as `opencode` | harness-relay still maps this removed selector onto `opencode`. The store family is the same. |
 | `hermes` | `hermes` | Experimental | `~/.hermes` | Sessions and messages only. `parent_session_id` is the session parent. Tool fields stay on the message payload. FTS is never ingested. |
 | `openclaw` | `openclaw` | Experimental | `~/.openclaw` | SQLite and JSONL. `subagent_runs` are emitted. No paired tool row. |
-| `prime` | — | No | — | — |
-| `goose` | — | No | — | — |
-| `pi-durable` | — | No | — | Separate from the `pi` adapter. |
-| `generic` | — | No | — | — |
-| `dsh` | — | No | — | Factory-dispatched in harness-relay. Not a catalog row there, and not a provider here. |
+| `prime` | `prime` | Experimental | `~/.prime/agent/sessions`, `~/.prime/agent/sessions-archive` | JSONL. The session id is the `session` line, otherwise the file stem. `parentId` is the previous event. Paired tools. `rlmDepth` is not a child session. Logs and auth under `~/.prime` are not walked. |
+| `goose` | `goose` | Experimental | `~/.local/share/goose/sessions` | `sessions` and `messages` only. Recipe and extension columns are not read. `session_type` stays on the payload. A `sub_agent` row has no parent link. Paired tools. |
+| `pi-durable` | `pi-durable` | Experimental | `~/.harness-relay/pi-durable/sessions` when present, plus each bot directory below | Separate from `pi`. The file stem is the native id. The root conversation uses that stem. A child conversation keeps its own id and points at the parent. Paired tools. |
+| `dsh` | `dsh` | Experimental | `~/.dsh/storages` | Raw `session*.jsonl`. The session id is the parent directory name. Paired tools. Compressed `.jsonl.zstd`, `.jsonl.zst`, and `.jsonl.gz` are skipped. |
+| `generic` | — | No | — | No native store. An argv template has nothing to parse. If that template launches a CLI above, that CLI's provider applies. |
 
 A missing directory is skipped. Unknown provider names produce no roots.
 
@@ -84,16 +84,30 @@ It does not pass `--refresh-root`. `--include-file-effects` stays at the CLI
 default, which is on. If an older binary rejects `--refresh`, harness-relay
 retries the same call without that flag.
 
-Provider map: `pi` → `pi`, `claude` → `claude-code`, `codex` → `codex`,
-`grok` → `grok`, `opencode` and `opencode2` → `opencode`, `hermes` → `hermes`,
-`openclaw` → `openclaw`. `prime`, `generic_cli`, `goose`, `pi-durable`, and
-`dsh` are not mapped.
+The gateway map is owned by harness-relay. The map this page was written
+against sends `pi`, `claude` as `claude-code`, `codex`, `grok`, `opencode`,
+`opencode2` as `opencode`, `hermes`, and `openclaw`. It does not send `prime`,
+`goose`, `pi-durable`, `dsh`, or `generic_cli`. Those four providers exist in
+this tree. A pack from that gateway build does not request them until the map
+names them.
 
-## Left without an adapter
+## Still without an adapter
 
-`goose`, `pi-durable`, `dsh`, `prime`, and `generic` stay unwired. This tree
-has no store contract and no synthetic fixture for them. The GA class does not
-cover that absence.
+`generic` has no on-disk session format. There is no parser for an argv
+template. The GA class was not re-qualified on 2026-10-20. Goose, Prime,
+Pi Durable, and dsh are fixture-backed and stay Experimental.
+
+## Pi Durable bot homes
+
+harness-relay writes Pi Durable sessions under the turn work directory at
+`<work>/.harness-relay/pi-durable/sessions/<id>.sqlite`.
+
+`context-pack --refresh` for `pi-durable` therefore includes:
+
+- `~/.harness-relay/pi-durable/sessions` when that directory exists
+- `<assistant_root>/.harness-relay/pi-durable/sessions` when that directory exists
+
+`assistant_root` is read the same way as the OpenCode bot homes above.
 
 ## Capability flags
 
@@ -109,3 +123,7 @@ derivation is not a native flag. See [adapter authoring](ADAPTER_AUTHORING.md).
 | `opencode` | yes | yes | no |
 | `hermes` | yes | no | no |
 | `openclaw` | yes | yes | no |
+| `goose` | no | no | yes |
+| `prime` | yes | no | yes |
+| `pi-durable` | yes | yes | yes |
+| `dsh` | no | no | yes |
