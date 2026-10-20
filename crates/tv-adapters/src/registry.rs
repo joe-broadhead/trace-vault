@@ -1,6 +1,6 @@
 use crate::providers::{
-    ClaudeCodeAdapter, CodexAdapter, GrokAdapter, HermesAdapter, OpenClawAdapter, OpenCodeAdapter,
-    PiAdapter,
+    ClaudeCodeAdapter, CodexAdapter, DshAdapter, GooseAdapter, GrokAdapter, HermesAdapter,
+    OpenClawAdapter, OpenCodeAdapter, PiAdapter, PiDurableAdapter, PrimeAdapter,
 };
 use crate::reference::{ReferenceJsonlAdapter, ReferenceSqliteAdapter};
 use crate::sdk::Adapter;
@@ -20,6 +20,10 @@ fn build() -> HashMap<String, Box<dyn Adapter>> {
     m.insert("opencode".into(), Box::new(OpenCodeAdapter));
     m.insert("hermes".into(), Box::new(HermesAdapter));
     m.insert("openclaw".into(), Box::new(OpenClawAdapter));
+    m.insert("goose".into(), Box::new(GooseAdapter));
+    m.insert("prime".into(), Box::new(PrimeAdapter));
+    m.insert("pi-durable".into(), Box::new(PiDurableAdapter));
+    m.insert("dsh".into(), Box::new(DshAdapter));
     m
 }
 
@@ -73,5 +77,9 @@ mod tests {
         assert_eq!(flag("opencode"), (true, true, false));
         assert_eq!(flag("hermes"), (true, false, false));
         assert_eq!(flag("openclaw"), (true, true, false));
+        assert_eq!(flag("goose"), (false, false, true));
+        assert_eq!(flag("prime"), (true, false, true));
+        assert_eq!(flag("pi-durable"), (true, false, true));
+        assert_eq!(flag("dsh"), (false, false, true));
     }
 }

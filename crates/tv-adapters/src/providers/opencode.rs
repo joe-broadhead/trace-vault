@@ -17,7 +17,7 @@ impl Adapter for OpenCodeAdapter {
         "opencode"
     }
     fn parser_version(&self) -> &str {
-        "0.2.0"
+        "0.2.1"
     }
     fn capabilities(&self) -> CapabilityManifest {
         CapabilityManifest::new(
@@ -440,12 +440,17 @@ impl Adapter for OpenCodeAdapter {
                     self.parser_version(),
                 );
                 let sid = session_id(&ctx.installation_id, "opencode", &id);
+                let parent = payload
+                    .get("parent_id")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|p| session_id(&ctx.installation_id, "opencode", p));
                 ems.push(emit_session(
                     &raw_id,
                     "opencode",
                     &sid,
                     Some(id),
-                    None,
+                    parent,
                     json!({ "schema": "opencode-v2" }),
                 ));
                 apply_handoff_to_emissions(&payload, &mut ems);

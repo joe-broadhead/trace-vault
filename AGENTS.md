@@ -78,7 +78,7 @@ A `justfile` provides the same targets; `make ci` runs the core gate.
 2. Register it in `registry.rs` and re-export from `lib.rs` + `providers/mod.rs`.
 3. Add discovery rules in `crates/tv-ingest/src/discover.rs`.
 4. Add a synthetic fixture under `fixtures/providers/<name>/` and a conformance case.
-5. Update `docs/providers/SUPPORT_MATRIX.md` with an honest GA/experimental class.
+5. Update `docs/providers/SUPPORT_MATRIX.md` with an honest class: GA, Supported, or no adapter. Do not call a provider GA without the frozen dogfood evidence.
 
 ## Security and privacy
 

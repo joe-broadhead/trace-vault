@@ -2,8 +2,8 @@
 
 ## Scope
 - Local single-user CLI on **macOS** and **Linux** (primary).
-- **GA** providers per `docs/providers/SUPPORT_MATRIX.md` (Pi, Claude Code, Grok, OpenCode).
-- Experimental providers are best-effort only.
+- **GA** providers per `docs/providers/SUPPORT_MATRIX.md` (Pi, Claude Code, Grok, OpenCode). That class is the v1.0.0 dogfood freeze and was not re-qualified on 2026-10-20.
+- **Supported** providers (Codex, Hermes, OpenClaw, Goose, Prime, Pi Durable, dsh) have a production contract: fixture conformance, a named schema check, and the limits on their provider page. Supported is not GA. OpenClaw had no session store to check on 2026-10-20.
 
 ## Not supported
 - Hosted multi-tenant deployments

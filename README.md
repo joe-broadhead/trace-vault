@@ -51,9 +51,9 @@ trace-vault is a **private CLI and Rust library** for agent work traces:
    `restore`, and provenance-aware `delete`.
 
 It is the **evidence plane**, not a harness: agent work is fragmented across Pi,
-OpenCode, Grok, Claude Code, Codex, Hermes, and OpenClaw, and each keeps partial
-history. trace-vault unifies that evidence **without becoming the source of truth**
-for any native tool.
+OpenCode, Grok, Claude Code, Codex, Hermes, OpenClaw, Goose, Prime, Pi Durable,
+and dsh, and each keeps partial history. trace-vault unifies that evidence
+**without becoming the source of truth** for any native tool.
 
 | It is | It is not |
 |-------|-----------|
@@ -71,7 +71,9 @@ for any native tool.
 ## Highlights
 
 - **One vault, many harnesses** — unify Pi, Claude Code, Grok, OpenCode, Codex,
-  Hermes, and OpenClaw traces without becoming the source of truth for any of them.
+  Hermes, OpenClaw, Goose, Prime, Pi Durable, and dsh traces without becoming
+  the source of truth for any of them. A generic argv harness has no store of
+  its own.
 - **Evidence, not inference** — seal what was observed with hashes and
   coordinates, then rebuild search, turns, and lineage on demand.
 - **Local and private** — owner-only filesystem modes, no network calls, and
@@ -119,9 +121,13 @@ Prefer a packaged build (checksums + SBOM) by running
 | Claude Code | JSONL | **GA** |
 | Grok | events JSONL | **GA** (usage ticks provisional) |
 | OpenCode | SQLite (v1 tables and OpenCode 2 `session_v2` / `session_message`, including a v2-only bot database) | **GA** |
-| Codex | rollout JSONL | Experimental (shallow session model) |
-| Hermes | SQLite | Experimental (messages/sessions only) |
-| OpenClaw | SQLite + JSONL | Experimental |
+| Codex | rollout JSONL | **Supported** (shallow session model) |
+| Hermes | SQLite | **Supported** (messages and sessions only) |
+| OpenClaw | SQLite + JSONL | **Supported** (no live store on 2026-10-20) |
+| Goose | SQLite | **Supported** (sessions and messages only) |
+| Prime | JSONL | **Supported** |
+| Pi Durable | SQLite | **Supported** (separate from Pi) |
+| dsh | JSONL | **Supported** (highest generation, including checksummed `.jsonl.zstd`) |
 
 Full capability rows, fingerprints, parser versions, and class definitions live in
 the [support matrix](docs/providers/SUPPORT_MATRIX.md). What harness-relay can

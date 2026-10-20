@@ -1009,9 +1009,11 @@ dependencies = [
 name = "tv-adapters"
 version = "1.0.0"
 dependencies = [
+ "chrono",
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.20",
  "tv-domain",
 ]
@@ -1058,6 +1060,7 @@ dependencies = [
  "tv-store",
  "uuid",
  "walkdir",
+ "zstd",
 ]
 
 [[package]]

@@ -1,8 +1,8 @@
 //! Shared black-box adapter conformance suite.
 
 use crate::providers::{
-    ClaudeCodeAdapter, CodexAdapter, GrokAdapter, HermesAdapter, OpenClawAdapter, OpenCodeAdapter,
-    PiAdapter,
+    ClaudeCodeAdapter, CodexAdapter, DshAdapter, GooseAdapter, GrokAdapter, HermesAdapter,
+    OpenClawAdapter, OpenCodeAdapter, PiAdapter, PiDurableAdapter, PrimeAdapter,
 };
 use crate::reference::ReferenceJsonlAdapter;
 use crate::registry;
@@ -49,6 +49,14 @@ pub fn run_all_suites() -> MultiConformanceReport {
         run_sqlite_fixture_suite(&OpenCodeAdapter, "opencode", "opencode/opencode.db"),
         run_sqlite_fixture_suite(&HermesAdapter, "hermes", "hermes/state.db"),
         run_sqlite_fixture_suite(&OpenClawAdapter, "openclaw", "openclaw/openclaw.sqlite"),
+        run_jsonl_adapter_suite(&PrimeAdapter, "prime"),
+        run_jsonl_adapter_suite(&DshAdapter, "dsh"),
+        run_sqlite_fixture_suite(&GooseAdapter, "goose", "goose/sessions.db"),
+        run_sqlite_fixture_suite(
+            &PiDurableAdapter,
+            "pi-durable",
+            "pi-durable/hr-fixture.sqlite",
+        ),
     ];
     // registry smoke
     let mut cases = vec![];
@@ -60,6 +68,10 @@ pub fn run_all_suites() -> MultiConformanceReport {
         "opencode",
         "hermes",
         "openclaw",
+        "goose",
+        "prime",
+        "pi-durable",
+        "dsh",
     ] {
         cases.push(CaseResult {
             name: format!("registry_has_{name}"),
@@ -117,6 +129,12 @@ fn run_jsonl_adapter_suite(adapter: &dyn Adapter, label: &str) -> ConformanceRep
         }
         "grok" => {
             br#"{"type":"message","id":"g1","session_id":"s1","role":"user","content":"hi","timestamp":"2026-07-01T00:00:00Z"}"#.to_vec()
+        }
+        "prime" => {
+            br#"{"type":"session","id":"s1","timestamp":"2026-10-20T00:00:00Z"}"#.to_vec()
+        }
+        "dsh" => {
+            br#"{"type":"user/message","seq":1,"time":1710000000000,"data":{"message":{"role":"user","content":"hi"}}}"#.to_vec()
         }
         _ => {
             br#"{"type":"message","id":"a1","session_id":"s1","sessionId":"s1","uuid":"u1","role":"user","content":"hi"}"#.to_vec()

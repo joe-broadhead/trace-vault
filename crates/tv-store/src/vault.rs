@@ -745,13 +745,10 @@ impl Vault {
                            metadata_json=CASE
                              WHEN sessions.metadata_json LIKE '%\"tombstoned\":true%'
                                THEN sessions.metadata_json
-                             WHEN json_extract(excluded.metadata_json,'$.logical_session_id') IS NULL
-                                  AND json_extract(sessions.metadata_json,'$.logical_session_id') IS NOT NULL
-                               THEN json_set(
-                                      excluded.metadata_json,
-                                      '$.logical_session_id',
-                                      json_extract(sessions.metadata_json,'$.logical_session_id'))
-                             ELSE excluded.metadata_json END,
+                             ELSE json_patch(
+                                    COALESCE(sessions.metadata_json, '{}'),
+                                    excluded.metadata_json)
+                           END,
                            -- Always rebind to the observation that supplied latest state
                            -- (audit re-P0-4); prior raw kept via occurrences.
                            raw_record_id=excluded.raw_record_id",

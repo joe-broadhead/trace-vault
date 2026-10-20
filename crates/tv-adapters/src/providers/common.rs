@@ -51,6 +51,13 @@ pub fn rowid_coord(table: &str, rowid: i64, generation: u64) -> String {
     format!("{table}:rowid:{rowid}:g{g}")
 }
 
+/// Unix seconds as RFC3339 UTC. A value `chrono` cannot represent stays decimal.
+pub fn unix_time_string(seconds: i64) -> String {
+    chrono::DateTime::from_timestamp(seconds, 0)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| seconds.to_string())
+}
+
 /// Session IDs are installation-scoped so the same native id on two machines does not collide.
 pub fn session_id(installation_id: &str, provider: &str, native: &str) -> String {
     DeterministicId::from_parts("sess", &[installation_id, provider, native]).into_string()
