@@ -15,3 +15,6 @@ dist/
 .venv/
 __pycache__/
 release-assets/
+
+# Local measurement record (host-specific). expected_s in test-segments.toml is the reviewed number.
+test-segments.lock.json

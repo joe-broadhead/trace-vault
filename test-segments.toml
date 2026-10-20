@@ -1,0 +1,233 @@
+# Test segmentation contract for trace-vault.
+# See AGENTS.md ("Tests"). Run: scripts/test.sh --list / --full / --verify.
+
+[meta]
+reference_host = "macos-arm64"
+universe = ["cargo", "nextest", "list", "--workspace", "--all-features", "--all-targets", "--locked", "--message-format", "json"]
+
+# ---------------------------------------------------------------------------
+# Test segments: one per workspace crate. The five crates partition the
+# workspace, so no test can appear in two segments. tv-cli has no tests; its
+# segment still compiles the binary under --all-targets.
+# ---------------------------------------------------------------------------
+
+[[segment]]
+id = "domain"
+title = "tv-domain unit + contract tests"
+kind = "test"
+run = ["cargo", "nextest", "run", "-p", "tv-domain", "--all-targets", "--locked"]
+list = ["cargo", "nextest", "list", "-p", "tv-domain", "--all-targets", "--locked", "--message-format", "json"]
+expected_s = 1
+tests = 16
+default = true
+requires = ["toolchain:1.93.0"]
+ci = "test"
+notes = "Measured 0.06s of test execution after a warm build (nextest summary)."
+
+[[segment]]
+id = "adapters"
+title = "tv-adapters unit tests"
+kind = "test"
+run = ["cargo", "nextest", "run", "-p", "tv-adapters", "--all-targets", "--locked"]
+list = ["cargo", "nextest", "list", "-p", "tv-adapters", "--all-targets", "--locked", "--message-format", "json"]
+expected_s = 1
+tests = 2
+default = true
+requires = ["toolchain:1.93.0"]
+ci = "test"
+notes = "Measured 0.02s of test execution after a warm build (nextest summary)."
+
+[[segment]]
+id = "ingest"
+title = "tv-ingest integration tests"
+kind = "test"
+run = ["cargo", "nextest", "run", "-p", "tv-ingest", "--all-targets", "--locked"]
+list = ["cargo", "nextest", "list", "-p", "tv-ingest", "--all-targets", "--locked", "--message-format", "json"]
+expected_s = 1
+tests = 27
+default = true
+requires = ["toolchain:1.93.0"]
+ci = "test"
+notes = "Measured 0.23s of test execution after a warm build (nextest summary). Reads committed fixtures/providers."
+
+[[segment]]
+id = "store"
+title = "tv-store unit, fault, property, and scale tests"
+kind = "test"
+run = ["cargo", "nextest", "run", "-p", "tv-store", "--all-targets", "--locked"]
+list = ["cargo", "nextest", "list", "-p", "tv-store", "--all-targets", "--locked", "--message-format", "json"]
+expected_s = 1
+tests = 59
+default = true
+requires = ["toolchain:1.93.0"]
+ci = "test"
+notes = "Measured 0.88s of test execution after a warm build (nextest summary); includes the 2k-record scale budget test."
+
+[[segment]]
+id = "cli"
+title = "tv-cli build (no tests)"
+kind = "test"
+run = ["cargo", "nextest", "run", "-p", "tv-cli", "--all-targets", "--locked", "--no-tests=pass"]
+list = ["cargo", "nextest", "list", "-p", "tv-cli", "--all-targets", "--locked", "--message-format", "json"]
+expected_s = 1
+tests = 0
+default = true
+requires = ["toolchain:1.93.0"]
+ci = "test"
+notes = "tv-cli declares no #[test]; this segment compiles the trace-vault binary and is empty in --verify."
+
+# ---------------------------------------------------------------------------
+# Static gates already run by the repository (Makefile / justfile / CI).
+# ---------------------------------------------------------------------------
+
+[[segment]]
+id = "fmt"
+title = "rustfmt check"
+kind = "static"
+run = ["cargo", "fmt", "--all", "--", "--check"]
+expected_s = 1
+default = true
+requires = ["toolchain:1.93.0"]
+ci = "test"
+notes = "Unmeasured estimate; fast check."
+
+[[segment]]
+id = "clippy"
+title = "clippy (workspace, all targets, -D warnings)"
+kind = "static"
+run = ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]
+expected_s = 30
+default = true
+requires = ["toolchain:1.93.0"]
+ci = "test"
+notes = "Unmeasured estimate; dominant cost is compiling all targets."
+
+[[segment]]
+id = "version-check"
+title = "VERSION / Cargo.toml / CHANGELOG sync"
+kind = "static"
+run = ["./scripts/version_check.sh"]
+expected_s = 1
+default = false
+ci = "test"
+notes = "Unmeasured estimate; pure text checks."
+
+[[segment]]
+id = "action-pins"
+title = "GitHub Action pin policy"
+kind = "static"
+run = ["./scripts/check_action_pins.sh"]
+expected_s = 1
+default = false
+ci = "test"
+notes = "Unmeasured estimate; pure text checks."
+
+[[segment]]
+id = "deps"
+title = "dependency boundary check"
+kind = "static"
+run = ["./scripts/check_deps.sh"]
+expected_s = 3
+default = false
+requires = ["toolchain:1.93.0"]
+ci = "test"
+notes = "Unmeasured estimate; uses cargo metadata."
+
+[[segment]]
+id = "conformance"
+title = "provider conformance over committed fixtures"
+kind = "static"
+run = ["cargo", "run", "--locked", "-p", "tv-cli", "--", "conformance"]
+expected_s = 5
+default = false
+requires = ["toolchain:1.93.0"]
+ci = "test"
+notes = "Unmeasured estimate; no network, reads fixtures/providers."
+
+# ---------------------------------------------------------------------------
+# Nightly / qualification scripts. Not run by --full. Estimates are honest
+# guesses, not measurements; the lock file is the record once they are run.
+# ---------------------------------------------------------------------------
+
+[[segment]]
+id = "soak"
+title = "accelerated ingest soak (50 cycles)"
+kind = "static"
+run = ["./scripts/soak.sh"]
+expected_s = 600
+nightly = true
+notes = "Unmeasured. Builds tv-cli and runs SOAK_CYCLES=50 ingest cycles."
+
+[[segment]]
+id = "dogfood"
+title = "dogfood qualification"
+kind = "static"
+run = ["./scripts/dogfood-qualify.sh"]
+expected_s = 180
+nightly = true
+notes = "Unmeasured. Writes a report; may inspect local agent homes, so not for every run."
+
+[[segment]]
+id = "fault-kill"
+title = "process-kill fault harness"
+kind = "static"
+run = ["./scripts/fault-kill-harness.sh"]
+expected_s = 180
+nightly = true
+notes = "Unmeasured. Kills processes mid-commit; needs a built release binary."
+
+[[segment]]
+id = "regression-jsonl"
+title = "JSONL rewrite quarantine regression"
+kind = "static"
+run = ["./scripts/regression-jsonl-rewrite.sh"]
+expected_s = 120
+nightly = true
+notes = "Unmeasured. CI runs it against target/release/trace-vault."
+
+[[segment]]
+id = "fixture-accounting"
+title = "fixture accounting"
+kind = "static"
+run = ["./scripts/fixture-accounting.sh"]
+expected_s = 60
+nightly = true
+notes = "Unmeasured. CI runs it against target/release/trace-vault."
+
+[[segment]]
+id = "rc-drills"
+title = "RC backup/restore/reingest drills"
+kind = "static"
+run = ["./scripts/rc-drills.sh"]
+expected_s = 300
+nightly = true
+notes = "Unmeasured. Caller requested this stay nightly; it builds/uses the CLI and temp vaults."
+
+[[segment]]
+id = "clean-install-smoke"
+title = "clean-install smoke from a release archive"
+kind = "static"
+run = ["./scripts/clean-install-smoke.sh", "dist/trace-vault-1.0.0-aarch64-apple-darwin.tar.gz"]
+expected_s = 120
+nightly = true
+requires = ["artifacts:TV_RELEASE_ARCHIVE"]
+notes = "Unmeasured. Requires the archive produced by release-candidate.sh; update the argv path for other hosts/VERSIONs."
+
+[[segment]]
+id = "encrypted-backup-drill"
+title = "encrypted backup drill"
+kind = "static"
+run = ["./scripts/encrypted-backup-drill.sh"]
+expected_s = 120
+nightly = true
+notes = "Unmeasured. CI runs it against target/release/trace-vault."
+
+[[segment]]
+id = "dual-build"
+title = "dual release build comparison"
+kind = "static"
+run = ["./scripts/dual-build-compare.sh"]
+expected_s = 600
+nightly = true
+requires = ["toolchain:1.93.0"]
+notes = "Unmeasured. Builds two release binaries and compares them."

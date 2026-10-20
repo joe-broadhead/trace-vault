@@ -93,3 +93,19 @@ A `justfile` provides the same targets; `make ci` runs the core gate.
 - `mkdocs build --strict` green if `docs/` changed.
 - Docs updated in the same change as behavior.
 - Claims stay within [`docs/architecture/CLAIM_MATRIX.md`](https://github.com/joe-broadhead/trace-vault/blob/master/docs/architecture/CLAIM_MATRIX.md).
+
+## Tests
+
+The test surface is declared in `test-segments.toml`; the entrypoint is
+`scripts/test.sh`. There is no other test command.
+
+- List segments: `scripts/test.sh --list` (add `--json` for agents).
+- Run the default set: `scripts/test.sh`; run every non-nightly segment:
+  `scripts/test.sh --full`; run a subset: `--segment <id>`.
+- Prove every test belongs to exactly one segment: `scripts/test.sh --verify`.
+- Rust test segments use `cargo nextest` per crate. `--all-features` is a no-op
+  today (no crate declares features) and no test is `#[ignore]`d.
+- Qualification scripts (`soak`, `rc-drills`, `clean-install-smoke`, ...) are
+  declared with `nightly = true` and run only when `--nightly` is passed.
+- Never invoke `cargo test` directly or add an unlisted test command; add a
+  segment instead.
