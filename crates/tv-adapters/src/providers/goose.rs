@@ -7,7 +7,7 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     apply_handoff_to_emissions, emit_event, emit_session, emit_tool, event_id, open_ro,
-    raw_envelope, rowid_coord, session_id, table_exists, tool_id,
+    raw_envelope, rowid_coord, session_id, table_exists, tool_id, unix_time_string,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use rusqlite::types::ValueRef;
@@ -24,7 +24,7 @@ impl Adapter for GooseAdapter {
         "goose"
     }
     fn parser_version(&self) -> &str {
-        "0.2.0"
+        "0.2.1"
     }
     fn capabilities(&self) -> CapabilityManifest {
         CapabilityManifest::new(
@@ -197,8 +197,8 @@ impl Adapter for GooseAdapter {
                             &sid,
                             Some(rowid),
                             "message",
-                            &role,
-                            created.map(|n| n.to_string()),
+                            role.as_str(),
+                            created.map(unix_time_string),
                             hash,
                             payload.clone(),
                             None,
@@ -210,13 +210,16 @@ impl Adapter for GooseAdapter {
                             if kind == "toolRequest" || kind == "toolResponse" {
                                 let cid = item.get("id").and_then(|x| x.as_str()).unwrap_or("call");
                                 let name = item
-                                    .pointer("/toolCall/name")
+                                    .pointer("/toolCall/value/name")
+                                    .or_else(|| item.pointer("/toolCall/name"))
                                     .and_then(|x| x.as_str())
                                     .map(|s| s.to_string());
                                 let status = if kind == "toolRequest" {
                                     "called"
                                 } else {
-                                    "result"
+                                    item.pointer("/toolResult/status")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("result")
                                 };
                                 let (call_event, result_event) = if kind == "toolRequest" {
                                     (Some(eid.clone()), None)

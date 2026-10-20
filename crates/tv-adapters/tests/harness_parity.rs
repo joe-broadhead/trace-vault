@@ -54,7 +54,7 @@ fn goose_pairs_tool_request_and_response() {
             .any(|(s, n)| s == "called" && n.as_deref() == Some("read")),
         "{got:?}"
     );
-    assert!(got.iter().any(|(s, _)| s == "result"), "{got:?}");
+    assert!(got.iter().any(|(s, _)| s == "success"), "{got:?}");
 }
 
 #[test]
@@ -84,7 +84,7 @@ fn prime_pairs_tool_call_and_result() {
     );
     assert!(
         got.iter()
-            .any(|(s, n)| s == "result" && n.as_deref() == Some("read")),
+            .any(|(s, n)| s == "ok" && n.as_deref() == Some("read")),
         "{got:?}"
     );
 }
@@ -137,7 +137,7 @@ fn pi_durable_root_uses_the_file_stem_and_child_points_at_it() {
         .read_sqlite_batch(&ctx, &SourceCursor::start(), 20)
         .unwrap();
     let root = session_id("inst", "pi-durable", "hr-fixture");
-    let child = session_id("inst", "pi-durable", "conv-child");
+    let child = session_id("inst", "pi-durable", "2");
     let mut saw_root = false;
     let mut saw_child = false;
     for e in &ems {

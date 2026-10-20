@@ -137,7 +137,10 @@ pub fn scavenge_stale_snapshots(snap_dir: &Path) {
     for ent in rd.flatten() {
         let path = ent.path();
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if !name.starts_with("snap-") || !name.ends_with(".sqlite3") {
+        // `.jsonl` is a decoded dsh snapshot. Leaving it would keep plaintext.
+        let snapshot =
+            name.starts_with("snap-") && (name.ends_with(".sqlite3") || name.ends_with(".jsonl"));
+        if !snapshot {
             continue;
         }
         let stale = ent
@@ -445,6 +448,28 @@ pub fn sqlite_observation_manifest(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn scavenge_removes_old_decoded_jsonl() {
+        let dir = tempdir().unwrap();
+        let old = dir.path().join("snap-old.jsonl");
+        let fresh = dir.path().join("snap-fresh.jsonl");
+        let other = dir.path().join("notes.jsonl");
+        std::fs::write(&old, b"plain").unwrap();
+        std::fs::write(&fresh, b"plain").unwrap();
+        std::fs::write(&other, b"plain").unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        scavenge_stale_snapshots(dir.path());
+        assert!(!old.exists());
+        assert!(fresh.exists());
+        assert!(other.exists());
+    }
 
     #[test]
     fn backup_snapshot() {

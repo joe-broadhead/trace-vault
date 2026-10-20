@@ -11,6 +11,22 @@ use tv_domain::raw::ParseState;
 use tv_domain::source::{DiscoveryDecision, IngestStats, RunState, SourceCursor, SourceKind};
 use tv_store::Vault;
 
+/// Removes a decoded dsh snapshot when this source's loop body ends, including
+/// a `?` return. The plaintext must not outlive the ingest call.
+struct ZstdSnapshot(std::path::PathBuf);
+
+impl ZstdSnapshot {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ZstdSnapshot {
+    fn drop(&mut self) {
+        cleanup_snapshot(&self.0);
+    }
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct IngestOutcome {
     pub run_id: String,
@@ -184,6 +200,31 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             }
         };
 
+        // dsh logs are concatenated zstd frames. Decode complete frames once and
+        // read that plaintext so cursors stay byte offsets into JSONL.
+        let zstd_snap =
+            if src.kind == SourceKind::JsonlFile && crate::zstd_jsonl::is_zstd_jsonl(&src.path) {
+                let snap_dir = vault.root.join("snapshots");
+                scavenge_stale_snapshots(&snap_dir);
+                match crate::zstd_jsonl::snapshot_zstd_jsonl(&src.path, &snap_dir) {
+                    Ok(path) => Some(ZstdSnapshot(path)),
+                    Err(e) => {
+                        errors.push(format!("zstd snapshot {}: {e}", src.path.display()));
+                        sources_failed += 1;
+                        if cfg.fail_fast {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+        let jsonl_path = zstd_snap
+            .as_ref()
+            .map(|snap| snap.path().to_path_buf())
+            .unwrap_or_else(|| src.path.clone());
+
         // Always load last *committed* cursor from the vault. Never advance past
         // a failed batch (silent-loss fix).
         let mut cursor = if cfg.force_rescan {
@@ -216,9 +257,26 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 Ok(file_fp) => {
                     let (prev_file, _) = split_content_fingerprint(&prev_fp_full);
                     let mut reset = false;
+                    let zstd_cursor = SourceCursor {
+                        position: "0".into(),
+                        generation: cursor.generation,
+                        content_fingerprint: None,
+                    };
+                    // A zstd cursor is a plaintext offset. Comparing it with the
+                    // compressed size resets a healthy append.
+                    let continuity_cursor = if crate::zstd_jsonl::is_zstd_jsonl(&src.path) {
+                        &zstd_cursor
+                    } else {
+                        &cursor
+                    };
                     if !prev_file.is_empty()
                         && prev_file != file_fp
-                        && !fingerprint_continuity(prev_file, &file_fp, &src.kind, &cursor)
+                        && !fingerprint_continuity(
+                            prev_file,
+                            &file_fp,
+                            &src.kind,
+                            continuity_cursor,
+                        )
                     {
                         reset = true;
                     }
@@ -241,7 +299,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                                     // Upgrade path: rebind to full prefix commitment.
                                     reset = true;
                                 } else if file_changed {
-                                    match crate::jsonl::cursor_boundary_digest(&src.path, pos) {
+                                    match crate::jsonl::cursor_boundary_digest(&jsonl_path, pos) {
                                         Ok(now_cb) if !now_cb.is_empty() && now_cb != prev_cb => {
                                             reset = true;
                                         }
@@ -345,16 +403,16 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             // entire consumed prefix on every pass (seconds on large files).
             let cb = if !source_reset && jsonl_fp_unchanged {
                 extract_tag(&prev_fp_full, "cb").unwrap_or_else(|| {
-                    crate::jsonl::cursor_boundary_digest(&src.path, pos).unwrap_or_default()
+                    crate::jsonl::cursor_boundary_digest(&jsonl_path, pos).unwrap_or_default()
                 })
             } else {
-                crate::jsonl::cursor_boundary_digest(&src.path, pos).unwrap_or_default()
+                crate::jsonl::cursor_boundary_digest(&jsonl_path, pos).unwrap_or_default()
             };
             let sess = prior_sess.clone().unwrap_or_default();
             cursor.content_fingerprint = Some(compose_fp_full(file_fp, "", &cb, &sess));
         }
 
-        let read_path = snap_path.as_ref().unwrap_or(&src.path);
+        let read_path = snap_path.as_ref().unwrap_or(&jsonl_path);
         // Keep generation on the source object so raw coordinates include :gN,
         // and persist so verify can reconcile cursor.generation == source.generation.
         let gen = cursor.generation.max(1);
@@ -567,7 +625,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 };
                 let cb = if matches!(src.kind, SourceKind::JsonlFile) {
                     let pos: u64 = cursor.position.parse().unwrap_or(0);
-                    crate::jsonl::cursor_boundary_digest(&src.path, pos).unwrap_or_default()
+                    crate::jsonl::cursor_boundary_digest(&jsonl_path, pos).unwrap_or_default()
                 } else {
                     String::new()
                 };
@@ -658,7 +716,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                     "cursor_byte": pos,
                     "raw_count": raw_count,
                     "file_fp": file_fp_opt,
-                    "boundary": crate::jsonl::cursor_boundary_digest(&src.path, pos).ok(),
+                    "boundary": crate::jsonl::cursor_boundary_digest(&jsonl_path, pos).ok(),
                     "coordinates_hash": coords_hash,
                     "coordinates_truncated": coords_truncated,
                     "coordinates": if !coords_truncated && coords.len() <= 2000 {

@@ -51,10 +51,10 @@ impl Adapter for GrokAdapter {
         "grok"
     }
     fn parser_version(&self) -> &str {
-        "0.2.0"
+        "0.2.1"
     }
     fn capabilities(&self) -> CapabilityManifest {
-        // No subagent parent is recorded. Tool rows are paired on call_id.
+        // No subagent parent is recorded. Tool rows pair on call_id or tool_call_id.
         CapabilityManifest::new(
             "grok",
             self.parser_version(),
@@ -122,8 +122,8 @@ impl Adapter for GrokAdapter {
             let event_type = match ty.as_str() {
                 "user_message" | "assistant_message" | "chat_message" | "system" | "user"
                 | "assistant" => "message",
-                "tool_call" => "tool_call",
-                "tool_result" => "tool_result",
+                "tool_call" | "tool_started" => "tool_call",
+                "tool_result" | "tool_completed" => "tool_result",
                 "turn_started" | "turn_completed" => "turn",
                 other => other,
             };
@@ -142,9 +142,50 @@ impl Adapter for GrokAdapter {
                 v.clone(),
                 None,
             ));
-            if ty == "tool_call" {
-                if let Some(cid) = v.get("call_id").and_then(|x| x.as_str()) {
+            // Pair on `call_id` or `tool_call_id`. Chat history also uses `tool_calls[]`.
+            if matches!(ty.as_str(), "tool_call" | "tool_started") {
+                if let Some(cid) = grok_call_id(v) {
                     let name = v
+                        .get("name")
+                        .or_else(|| v.get("tool_name"))
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string());
+                    emissions.push(emit_tool(
+                        "",
+                        &tool_id(&sid, &cid),
+                        &sid,
+                        Some(eid.clone()),
+                        None,
+                        name,
+                        "called",
+                        v.clone(),
+                    ));
+                }
+            }
+            if matches!(ty.as_str(), "tool_result" | "tool_completed") {
+                if let Some(cid) = grok_call_id(v) {
+                    emissions.push(emit_tool(
+                        "",
+                        &tool_id(&sid, &cid),
+                        &sid,
+                        None,
+                        Some(eid.clone()),
+                        None,
+                        "result",
+                        v.clone(),
+                    ));
+                }
+            }
+            if let Some(calls) = v
+                .get("tool_calls")
+                .or_else(|| v.pointer("/assistant/tool_calls"))
+                .and_then(|x| x.as_array())
+            {
+                for call in calls {
+                    let Some(cid) = call.get("id").and_then(|x| x.as_str()) else {
+                        continue;
+                    };
+                    let name = call
                         .get("name")
                         .and_then(|x| x.as_str())
                         .map(|s| s.to_string());
@@ -156,23 +197,24 @@ impl Adapter for GrokAdapter {
                         None,
                         name,
                         "called",
-                        v.clone(),
+                        call.clone(),
                     ));
                 }
             }
-            if ty == "tool_result" {
-                if let Some(cid) = v.get("call_id").and_then(|x| x.as_str()) {
-                    emissions.push(emit_tool(
-                        "",
-                        &tool_id(&sid, cid),
-                        &sid,
-                        None,
-                        Some(eid.clone()),
-                        None,
-                        "result",
-                        v.clone(),
-                    ));
-                }
+            if let Some(cid) = v
+                .pointer("/tool_result/tool_call_id")
+                .and_then(|x| x.as_str())
+            {
+                emissions.push(emit_tool(
+                    "",
+                    &tool_id(&sid, cid),
+                    &sid,
+                    None,
+                    Some(eid.clone()),
+                    None,
+                    "result",
+                    v.clone(),
+                ));
             }
             (ty, ParseState::Complete, None, Some(sess), emissions)
         })
@@ -185,4 +227,12 @@ impl Adapter for GrokAdapter {
     ) -> Result<(Vec<RawRecordEnvelope>, Vec<CanonicalEmission>, SourceCursor), AdapterError> {
         Ok(crate::providers::common::empty_sqlite(cursor))
     }
+}
+
+fn grok_call_id(v: &serde_json::Value) -> Option<String> {
+    v.get("call_id")
+        .or_else(|| v.get("tool_call_id"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
 }

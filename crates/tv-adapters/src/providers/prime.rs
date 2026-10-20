@@ -23,7 +23,7 @@ impl Adapter for PrimeAdapter {
         "prime"
     }
     fn parser_version(&self) -> &str {
-        "0.2.0"
+        "0.2.1"
     }
     fn capabilities(&self) -> CapabilityManifest {
         CapabilityManifest::new(
@@ -68,13 +68,18 @@ impl Adapter for PrimeAdapter {
                     .or_else(|| file_stem(ctx))
                     .unwrap_or_else(|| format!("src:{}", ctx.source.id));
                 let sid = session_id(&ctx.installation_id, provider, &sess_native);
+                let meta = if ty == "session" {
+                    v.clone()
+                } else {
+                    json!({"source": "prime"})
+                };
                 let mut emissions = vec![emit_session(
                     "",
                     provider,
                     &sid,
                     Some(sess_native),
                     None,
-                    json!({"source": "prime"}),
+                    meta,
                 )];
                 let parent = v
                     .get("parentId")
@@ -134,15 +139,24 @@ impl Adapter for PrimeAdapter {
                                 .get("toolName")
                                 .and_then(|x| x.as_str())
                                 .map(|s| s.to_string());
+                            let status = message
+                                .pointer("/details/status")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("result");
                             emissions.push(emit_tool(
                                 "",
                                 &tool_id(&sid, cid),
                                 &sid,
                                 None,
                                 Some(eid.clone()),
-                                name,
-                                "result",
-                                json!({"toolCallId": cid}),
+                                name.clone(),
+                                status,
+                                json!({
+                                    "toolCallId": cid,
+                                    "toolName": name,
+                                    "isError": message.get("isError"),
+                                    "status": status,
+                                }),
                             ));
                         }
                     }

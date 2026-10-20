@@ -5,17 +5,21 @@ is the operator view of the [support matrix](SUPPORT_MATRIX.md) and of the
 roots `context-pack --refresh` walks. It is not a live qualification.
 
 The **GA** class is the v1.0.0 freeze: fixture conformance plus the private
-dogfood recorded for that release. It was not re-run against the binaries on
-this machine on 2026-10-20.
+dogfood recorded for that release (Pi 1.0.2 print JSON and Grok 1.0.52 headless
+JSON on 2026-10-15). It was not re-run against the binaries on this machine on
+2026-10-20. **Supported** is the production contract for every other provider
+below: fixture conformance, a schema check against the named version, and the
+limits in the coverage table. A `--version` line is not that check and is not
+live dogfood.
 
 | Word | Meaning |
 | --- | --- |
 | GA | Frozen v1.0.0 class. Suitable for default examples. Not re-qualified on 2026-10-20. |
-| Experimental | Fixture-backed. Not a production support promise. |
+| Supported | Production contract for the named version and the limits in this table. Not the GA dogfood set. |
 | Fixture | A synthetic store in tests. |
-| Schema check | Column names read from a database file. No rows read. Nothing ingested. Not a context pack. |
+| Schema check | Column and key names read on 2026-10-20. No session text stored. Nothing ingested. Not a context pack. |
 | Wired | The source selects this path. |
-| No | No adapter. harness-relay does not map the agent, so those sessions do not enter a pack. |
+| No | No adapter. |
 
 ## Coverage
 
@@ -23,16 +27,16 @@ this machine on 2026-10-20.
 | --- | --- | --- | --- | --- |
 | `pi` | `pi` | GA | `~/.pi` | Sessions, events, and paired tools. No subagent row. |
 | `claude` | `claude-code` | GA | `~/.claude` | Sessions, events, paired tools, and a parent link from `parentUuid`. |
-| `codex` | `codex` | Experimental | `~/.codex` | Shallow session model. Paired tools. No native branch or subagent link. Parser 0.2.1. |
-| `grok` | `grok` | GA | `~/.grok/sessions` | Events and chat history. Paired tools when `call_id` is present. No subagent link. Usage tick scale is provisional. |
-| `opencode` | `opencode` | GA | Desktop store, plus each harness-relay bot store below | v1 `session` / `message` / `part` / `event` when those tables exist, and v2 `session_v2` / `session_message`. Parts are events. No paired tool row. `parent_id` is the session parent. |
+| `codex` | `codex` | Supported | `~/.codex` | Shallow session model. Pairs `function_call`, `custom_tool_call`, and `tool_search_call` on `payload.call_id`. `forked_from_id` stays unlinked. No native branch or subagent link. Parser 0.2.2. |
+| `grok` | `grok` | GA | `~/.grok/sessions` | Events and chat history. Paired tools on `call_id` or `tool_call_id`. No subagent link. Usage tick scale is provisional. Parser 0.2.1. |
+| `opencode` | `opencode` | GA | Desktop store, plus each harness-relay bot store below | v1 `session` / `message` / `part` / `event` when those tables exist, and v2 `session_v2` / `session_message`. Parts are events. No paired tool row. `parent_id` and `session_v2.parent_id` are the session parent. `fork_session_id` is not. Parser 0.2.1. |
 | `opencode2` | `opencode` | GA | Same as `opencode` | harness-relay still maps this removed selector onto `opencode`. The store family is the same. |
-| `hermes` | `hermes` | Experimental | `~/.hermes` | Sessions and messages only. `parent_session_id` is the session parent. Tool fields stay on the message payload. FTS is never ingested. |
-| `openclaw` | `openclaw` | Experimental | `~/.openclaw` | SQLite and JSONL. `subagent_runs` are emitted. No paired tool row. |
-| `prime` | `prime` | Experimental | `~/.prime/agent/sessions`, `~/.prime/agent/sessions-archive` | JSONL. The session id is the `session` line, otherwise the file stem. `parentId` is the previous event. Paired tools. `rlmDepth` is not a child session. Logs and auth under `~/.prime` are not walked. |
-| `goose` | `goose` | Experimental | `~/.local/share/goose/sessions` | `sessions` and `messages` only. Recipe and extension columns are not read. `session_type` stays on the payload. A `sub_agent` row has no parent link. Paired tools. |
-| `pi-durable` | `pi-durable` | Experimental | `~/.harness-relay/pi-durable/sessions` when present, plus each bot directory below | Separate from `pi`. The file stem is the native id. The root conversation uses that stem. A child conversation keeps its own id and points at the parent. Paired tools. |
-| `dsh` | `dsh` | Experimental | `~/.dsh/storages` | Raw `session*.jsonl`. The session id is the parent directory name. Paired tools. Compressed `.jsonl.zstd`, `.jsonl.zst`, and `.jsonl.gz` are skipped. |
+| `hermes` | `hermes` | Supported | `~/.hermes` | Sessions and messages only. `parent_session_id` is the session parent. REAL clocks become RFC3339 when they are unix seconds or milliseconds. Tool fields stay on the message payload. FTS is never ingested. Parser 0.2.1. |
+| `openclaw` | `openclaw` | Supported | `~/.openclaw` | SQLite and JSONL on the fixture contract. `subagent_runs` are emitted. No paired tool row. No session store was present to check on 2026-10-20. Parser 0.2.0. |
+| `prime` | `prime` | Supported | `~/.prime/agent/sessions`, `~/.prime/agent/sessions-archive` | JSONL. The session id is the `session` line, otherwise the file stem. That line is the session metadata. `parentId` is the previous event. Tool status is `message.details.status`. `rlmDepth` is not a child session. Parser 0.2.1. |
+| `goose` | `goose` | Supported | `~/.local/share/goose/sessions` | `sessions` and `messages` only. Tool name is `toolCall.value.name`. Status is `toolResult.status`. Unix-second clocks. Recipe and extension columns are not read. `session_type` stays on the session. A `sub_agent` row has no parent link. Parser 0.2.1. |
+| `pi-durable` | `pi-durable` | Supported | `~/.harness-relay/pi-durable/sessions` when present, plus each bot directory below | Separate from `pi`. Numeric ids. The root native id is the source file stem. A child keeps its decimal id and points at `parent.conversationId`. `owner` is not a subagent. Parser 0.2.1. |
+| `dsh` | `dsh` | Supported | `~/.dsh/sessions`, plus each bot `[dsh] home` `/sessions` | Highest canonical generation only. Header `id` is the native id. Checksummed `.jsonl.zstd` is decoded. `.zst` and gzip are skipped. A mixed plain and zstd directory is skipped. Header `parentSession` is not a session parent. Parser 0.2.1. Fingerprint name stays `dsh-session-jsonl-v3`. |
 | `generic` | — | No | — | No native store. An argv template has nothing to parse. If that template launches a CLI above, that CLI's provider applies. |
 
 A missing directory is skipped. Unknown provider names produce no roots.
@@ -84,18 +88,40 @@ It does not pass `--refresh-root`. `--include-file-effects` stays at the CLI
 default, which is on. If an older binary rejects `--refresh`, harness-relay
 retries the same call without that flag.
 
-The gateway map is owned by harness-relay. The map this page was written
-against sends `pi`, `claude` as `claude-code`, `codex`, `grok`, `opencode`,
+The gateway map is owned by harness-relay. The binary installed from commit
+`402b238` sends `pi`, `claude` as `claude-code`, `codex`, `grok`, `opencode`,
 `opencode2` as `opencode`, `hermes`, and `openclaw`. It does not send `prime`,
-`goose`, `pi-durable`, `dsh`, or `generic_cli`. Those four providers exist in
-this tree. A pack from that gateway build does not request them until the map
-names them.
+`goose`, `pi-durable`, `dsh`, or `generic_cli`. A later map names the first
+four. That map is not what the running `402b238` process requests. Installing
+it is separate from this tree.
+
+## Installed versions
+
+Checked on 2026-10-20 by reading column and key names. Session text was not
+stored and nothing was ingested. On 2026-10-21 each binary still printed the
+same version. That second line is not a new schema read.
+
+| Harness | Version | What the check established |
+| --- | --- | --- |
+| `pi` | 1.3.0 | Nested `message` tool calls. Top-level `toolCalls` still apply when `message` is absent. Stays GA. |
+| `claude` | Claude Code 2.1.296 | No shape change. Stays GA. Parser stays 0.2.0. |
+| `codex` | codex-cli 0.162.1 | `custom_tool_call` and `tool_search_call` pair on `payload.call_id`. `forked_from_id` stays unlinked. |
+| `grok` | 1.0.50 (`c58f321264ba`) | `tool_completed.tool_call_id` and `assistant.tool_calls`. The GA cell remains Grok 1.0.52 on 2026-10-15. `session_search.sqlite` is not read. |
+| `opencode` | v2.0.26 | `session_v2.parent_id` is the session parent. See the table above. Stays GA. |
+| `hermes` | v0.21.6+521.gf86276d.dirty (2026.9.24), local `f86276d2ebcc` | `started_at`, `ended_at`, and `messages.timestamp` are REAL. |
+| `openclaw` | 2026.9.9 (`bcfc888`) | `~/.openclaw` had an install and an empty `state/`. No sqlite or JSONL to check. |
+| `goose` | 1.54.0 | `sessions.db`. `created_timestamp` is integer unix seconds. Tool name is `toolCall.value.name`. |
+| `prime` | `prime-agent` 0.10.0 | Session logs under `~/.prime/agent/sessions` and `sessions-archive`. |
+| `pi-durable` | package 1.3.0 | Conversation and entry ids are numbers. `owner` is not a parent. |
+| `dsh` | 0.2.1-rc.2 | Writer format v4 under `~/.dsh/sessions`. Checksummed concatenated `.jsonl.zstd`. |
 
 ## Still without an adapter
 
 `generic` has no on-disk session format. There is no parser for an argv
-template. The GA class was not re-qualified on 2026-10-20. Goose, Prime,
-Pi Durable, and dsh are fixture-backed and stay Experimental.
+template. If that template launches a CLI above, that CLI's provider applies.
+
+The GA class was not re-qualified on 2026-10-20. Goose, Prime, Pi Durable, dsh,
+Codex, Hermes, and OpenClaw are Supported under the limits in the coverage table.
 
 ## Pi Durable bot homes
 
@@ -108,6 +134,15 @@ harness-relay writes Pi Durable sessions under the turn work directory at
 - `<assistant_root>/.harness-relay/pi-durable/sessions` when that directory exists
 
 `assistant_root` is read the same way as the OpenCode bot homes above.
+
+## dsh bot homes
+
+`context-pack --refresh` for `dsh` includes `~/.dsh/sessions` when that
+directory exists, and `<home>/sessions` when a bot profile sets `[dsh] home`
+and that directory exists. A walked root whose path ends in `/sessions` is a
+dsh tree even when it is not under a directory named `.dsh`. Only the `[dsh]`
+table is read. Comments are ignored. A tilde is not expanded. This scan does
+not use `assistant_root`.
 
 ## Capability flags
 
@@ -125,5 +160,5 @@ derivation is not a native flag. See [adapter authoring](ADAPTER_AUTHORING.md).
 | `openclaw` | yes | yes | no |
 | `goose` | no | no | yes |
 | `prime` | yes | no | yes |
-| `pi-durable` | yes | yes | yes |
+| `pi-durable` | yes | no | yes |
 | `dsh` | no | no | yes |

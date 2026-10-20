@@ -121,13 +121,13 @@ Prefer a packaged build (checksums + SBOM) by running
 | Claude Code | JSONL | **GA** |
 | Grok | events JSONL | **GA** (usage ticks provisional) |
 | OpenCode | SQLite (v1 tables and OpenCode 2 `session_v2` / `session_message`, including a v2-only bot database) | **GA** |
-| Codex | rollout JSONL | Experimental (shallow session model) |
-| Hermes | SQLite | Experimental (messages/sessions only) |
-| OpenClaw | SQLite + JSONL | Experimental |
-| Goose | SQLite | Experimental (sessions and messages only) |
-| Prime | JSONL | Experimental |
-| Pi Durable | SQLite | Experimental (separate from Pi) |
-| dsh | JSONL | Experimental (uncompressed session logs only) |
+| Codex | rollout JSONL | **Supported** (shallow session model) |
+| Hermes | SQLite | **Supported** (messages and sessions only) |
+| OpenClaw | SQLite + JSONL | **Supported** (no live store on 2026-10-20) |
+| Goose | SQLite | **Supported** (sessions and messages only) |
+| Prime | JSONL | **Supported** |
+| Pi Durable | SQLite | **Supported** (separate from Pi) |
+| dsh | JSONL | **Supported** (highest generation, including checksummed `.jsonl.zstd`) |
 
 Full capability rows, fingerprints, parser versions, and class definitions live in
 the [support matrix](docs/providers/SUPPORT_MATRIX.md). What harness-relay can

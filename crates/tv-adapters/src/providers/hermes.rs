@@ -1,7 +1,7 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     apply_handoff_to_emissions, emit_event, emit_session, event_id, not_jsonl, open_ro,
-    raw_envelope, rowid_coord, session_id, table_exists,
+    raw_envelope, rowid_coord, session_id, table_exists, unix_time_string,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use serde_json::{json, Value};
@@ -17,7 +17,7 @@ impl Adapter for HermesAdapter {
         "hermes"
     }
     fn parser_version(&self) -> &str {
-        "0.2.0"
+        "0.2.1"
     }
     fn capabilities(&self) -> CapabilityManifest {
         // parent_session_id is the session parent. Messages keep tool fields
@@ -75,8 +75,8 @@ impl Adapter for HermesAdapter {
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<String>>(2)?,
                     r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
+                    cell_string(r, 4)?,
+                    cell_string(r, 5)?,
                     r.get::<_, Option<String>>(6)?,
                     r.get::<_, Option<String>>(7)?,
                     r.get::<_, Option<i64>>(8)?,
@@ -137,7 +137,7 @@ impl Adapter for HermesAdapter {
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<String>>(6)?,
                     r.get::<_, Option<String>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
+                    cell_string(r, 8)?,
                     r.get::<_, Option<String>>(9)?,
                     r.get::<_, Option<i64>>(10)?,
                 ))
@@ -263,4 +263,35 @@ fn parse_hw(cursor: &SourceCursor) -> Hw {
         };
     }
     Hw::default()
+}
+
+/// TEXT fixtures and REAL live clocks both become strings. Unix seconds and
+/// milliseconds become RFC3339; any other real stays a decimal.
+fn cell_string(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<String>> {
+    Ok(match row.get_ref(idx)? {
+        rusqlite::types::ValueRef::Null => None,
+        rusqlite::types::ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
+        rusqlite::types::ValueRef::Integer(n) => {
+            Some(unix_if_clock(n as f64).unwrap_or_else(|| n.to_string()))
+        }
+        rusqlite::types::ValueRef::Real(n) => Some(unix_if_clock(n).unwrap_or_else(|| {
+            if n.fract() == 0.0 && n.abs() < 1e15 {
+                format!("{}", n as i64)
+            } else {
+                format!("{n}")
+            }
+        })),
+        rusqlite::types::ValueRef::Blob(_) => None,
+    })
+}
+
+fn unix_if_clock(n: f64) -> Option<String> {
+    let secs = if (1.0e12..1.0e14).contains(&n) {
+        (n / 1000.0) as i64
+    } else if (1.0e9..1.0e12).contains(&n) {
+        n as i64
+    } else {
+        return None;
+    };
+    Some(unix_time_string(secs))
 }

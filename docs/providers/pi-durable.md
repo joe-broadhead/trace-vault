@@ -5,21 +5,21 @@
 | Adapter | `pi-durable` |
 | Source kind | `sqlite_db` |
 | Fingerprint | `pi-durable-sqlite-v1` |
-| Parser | `0.2.0` |
+| Parser | `0.2.1` |
 | Fixture | `fixtures/providers/pi-durable/hr-fixture.sqlite` |
-| Support state | **Experimental** |
+| Support state | **Supported** |
 
-This is not the `pi` adapter. `@earendil-works/pi-durable` writes its own SQLite file.
+This is not the `pi` adapter. `@earendil-works/pi-durable` 1.3.0 writes its own SQLite file. The schema check on 2026-10-20 read column names and id types only. The package still reported 1.3.0 on 2026-10-21. This is not the GA dogfood set.
 
 ## Discovery
 
 A `.sqlite`, `.sqlite3`, or `.db` file whose path contains `/pi-durable/sessions/` or, for fixtures, `/providers/pi-durable/`.
 
-`context-pack --refresh` includes `~/.harness-relay/pi-durable/sessions` when that directory exists, and `<assistant_root>/.harness-relay/pi-durable/sessions` for each `assistant_root` in `~/.harness-relay/bots/*.toml` when that directory exists. The same profile scan as OpenCode applies: comments ignored, tilde not expanded, retired directories not scanned.
+`context-pack --refresh` includes `~/.harness-relay/pi-durable/sessions` when that directory exists, and `<assistant_root>/.harness-relay/pi-durable/sessions` for each `assistant_root` in `~/.harness-relay/bots/*.toml` when that directory exists. Comments are ignored. A tilde in the value is not expanded. Retired profile directories are not scanned.
 
 ## What is stored
 
-The file stem is the native session id harness-relay resumes. The root conversation (lowest row with no parent) uses that stem. Any other conversation keeps its own id and records `parent.conversationId` as `parent_session_id`. That parent link is the branch and subagent relationship this adapter emits. The owner task stays on the conversation payload.
+Conversation and entry ids are numbers or strings. The root conversation is the lowest `rowid` with no `parent.conversationId`. Its native session id is the stem of the source file, which is the id harness-relay resumes. The ingest snapshot is not that name. Any other conversation keeps its decimal id. `parent.conversationId` is `parent_session_id` and is the branch this adapter emits. `owner` stays on the conversation payload and is not a parent or a subagent. `tasks`, `submissions`, and `documents` are not read.
 
 Entries are events. `model` content with `type: toolCall` and a `toolResult` message pair on the call id. A record that is not JSON is quarantined.
 

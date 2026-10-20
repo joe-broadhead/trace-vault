@@ -79,7 +79,7 @@ impl Adapter for CodexAdapter {
         "codex"
     }
     fn parser_version(&self) -> &str {
-        "0.2.1"
+        "0.2.2"
     }
     fn capabilities(&self) -> CapabilityManifest {
         // Session parent is always empty. The rollout model stays shallow.
@@ -151,8 +151,14 @@ impl Adapter for CodexAdapter {
                     ("session_meta", _) => "session_start",
                     ("turn_context", _) => "turn_context",
                     ("response_item", "message") => "message",
-                    ("response_item", "function_call") => "tool_call",
-                    ("response_item", "function_call_output") => "tool_result",
+                    (
+                        "response_item",
+                        "function_call" | "custom_tool_call" | "tool_search_call",
+                    ) => "tool_call",
+                    (
+                        "response_item",
+                        "function_call_output" | "custom_tool_call_output" | "tool_search_output",
+                    ) => "tool_result",
                     ("event_msg", _) => "event_msg",
                     _ => "codex_event",
                 };
@@ -174,7 +180,10 @@ impl Adapter for CodexAdapter {
                 // Tool identity must be stable across call/result even when native
                 // session resolution drifts between lines (history.jsonl / multi-session
                 // rollouts). Pair on installation+provider+call_id, not session_id.
-                if inner == "function_call" {
+                if matches!(
+                    inner.as_str(),
+                    "function_call" | "custom_tool_call" | "tool_search_call"
+                ) {
                     if let Some(cid) = &call_id {
                         let name = payload
                             .get("name")
@@ -192,7 +201,10 @@ impl Adapter for CodexAdapter {
                         ));
                     }
                 }
-                if inner == "function_call_output" {
+                if matches!(
+                    inner.as_str(),
+                    "function_call_output" | "custom_tool_call_output" | "tool_search_output"
+                ) {
                     if let Some(cid) = &call_id {
                         emissions.push(emit_tool(
                             "",

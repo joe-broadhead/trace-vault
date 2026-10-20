@@ -73,10 +73,13 @@ without a daemon (the vault stays on-demand by design):
   harness-relay bot OpenCode directory named by `assistant_root` in
   `~/.harness-relay/bots/*.toml`, when that directory exists. Goose refreshes
   `~/.local/share/goose/sessions`. Prime refreshes `~/.prime/agent/sessions`
-  and `~/.prime/agent/sessions-archive`. dsh refreshes `~/.dsh/storages`.
+  and `~/.prime/agent/sessions-archive`. dsh refreshes `~/.dsh/sessions` and
+  each bot `[dsh] home` joined with `sessions`, when that directory exists.
   Pi Durable refreshes `~/.harness-relay/pi-durable/sessions` and each bot
   `<assistant_root>/.harness-relay/pi-durable/sessions` when those directories
-  exist. The gateway asks for a provider only when its own map names it.
+  exist. The gateway asks for a provider only when its own map names it. The
+  binary installed from harness-relay commit `402b238` does not name `goose`,
+  `prime`, `pi-durable`, or `dsh`.
   Unrelated stores,
   which can be many GB, are never walked. This is the flag `harness-relay`
   passes. It **ingests only**: a

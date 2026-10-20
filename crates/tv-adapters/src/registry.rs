@@ -79,7 +79,7 @@ mod tests {
         assert_eq!(flag("openclaw"), (true, true, false));
         assert_eq!(flag("goose"), (false, false, true));
         assert_eq!(flag("prime"), (true, false, true));
-        assert_eq!(flag("pi-durable"), (true, true, true));
+        assert_eq!(flag("pi-durable"), (true, false, true));
         assert_eq!(flag("dsh"), (false, false, true));
     }
 }

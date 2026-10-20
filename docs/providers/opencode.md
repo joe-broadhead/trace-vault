@@ -5,7 +5,7 @@
 | Adapter | `opencode` |
 | Source kind | `sqlite_db` |
 | Fingerprint family | `opencode-sqlite-v1:*` (tableset-derived) |
-| Parser | `0.2.0` |
+| Parser | `0.2.1` |
 | Fixture | `fixtures/providers/opencode/opencode.db` |
 | Support state | **tested** (fixture DB batch) |
 
@@ -21,3 +21,5 @@ the OpenCode 2 tables. See [Harness parity](HARNESS_PARITY.md).
 ## Semantics
 - Live DB read via **online backup snapshot** (never write native)
 - Legacy vs current table layouts may report partial if fingerprint drifts
+- `session.parent_id` and `session_v2.parent_id` are the session parent. `fork_session_id` is not. A later message row does not clear a parent already stored.
+- OpenCode v2.0.26 was schema-checked on 2026-10-20. That check does not move the GA class.

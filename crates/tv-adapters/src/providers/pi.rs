@@ -16,7 +16,7 @@ impl Adapter for PiAdapter {
         "pi"
     }
     fn parser_version(&self) -> &str {
-        "0.2.0"
+        "0.2.1"
     }
     fn capabilities(&self) -> CapabilityManifest {
         CapabilityManifest::new(
@@ -121,39 +121,8 @@ impl Adapter for PiAdapter {
                     v.clone(),
                     parent,
                 ));
-                if let Some(calls) = v.get("toolCalls").and_then(|x| x.as_array()) {
-                    for call in calls {
-                        let cid = call.get("id").and_then(|x| x.as_str()).unwrap_or("call");
-                        let name = call
-                            .get("name")
-                            .and_then(|x| x.as_str())
-                            .map(|s| s.to_string());
-                        emissions.push(emit_tool(
-                            "",
-                            &tool_id(&sid, cid),
-                            &sid,
-                            Some(eid.clone()),
-                            None,
-                            name,
-                            "called",
-                            call.clone(),
-                        ));
-                    }
-                }
-                if ty == "message" && v.get("role").and_then(|x| x.as_str()) == Some("toolResult") {
-                    if let Some(cid) = v.get("toolCallId").and_then(|x| x.as_str()) {
-                        emissions.push(emit_tool(
-                            "",
-                            &tool_id(&sid, cid),
-                            &sid,
-                            None,
-                            Some(eid.clone()),
-                            None,
-                            "result",
-                            json!({"toolCallId": cid}),
-                        ));
-                    }
-                }
+                // When `message` is present, only that shape is a tool.
+                push_pi_tools(v, &mut emissions, &sid, &eid);
                 (ty, state, None, native_id, emissions)
             },
         )
@@ -165,5 +134,85 @@ impl Adapter for PiAdapter {
         _limit: usize,
     ) -> Result<(Vec<RawRecordEnvelope>, Vec<CanonicalEmission>, SourceCursor), AdapterError> {
         Ok(crate::providers::common::empty_sqlite(cursor))
+    }
+}
+
+fn push_pi_tools(
+    v: &serde_json::Value,
+    emissions: &mut Vec<CanonicalEmission>,
+    sid: &str,
+    eid: &str,
+) {
+    if let Some(message) = v.get("message") {
+        if let Some(items) = message.get("content").and_then(|c| c.as_array()) {
+            for item in items {
+                if item.get("type").and_then(|x| x.as_str()) != Some("toolCall") {
+                    continue;
+                }
+                let cid = item.get("id").and_then(|x| x.as_str()).unwrap_or("call");
+                let name = item
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string());
+                emissions.push(emit_tool(
+                    "",
+                    &tool_id(sid, cid),
+                    sid,
+                    Some(eid.to_string()),
+                    None,
+                    name,
+                    "called",
+                    item.clone(),
+                ));
+            }
+        }
+        if message.get("role").and_then(|x| x.as_str()) == Some("toolResult") {
+            if let Some(cid) = message.get("toolCallId").and_then(|x| x.as_str()) {
+                emissions.push(emit_tool(
+                    "",
+                    &tool_id(sid, cid),
+                    sid,
+                    None,
+                    Some(eid.to_string()),
+                    None,
+                    "result",
+                    json!({"toolCallId": cid}),
+                ));
+            }
+        }
+        return;
+    }
+    if let Some(calls) = v.get("toolCalls").and_then(|x| x.as_array()) {
+        for call in calls {
+            let cid = call.get("id").and_then(|x| x.as_str()).unwrap_or("call");
+            let name = call
+                .get("name")
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
+            emissions.push(emit_tool(
+                "",
+                &tool_id(sid, cid),
+                sid,
+                Some(eid.to_string()),
+                None,
+                name,
+                "called",
+                call.clone(),
+            ));
+        }
+    }
+    if v.get("role").and_then(|x| x.as_str()) == Some("toolResult") {
+        if let Some(cid) = v.get("toolCallId").and_then(|x| x.as_str()) {
+            emissions.push(emit_tool(
+                "",
+                &tool_id(sid, cid),
+                sid,
+                None,
+                Some(eid.to_string()),
+                None,
+                "result",
+                json!({"toolCallId": cid}),
+            ));
+        }
     }
 }

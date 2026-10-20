@@ -5,14 +5,18 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Added
-- Experimental adapters for Goose (`goose`), Prime (`prime`), Pi Durable
+- Supported adapters for Goose (`goose`), Prime (`prime`), Pi Durable
   (`pi-durable`), and dsh (`dsh`). Each has a synthetic fixture, a discovery
   rule, and a `context-pack --refresh` root. Goose reads `sessions` and
-  `messages` only. Prime treats `parentId` as an event parent. Pi Durable uses
-  the sqlite file stem as the native session id and also refreshes each
-  harness-relay bot `assistant_root`. dsh reads uncompressed `session*.jsonl`
-  and skips zstd and gzip frames. `generic` stays unwired: an argv template has
-  no store. These four are not in the GA class.
+  `messages` only, names tools from `toolCall.value.name`, and keeps session
+  metadata across later messages. Prime treats `parentId` as an event parent
+  and reads tool status from `message.details.status`. Pi Durable accepts
+  numeric conversation ids, uses the source file stem as the root native id,
+  and treats `parent.conversationId` as a branch (`owner` is not a subagent).
+  dsh reads the highest canonical generation, including concatenated checksummed
+  `.jsonl.zstd` frames, and uses the session header `id` when that line is
+  present. `.zst` and gzip stay skipped. `generic` stays unwired: an argv
+  template has no store. These four are Supported, not the frozen GA class.
 - `context-pack --refresh` for OpenCode also ingests each harness-relay bot
   store. A profile in `~/.harness-relay/bots/*.toml` contributes
   `<assistant_root>/.home/.local/share/opencode` and
@@ -68,6 +72,15 @@ All notable changes to this project are documented in this file.
   in `MIGRATION_V5`) instead of scanning every event of every session.
 
 ### Changed
+- Codex, Hermes, and OpenClaw move from the retired Experimental provider class
+  to **Supported**. Pi, Claude Code, Grok, and OpenCode stay **GA**. The
+  2026-10-15 dogfood stamps (Pi 1.0.2, Grok 1.0.52) do not move. Parser bumps
+  from the 2026-10-20 schema check: Pi 0.2.1, Codex 0.2.2, Grok 0.2.1, OpenCode
+  0.2.1, Hermes 0.2.1. OpenClaw stays 0.2.0 because no live store was present.
+  Claude Code stays 0.2.0.
+- A later session upsert patches metadata onto the row already stored.
+  An empty object does not wipe `session_type` or a handoff logical id.
+  `parent_session_id` still uses the previous parent when the new row has none.
 - Schema `user_version` 4 → 5 (`MIGRATION_V5` adds an index only; no data
   migration). Opening a v5 vault with an older binary fails closed, as designed.
 - `context-pack --refresh` now **ingests only** (no global derived rebuild): a

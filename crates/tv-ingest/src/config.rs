@@ -36,7 +36,7 @@ fn provider_roots_in(home: &Path, provider: &str) -> Vec<PathBuf> {
         "openclaw" => &[".openclaw"],
         "goose" => &[".local/share/goose/sessions"],
         "prime" => &[".prime/agent/sessions", ".prime/agent/sessions-archive"],
-        "dsh" => &[".dsh/storages"],
+        "dsh" => &[".dsh/sessions"],
         "pi-durable" => &[".harness-relay/pi-durable/sessions"],
         _ => return Vec::new(),
     };
@@ -63,7 +63,82 @@ fn provider_roots_in(home: &Path, provider: &str) -> Vec<PathBuf> {
             ),
         );
     }
+    if provider == "dsh" {
+        push_new(&mut roots, dsh_session_roots(home));
+    }
     roots
+}
+
+/// `<DSH_HOME>/sessions` from `[dsh] home` in bot profiles, when that directory exists.
+fn dsh_session_roots(home: &Path) -> Vec<PathBuf> {
+    let bots = home.join(".harness-relay").join("bots");
+    let Ok(entries) = std::fs::read_dir(&bots) else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for dsh_home in dsh_homes_from_profile(&text) {
+            let sessions = dsh_home.join("sessions");
+            if sessions.is_dir() && !roots.contains(&sessions) {
+                roots.push(sessions);
+            }
+        }
+    }
+    roots.sort();
+    roots
+}
+
+/// `home` assignments inside a `[dsh]` table. Other sections are ignored.
+fn dsh_homes_from_profile(text: &str) -> Vec<PathBuf> {
+    let mut section = String::new();
+    let mut homes = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                section = rest[..end].trim().to_string();
+            }
+            continue;
+        }
+        if section != "dsh" {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("home") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim();
+        let value = if let Some(quoted) = rest.strip_prefix('"') {
+            let Some(end) = quoted.find('"') else {
+                continue;
+            };
+            &quoted[..end]
+        } else if let Some(quoted) = rest.strip_prefix('\'') {
+            let Some(end) = quoted.find('\'') else {
+                continue;
+            };
+            &quoted[..end]
+        } else {
+            rest.split_whitespace().next().unwrap_or("")
+        };
+        if !value.is_empty() {
+            homes.push(PathBuf::from(value));
+        }
+    }
+    homes
 }
 
 fn push_new(roots: &mut Vec<PathBuf>, extra: Vec<PathBuf>) {
@@ -319,17 +394,23 @@ mod tests {
         let goose = home.path().join(".local/share/goose/sessions");
         let prime = home.path().join(".prime/agent/sessions");
         let archive = home.path().join(".prime/agent/sessions-archive");
-        let dsh = home.path().join(".dsh/storages");
+        let dsh = home.path().join(".dsh/sessions");
+        let bot_dsh_home = home.path().join("var/dsh-home");
+        let bot_dsh = bot_dsh_home.join("sessions");
         let bot = home.path().join("agents/opencode");
         let bot_pi = bot.join(".harness-relay/pi-durable/sessions");
-        for dir in [&goose, &prime, &archive, &dsh, &bot_pi] {
+        for dir in [&goose, &prime, &archive, &dsh, &bot_pi, &bot_dsh] {
             std::fs::create_dir_all(dir).unwrap();
         }
         let bots = home.path().join(".harness-relay/bots");
         std::fs::create_dir_all(&bots).unwrap();
         std::fs::write(
             bots.join("opencode.toml"),
-            format!("assistant_root = \"{}\"\n", bot.display()),
+            format!(
+                "assistant_root = \"{}\"\n\n[dsh]\nhome = \"{}\"\n",
+                bot.display(),
+                bot_dsh_home.display()
+            ),
         )
         .unwrap();
 
@@ -338,7 +419,10 @@ mod tests {
             provider_roots_in(home.path(), "prime"),
             vec![prime, archive]
         );
-        assert_eq!(provider_roots_in(home.path(), "dsh"), vec![dsh]);
+        let dsh_roots = provider_roots_in(home.path(), "dsh");
+        assert!(dsh_roots.contains(&dsh), "{dsh_roots:?}");
+        assert!(dsh_roots.contains(&bot_dsh), "{dsh_roots:?}");
+        assert_eq!(dsh_roots.len(), 2, "{dsh_roots:?}");
         let pi = provider_roots_in(home.path(), "pi-durable");
         assert!(pi.contains(&bot_pi), "{pi:?}");
         assert_eq!(pi.len(), 1, "{pi:?}");

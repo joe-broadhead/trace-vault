@@ -1,14 +1,17 @@
-//! DeepSeek Harness session log (`dsh-session-persistence-jsonl`).
+//! DeepSeek Harness session log (`dsh-session-persistence-jsonl`), format v4.
 //!
-//! Each session is an append-only JSONL file, usually `session.v3.jsonl`
-//! inside a session directory. The session id is that directory name. Events
-//! are `{type, seq, time, data}`. `tool/call` and `tool/result` pair on
-//! `callId` / `message.toolCallId`. Compressed `.jsonl.zstd` frames are not
-//! decoded.
+//! The authoritative file in a session directory is the highest canonical
+//! generation (`session.jsonl` or `session.vN.jsonl`, plus `.zstd`). The
+//! ingest pipeline decodes concatenated checksummed zstd frames before this
+//! adapter sees lines. The native session id is the header `id` when the
+//! first line is `type: session`. Otherwise it is the parent directory name.
+//! Events are `{type, seq, time, data}`. `tool/call` and `tool/result` pair
+//! on `callId` / `message.toolCallId`.
 
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
-    emit_event, emit_session, emit_tool, event_id, jsonl_base, session_id, tool_id,
+    emit_event, emit_session, emit_tool, event_id, file_session_key, jsonl_base,
+    recall_file_session, remember_file_session, session_id, tool_id,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use serde_json::json;
@@ -24,7 +27,7 @@ impl Adapter for DshAdapter {
         "dsh"
     }
     fn parser_version(&self) -> &str {
-        "0.2.0"
+        "0.2.1"
     }
     fn capabilities(&self) -> CapabilityManifest {
         CapabilityManifest::new(
@@ -60,15 +63,31 @@ impl Adapter for DshAdapter {
                     .to_string();
                 let seq = v.get("seq").and_then(|x| x.as_i64());
                 let native_id = seq.map(|n| n.to_string());
-                let sess_native = session_native(ctx);
+                let sk = file_session_key(ctx);
+                if ty == "session" {
+                    if let Some(id) = v
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        remember_file_session(&sk, id);
+                    }
+                }
+                let sess_native =
+                    recall_file_session(&sk).unwrap_or_else(|| directory_session(ctx));
                 let sid = session_id(&ctx.installation_id, provider, &sess_native);
+                let meta = if ty == "session" {
+                    v.clone()
+                } else {
+                    json!({"source": "dsh"})
+                };
                 let mut emissions = vec![emit_session(
                     "",
                     provider,
                     &sid,
                     Some(sess_native),
                     None,
-                    json!({"source": "dsh"}),
+                    meta,
                 )];
                 let eid = event_id(&sid, &[&ty, native_id.as_deref().unwrap_or(hash)]);
                 let occurred = v
@@ -156,27 +175,34 @@ impl Adapter for DshAdapter {
     }
 }
 
-/// Directory name holding `session*.jsonl`, otherwise the file stem.
-fn session_native(ctx: &AdapterContext) -> String {
+/// Directory name holding the log. Uses the source path, not a decoded snapshot.
+fn directory_session(ctx: &AdapterContext) -> String {
     let name = ctx
-        .read_path
+        .source
+        .path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
     if name.starts_with("session") {
         if let Some(parent) = ctx
-            .read_path
+            .source
+            .path
             .parent()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
         {
-            if parent != "storages" && parent != "dsh" && parent != "sessions" {
+            if parent != "storages"
+                && parent != "dsh"
+                && parent != "sessions"
+                && parent != "snapshots"
+            {
                 return parent.to_string();
             }
         }
     }
-    ctx.read_path
-        .file_stem()
+    ctx.source
+        .path
+        .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())

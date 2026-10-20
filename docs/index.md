@@ -40,13 +40,13 @@ Requires **Rust 1.85+** (see `rust-toolchain.toml`). The default vault is
 | Claude Code | JSONL | **GA** |
 | Grok | events JSONL | **GA** (usage ticks provisional) |
 | OpenCode | SQLite | **GA** |
-| Codex | rollout JSONL | Experimental (shallow session model) |
-| Hermes | SQLite | Experimental (messages/sessions only) |
-| OpenClaw | SQLite + JSONL | Experimental |
-| Goose | SQLite | Experimental |
-| Prime | JSONL | Experimental |
-| Pi Durable | SQLite | Experimental |
-| dsh | JSONL | Experimental (compressed frames skipped) |
+| Codex | rollout JSONL | **Supported** (shallow session model) |
+| Hermes | SQLite | **Supported** (messages and sessions only) |
+| OpenClaw | SQLite + JSONL | **Supported** (no live store on 2026-10-20) |
+| Goose | SQLite | **Supported** |
+| Prime | JSONL | **Supported** |
+| Pi Durable | SQLite | **Supported** |
+| dsh | JSONL | **Supported** (highest generation, including checksummed `.jsonl.zstd`) |
 
 See the [support matrix](providers/SUPPORT_MATRIX.md) for the current provider set
 and [harness parity](providers/HARNESS_PARITY.md) for what a harness-relay handoff

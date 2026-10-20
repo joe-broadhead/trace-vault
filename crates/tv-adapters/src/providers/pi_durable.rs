@@ -1,9 +1,10 @@
 //! Pi Durable storage: `<work>/.harness-relay/pi-durable/sessions/<id>.sqlite`.
 //!
 //! The file stem is the session id harness-relay stores. The root conversation
-//! (lowest row with no parent) uses that stem. Other conversations keep their
-//! own id and point at the parent conversation. Entry `model` content emits
-//! tool calls when an item has `type: toolCall` and an `id`.
+//! (lowest row with no `parent.conversationId`) uses that stem. Other
+//! conversations keep their own id, as a string or a decimal number, and a
+//! fork points at the parent. `owner` is not a parent. Entry `model` content
+//! emits tool calls when an item has `type: toolCall` and an `id`.
 
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
@@ -25,7 +26,7 @@ impl Adapter for PiDurableAdapter {
         "pi-durable"
     }
     fn parser_version(&self) -> &str {
-        "0.2.0"
+        "0.2.1"
     }
     fn capabilities(&self) -> CapabilityManifest {
         CapabilityManifest::new(
@@ -33,7 +34,7 @@ impl Adapter for PiDurableAdapter {
             self.parser_version(),
             vec!["sqlite_db".into()],
             true,
-            true,
+            false,
             true,
             16 * 1024 * 1024,
             vec!["pi-durable-sqlite-v1".into()],
@@ -67,8 +68,10 @@ impl Adapter for PiDurableAdapter {
         let mut raws = Vec::new();
         let mut ems = Vec::new();
         let mut remaining = limit;
+        // The sqlite snapshot's file name is not the harness-relay session id.
         let file_stem = ctx
-            .read_path
+            .source
+            .path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("session")
@@ -113,15 +116,10 @@ impl Adapter for PiDurableAdapter {
                     ),
                 };
                 let complete = state == ParseState::Complete;
-                let conv_id = value
-                    .get("id")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("conversation")
-                    .to_string();
+                let conv_id = json_id(&value, "id").unwrap_or_else(|| "conversation".into());
                 let native_id = native.get(&conv_id).cloned().unwrap_or(conv_id.clone());
-                let parent_native = value
-                    .pointer("/parent/conversationId")
-                    .and_then(|x| x.as_str())
+                let parent_native = pointer_id(&value, "/parent/conversationId")
+                    .as_ref()
                     .and_then(|id| native.get(id))
                     .cloned();
                 if let Some(obj) = value.as_object_mut() {
@@ -187,25 +185,17 @@ impl Adapter for PiDurableAdapter {
                     ),
                 };
                 let complete = state == ParseState::Complete;
-                let entry_id = value
-                    .get("id")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("entry")
-                    .to_string();
-                let conv_key = value
-                    .get("conversationId")
-                    .and_then(|x| x.as_str())
-                    .map(|s| s.to_string())
-                    .or_else(|| {
-                        convs
-                            .iter()
-                            .find(|c| c.rowid == conversation_id)
-                            .and_then(|c| {
-                                serde_json::from_str::<Value>(&c.record_text)
-                                    .ok()
-                                    .and_then(|v| v.get("id")?.as_str().map(|s| s.to_string()))
-                            })
-                    });
+                let entry_id = json_id(&value, "id").unwrap_or_else(|| "entry".into());
+                let conv_key = json_id(&value, "conversationId").or_else(|| {
+                    convs
+                        .iter()
+                        .find(|c| c.rowid == conversation_id)
+                        .and_then(|c| {
+                            serde_json::from_str::<Value>(&c.record_text)
+                                .ok()
+                                .and_then(|v| json_id(&v, "id"))
+                        })
+                });
                 let native_id = conv_key
                     .as_deref()
                     .and_then(|id| native.get(id))
@@ -349,14 +339,11 @@ fn native_ids(convs: &[Conv], file_stem: &str) -> HashMap<String, String> {
         let Ok(value) = serde_json::from_str::<Value>(&conv.record_text) else {
             continue;
         };
-        let Some(id) = value.get("id").and_then(|x| x.as_str()) else {
+        let Some(id) = json_id(&value, "id") else {
             continue;
         };
-        let parent = value
-            .pointer("/parent/conversationId")
-            .and_then(|x| x.as_str())
-            .map(|s| s.to_string());
-        parsed.push((conv.rowid, id.to_string(), parent));
+        let parent = pointer_id(&value, "/parent/conversationId");
+        parsed.push((conv.rowid, id, parent));
     }
     let root = parsed
         .iter()
@@ -374,4 +361,25 @@ fn native_ids(convs: &[Conv], file_stem: &str) -> HashMap<String, String> {
             (id, native)
         })
         .collect()
+}
+
+/// Pi Durable 1.3 stores conversation and entry ids as numbers. Fixtures may
+/// still use strings. Both become the decimal or string key.
+fn json_id(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(json_scalar_id)
+}
+
+fn pointer_id(value: &Value, pointer: &str) -> Option<String> {
+    value.pointer(pointer).and_then(json_scalar_id)
+}
+
+fn json_scalar_id(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => n
+            .as_i64()
+            .map(|i| i.to_string())
+            .or_else(|| n.as_u64().map(|i| i.to_string())),
+        _ => None,
+    }
 }
