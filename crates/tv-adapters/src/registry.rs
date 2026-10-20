@@ -47,3 +47,31 @@ pub fn support_matrix() -> serde_json::Value {
         "providers": manifests,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::list_manifests;
+
+    #[test]
+    fn capability_flags_match_emitted_rows() {
+        let manifests = list_manifests();
+        let flag = |name: &str| {
+            let m = manifests
+                .iter()
+                .find(|m| m.provider == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            (
+                m.supports_branches,
+                m.supports_subagents,
+                m.supports_tool_pairing,
+            )
+        };
+        assert_eq!(flag("pi"), (true, false, true));
+        assert_eq!(flag("claude-code"), (true, true, true));
+        assert_eq!(flag("codex"), (false, false, true));
+        assert_eq!(flag("grok"), (false, false, true));
+        assert_eq!(flag("opencode"), (true, true, false));
+        assert_eq!(flag("hermes"), (true, false, false));
+        assert_eq!(flag("openclaw"), (true, true, false));
+    }
+}

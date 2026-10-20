@@ -21,13 +21,14 @@ impl Adapter for OpenClawAdapter {
         "0.2.0"
     }
     fn capabilities(&self) -> CapabilityManifest {
+        // subagent_runs are emitted. Tool fields stay on events.
         CapabilityManifest::new(
             "openclaw",
             self.parser_version(),
             vec!["sqlite_db".into(), "jsonl_file".into()],
             true,
             true,
-            true,
+            false,
             16 * 1024 * 1024,
             vec!["openclaw-sqlite-v1".into(), "openclaw-jsonl-v3".into()],
         )

@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Added
+- `context-pack --refresh` for OpenCode also ingests each harness-relay bot
+  store. A profile in `~/.harness-relay/bots/*.toml` contributes
+  `<assistant_root>/.home/.local/share/opencode` and
+  `<assistant_root>/.local/share/opencode` when that directory exists. The
+  desktop store is unchanged. Retired profile directories are not scanned.
+  Operator view: `docs/providers/HARNESS_PARITY.md`.
 - `trace-vault sync`: incrementally re-ingest the roots this vault already tracks
   (from its installations), so a vault stays fresh without a daemon and without
   walking a store the user never opted into. `sync --root <dir>` bootstraps.
@@ -35,6 +41,11 @@ All notable changes to this project are documented in this file.
   `docs/contracts/context-pack.v1.schema.json`; see `docs/user/CONTEXT_PACK.md`.
 
 ### Fixed
+- Capability flags now match the rows each adapter emits. Codex does not claim
+  branches. Grok does not claim subagents. Hermes does not claim subagents or
+  tool pairing. OpenClaw does not claim tool pairing. Hermes still records
+  `parent_session_id` as the session parent, and OpenClaw still emits
+  `subagent_runs`.
 - `release-candidate.yml` triggers on `v*` (it still matched only the retired
   `v0.1.0` line, so no current tag could fire it).
 - `verify`'s `sqlite_hwm` "no raw rowids retained" diagnostic was unreachable

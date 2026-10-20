@@ -390,10 +390,10 @@ impl Adapter for OpenCodeAdapter {
             }
         }
 
-        // OpenCode v2 (the `opencode2` CLI) writes a parallel schema into the
-        // same file: `session_v2` + `session_message`. Read it too, so a v2
-        // session is a first-class origin (e.g. for a cross-harness handoff)
-        // rather than invisible to the vault.
+        // OpenCode 2 writes `session_v2` and `session_message` into the same
+        // file. A harness-relay bot database often has only those tables.
+        // Read them so that session is an origin for a context pack. Extra
+        // columns on the live table are ignored.
         if remaining > 0 && table_exists(&conn, "session_v2") {
             let mut stmt = conn.prepare(
                 "SELECT rowid, id, parent_id, fork_session_id, directory, title,
@@ -547,7 +547,7 @@ struct HwCursor {
     message: i64,
     part: i64,
     event: i64,
-    /// OpenCode v2 (`opencode2`) tables, present in the same file.
+    /// OpenCode 2 tables, present in the same file.
     session_v2: i64,
     session_message: i64,
 }

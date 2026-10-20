@@ -1,5 +1,5 @@
-//! OpenCode v2 (`opencode2`) support: its `session_v2` / `session_message`
-//! tables live in the same `opencode.db` as v1 and must be ingestible.
+//! OpenCode 2 support: its `session_v2` / `session_message` tables live in
+//! the same `opencode.db` as v1, or alone, and must be ingestible.
 //!
 //! Found live: an `opencode2`-seeded handoff session was invisible to the vault
 //! (the adapter only read the v1 tables), so opencode2 could be a handoff
@@ -29,8 +29,9 @@ fn write_v2_store(root: &std::path::Path, origin_session: &str) {
     let con = rusqlite::Connection::open(&db).unwrap();
     con.execute_batch(
         "CREATE TABLE session_v2 (
-             id TEXT PRIMARY KEY, parent_id TEXT, fork_session_id TEXT,
-             directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER,
+             id TEXT PRIMARY KEY, project_id TEXT, workspace_id TEXT,
+             parent_id TEXT, fork_session_id TEXT, directory TEXT, title TEXT,
+             agent TEXT, time_created INTEGER, time_updated INTEGER,
              version TEXT, model TEXT);
          CREATE TABLE session_message (
              id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,

@@ -118,13 +118,15 @@ Prefer a packaged build (checksums + SBOM) by running
 | Pi | JSONL | **GA** |
 | Claude Code | JSONL | **GA** |
 | Grok | events JSONL | **GA** (usage ticks provisional) |
-| OpenCode | SQLite (v1 + v2 `opencode2` tables) | **GA** |
+| OpenCode | SQLite (v1 tables and OpenCode 2 `session_v2` / `session_message`, including a v2-only bot database) | **GA** |
 | Codex | rollout JSONL | Experimental (shallow session model) |
 | Hermes | SQLite | Experimental (messages/sessions only) |
 | OpenClaw | SQLite + JSONL | Experimental |
 
 Full capability rows, fingerprints, parser versions, and class definitions live in
-the [support matrix](docs/providers/SUPPORT_MATRIX.md). Adapters are isolated behind
+the [support matrix](docs/providers/SUPPORT_MATRIX.md). What harness-relay can
+hand off, including OpenCode bot homes, is
+[harness parity](docs/providers/HARNESS_PARITY.md). Adapters are isolated behind
 one trait — see [adapter authoring](docs/providers/ADAPTER_AUTHORING.md).
 
 ## Cross-harness context

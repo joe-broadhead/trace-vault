@@ -20,13 +20,15 @@ impl Adapter for HermesAdapter {
         "0.2.0"
     }
     fn capabilities(&self) -> CapabilityManifest {
+        // parent_session_id is the session parent. Messages keep tool fields
+        // on the event payload. There is no subagent table and no tool row.
         CapabilityManifest::new(
             "hermes",
             self.parser_version(),
             vec!["sqlite_db".into()],
             true,
-            true,
-            true,
+            false,
+            false,
             16 * 1024 * 1024,
             vec!["hermes-state-v1".into()],
         )

@@ -9,7 +9,7 @@ every provider as production-supported.
 | Pi | `pi` | jsonl_file | pi-jsonl-v3 | 0.2.0 | **GA** |
 | Claude Code | `claude-code` | jsonl_file | claude-code-jsonl-v1 | 0.2.0 | **GA** |
 | Grok | `grok` | jsonl_file | grok-events-v1, grok-chat-history-v1 | 0.2.0 | **GA** (usage tick scale provisional) |
-| OpenCode | `opencode` | sqlite_db | opencode-sqlite-v1:* | 0.2.0 | **GA** (parts depth may quarantine unresolved rows; also reads the OpenCode **v2** `session_v2`/`session_message` tables written by `opencode2` in the same file) |
+| OpenCode | `opencode` | sqlite_db | opencode-sqlite-v1:* | 0.2.0 | **GA** (parts depth may quarantine unresolved rows; reads v1 tables and the OpenCode 2 `session_v2`/`session_message` tables, which may be the only tables in a harness-relay bot database) |
 | Codex | `codex` | jsonl_file | codex-rollout-v1 | 0.2.1 | **Experimental** (shallow session model) |
 | Hermes | `hermes` | sqlite_db | hermes-state-v1:schema=* | 0.2.0 | **Experimental** (sessions/messages only; FTS never ingested) |
 | OpenClaw | `openclaw` | sqlite_db, jsonl_file | openclaw-sqlite-v1, openclaw-jsonl-v3 | 0.2.0 | **Experimental** |
@@ -32,7 +32,7 @@ every provider as production-supported.
 | Claude Code | `~/.claude/projects/**/*.jsonl` |
 | Codex | `~/.codex/**/rollout-*.jsonl` |
 | Grok | `~/.grok/sessions/**/events.jsonl`, `chat_history.jsonl` |
-| OpenCode | `~/.local/share/opencode/opencode.db` |
+| OpenCode | `~/.local/share/opencode/opencode.db`, plus each harness-relay bot store at `<assistant_root>/.home/.local/share/opencode` or `<assistant_root>/.local/share/opencode` when `~/.harness-relay/bots/*.toml` sets `assistant_root` and that directory exists. See [Harness parity](HARNESS_PARITY.md). |
 | Hermes | `~/.hermes/state.db` |
 | OpenClaw | `~/.openclaw/**/*.sqlite`, `**/sessions/*.jsonl` |
 
