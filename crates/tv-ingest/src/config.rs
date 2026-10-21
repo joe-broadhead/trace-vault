@@ -27,7 +27,8 @@ pub fn provider_roots(provider: &str) -> Vec<PathBuf> {
 
 /// Providers enroll may name. Canonical ids only.
 /// `claude` and `opencode2` are accepted on input and stored as
-/// `claude-code` and `opencode`. `generic` and `generic_cli` are rejected.
+/// `claude-code` and `opencode`. `generic` and `generic_cli` are ignored
+/// and do not produce a root or an error.
 pub const ENROLLABLE_PROVIDERS: &[&str] = &[
     "pi",
     "claude-code",
@@ -66,12 +67,17 @@ const CONVENTIONAL: &[(&str, &str, &[&str])] = &[
     ("dsh", "Supported", &[".dsh/sessions"]),
 ];
 
-fn conventional_rels(provider: &str) -> &'static [&'static str] {
-    let id = match provider {
+/// Case-sensitive. `canonical_enroll_id` lowercases before calling this.
+fn provider_alias(provider: &str) -> &str {
+    match provider {
         "claude" => "claude-code",
         "opencode2" => "opencode",
         other => other,
-    };
+    }
+}
+
+fn conventional_rels(provider: &str) -> &'static [&'static str] {
+    let id = provider_alias(provider);
     CONVENTIONAL
         .iter()
         .find(|row| row.0 == id)
@@ -98,35 +104,34 @@ fn provider_roots_in(home: &Path, provider: &str) -> Vec<PathBuf> {
         .map(|c| home.join(c))
         .filter(|p| p.exists())
         .collect();
-    if provider == "opencode" || provider == "opencode2" {
+    if matches!(
+        provider_alias(provider),
+        "opencode" | "pi-durable" | "dsh" | "openclaw"
+    ) {
         push_new(
             &mut roots,
-            dirs_under(
-                &assistant_roots(home),
-                &[".home/.local/share/opencode", ".local/share/opencode"],
-            ),
+            bot_extra_dirs(home, &assistant_roots(home), provider),
         );
-    }
-    if provider == "pi-durable" {
-        push_new(
-            &mut roots,
-            dirs_under(
-                &assistant_roots(home),
-                &[".harness-relay/pi-durable/sessions"],
-            ),
-        );
-    }
-    if provider == "dsh" {
-        push_new(&mut roots, dsh_session_roots(home));
-    }
-    if provider == "openclaw" {
-        push_new(
-            &mut roots,
-            dirs_under(&assistant_roots(home), &[".openclaw"]),
-        );
-        push_new(&mut roots, openclaw_state_dirs(home));
     }
     roots
+}
+
+/// Bot stores for one provider. `assistants` is the caller's `assistant_roots`.
+fn bot_extra_dirs(home: &Path, assistants: &[PathBuf], provider: &str) -> Vec<PathBuf> {
+    match provider_alias(provider) {
+        "opencode" => dirs_under(
+            assistants,
+            &[".home/.local/share/opencode", ".local/share/opencode"],
+        ),
+        "pi-durable" => dirs_under(assistants, &[".harness-relay/pi-durable/sessions"]),
+        "dsh" => dsh_session_roots(home),
+        "openclaw" => {
+            let mut roots = dirs_under(assistants, &[".openclaw"]);
+            push_new(&mut roots, openclaw_state_dirs(home));
+            roots
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Absolute `[openclaw] state_dir` values from bot profiles, when that directory exists.
@@ -378,7 +383,7 @@ pub struct MachineRoot {
 pub struct MachineRootsOpts {
     /// Canonical provider ids. Empty means every [`ENROLLABLE_PROVIDERS`] id.
     /// `claude` and `opencode2` are stored as `claude-code` and `opencode`.
-    /// `generic` and `generic_cli` are skipped.
+    /// `generic` and `generic_cli` are ignored and do not produce a root or an error.
     pub providers: Vec<String>,
     /// Desktop conventional roots only when false. When true, also the four
     /// bot stores [`provider_roots_in`] already adds.
@@ -414,14 +419,15 @@ pub struct MachineRoots {
 /// Stat the fixed conventional table under `home`, union `known` paths that
 /// still exist, and refuse excluded roots.
 ///
-/// Does not walk, does not call `dsh_tree` or `classify_file`, and does not
-/// canonicalize. A missing explicit path is [`MachineRoots::skipped_missing`].
+/// Stats only. Does not canonicalize. A missing explicit path is
+/// [`MachineRoots::skipped_missing`].
 pub fn machine_roots_in(home: &Path, known: &[PathBuf], opts: &MachineRootsOpts) -> MachineRoots {
     let mut enroll = Vec::new();
     let mut skipped_missing = Vec::new();
     let mut refused = Vec::new();
-    // Conventional paths stay labeled from the table even when this call does
-    // not enroll that provider, so a known ~/.pi is never retagged tracked.
+    // Every conventional path is claimed, including providers this call does
+    // not enroll. Unselected paths are omitted from the result; claiming them
+    // stops a known path at that location from being re-added as `tracked`.
     let mut claimed: Vec<PathBuf> = Vec::new();
 
     for provider in ENROLLABLE_PROVIDERS {
@@ -528,11 +534,9 @@ pub fn machine_roots_in(home: &Path, known: &[PathBuf], opts: &MachineRootsOpts)
     }
 }
 
-/// Else branch of `context-pack --refresh`: [`provider_roots_in`] for each
-/// origin (including that origin's bot extras) plus `known` paths that exist.
-///
-/// Does not read enrollment policy, does not call [`machine_roots_in`], and
-/// does not accept `--refresh-root` paths.
+/// For each origin, conventional stores that exist plus that provider's bot
+/// extras, then `known` paths that exist. Duplicates are dropped. Origin
+/// order is preserved.
 pub fn refresh_roots(home: &Path, origins: &[&str], known: &[PathBuf]) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for provider in origins {
@@ -559,33 +563,35 @@ fn provider_selected(opts: &MachineRootsOpts, provider: &str) -> bool {
         .any(|name| canonical_enroll_id(name) == Some(provider))
 }
 
-/// `None` for `generic`, `generic_cli`, and any id outside the eleven.
+/// `None` when the id is ignored (`generic`, `generic_cli`) or not enrollable.
 fn canonical_enroll_id(name: &str) -> Option<&'static str> {
     let lower = name.trim().to_ascii_lowercase();
-    let aliased = match lower.as_str() {
-        "claude" => "claude-code",
-        "opencode2" => "opencode",
-        "generic" | "generic_cli" => return None,
-        other => other,
-    };
+    if matches!(lower.as_str(), "generic" | "generic_cli") {
+        return None;
+    }
+    let aliased = provider_alias(&lower);
     ENROLLABLE_PROVIDERS
         .iter()
         .copied()
         .find(|id| *id == aliased)
 }
 
-fn provider_name_excluded(provider: &str, names: &[String]) -> bool {
+fn provider_list_excluded(provider: &str, names: &[String]) -> bool {
     let provider = provider.to_ascii_lowercase();
     names
         .iter()
         .any(|name| name.to_ascii_lowercase() == provider)
 }
 
-fn path_substring_excluded(path: &Path, needles: &[String]) -> bool {
+fn excluded_path_needle<'a>(path: &Path, needles: &'a [String]) -> Option<&'a str> {
     let hay = path.to_string_lossy().to_ascii_lowercase();
-    needles.iter().any(|needle| {
-        let needle = needle.to_ascii_lowercase();
-        !needle.is_empty() && hay.contains(&needle)
+    needles.iter().find_map(|needle| {
+        let folded = needle.to_ascii_lowercase();
+        if !folded.is_empty() && hay.contains(&folded) {
+            Some(needle.as_str())
+        } else {
+            None
+        }
     })
 }
 
@@ -599,7 +605,7 @@ fn admit(
     path: PathBuf,
 ) {
     if matches!(origin, RootOrigin::Conventional | RootOrigin::Bot)
-        && provider_name_excluded(provider, &opts.exclude_providers)
+        && provider_list_excluded(provider, &opts.exclude_providers)
     {
         refused.push(RefusedRoot {
             provider: provider.to_string(),
@@ -610,7 +616,7 @@ fn admit(
         });
         return;
     }
-    if path_substring_excluded(&path, &opts.exclude_path_substrings) {
+    if excluded_path_needle(&path, &opts.exclude_path_substrings).is_some() {
         refused.push(RefusedRoot {
             provider: provider.to_string(),
             class,
@@ -634,38 +640,22 @@ fn admit(
 fn bot_roots(home: &Path, opts: &MachineRootsOpts) -> Vec<MachineRoot> {
     let assistants = assistant_roots(home);
     let mut roots = Vec::new();
-    {
-        let mut push = |provider: &str, paths: Vec<PathBuf>| {
-            if !provider_selected(opts, provider) {
-                return;
+    for provider in ["opencode", "dsh", "openclaw", "pi-durable"] {
+        if !provider_selected(opts, provider) {
+            continue;
+        }
+        let class = support_class(provider);
+        for path in bot_extra_dirs(home, &assistants, provider) {
+            if roots.iter().any(|root: &MachineRoot| root.path == path) {
+                continue;
             }
-            let class = support_class(provider);
-            for path in paths {
-                if roots.iter().any(|root: &MachineRoot| root.path == path) {
-                    continue;
-                }
-                roots.push(MachineRoot {
-                    provider: provider.to_string(),
-                    path,
-                    origin: RootOrigin::Bot,
-                    class,
-                });
-            }
-        };
-        push(
-            "opencode",
-            dirs_under(
-                &assistants,
-                &[".home/.local/share/opencode", ".local/share/opencode"],
-            ),
-        );
-        push("dsh", dsh_session_roots(home));
-        push("openclaw", dirs_under(&assistants, &[".openclaw"]));
-        push("openclaw", openclaw_state_dirs(home));
-        push(
-            "pi-durable",
-            dirs_under(&assistants, &[".harness-relay/pi-durable/sessions"]),
-        );
+            roots.push(MachineRoot {
+                provider: provider.to_string(),
+                path,
+                origin: RootOrigin::Bot,
+                class,
+            });
+        }
     }
     roots.sort_by(|a, b| a.path.cmp(&b.path));
     roots
@@ -722,21 +712,12 @@ impl IngestConfig {
     }
 
     pub fn path_excluded(&self, path: &Path) -> Option<String> {
-        let s = path.to_string_lossy().to_ascii_lowercase();
-        for needle in &self.exclude_path_substrings {
-            let n = needle.to_ascii_lowercase();
-            if !n.is_empty() && s.contains(&n) {
-                return Some(format!("path matches exclude_path_substrings: {needle}"));
-            }
-        }
-        None
+        excluded_path_needle(path, &self.exclude_path_substrings)
+            .map(|needle| format!("path matches exclude_path_substrings: {needle}"))
     }
 
     pub fn provider_excluded(&self, provider: &str) -> bool {
-        let p = provider.to_ascii_lowercase();
-        self.exclude_providers
-            .iter()
-            .any(|x| x.to_ascii_lowercase() == p)
+        provider_list_excluded(provider, &self.exclude_providers)
     }
 }
 
