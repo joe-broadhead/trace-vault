@@ -81,8 +81,9 @@ struct EnrollmentFile {
     created_at: Option<String>,
 }
 
-/// `Option` would accept a missing key as `None`. This type is not `Option`,
-/// so a missing `supervisor` key stays corrupt, while JSON null stays valid.
+/// JSON null means no unit. Not `Option` and not `#[serde(default)]`: an
+/// absent key must stay an error. See `Deserialize` — forwarding to
+/// `Option::deserialize` would accept that absent key.
 #[derive(Debug, Clone, PartialEq)]
 struct Supervisor(Option<SupervisorUnit>);
 
@@ -97,8 +98,9 @@ impl Serialize for Supervisor {
 
 impl<'de> Deserialize<'de> for Supervisor {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // `Option::deserialize` treats a missing field as None. `Value` does
-        // not, so a missing `supervisor` key stays corrupt while JSON null is valid.
+        // `missing_field` calls this impl. `Option::deserialize` hits
+        // `deserialize_option` and becomes None. `Value` hits `deserialize_any`
+        // and stays a hard error. JSON null is still no unit.
         let value = serde_json::Value::deserialize(deserializer)?;
         if value.is_null() {
             return Ok(Self(None));
@@ -256,7 +258,7 @@ pub(crate) fn command_enroll(
         Ok(unit) => {
             file.supervisor = Supervisor(Some(unit.clone()));
             if let Err(err) = write_enrollment_file(vault_dir, &file) {
-                rollback_unit(&unit);
+                let _ = release_unit(&unit, false);
                 file.supervisor = Supervisor(None);
                 let _ = write_enrollment_file(vault_dir, &file);
                 eprintln!("supervisor install failed: {err:#}");
@@ -364,7 +366,7 @@ pub(crate) fn command_unenroll(vault_dir: &Path) -> Result<i32> {
     }
     if let Some(unit) = &file.supervisor.0 {
         // A missing unit still drops the policy. Evidence files are not the unit.
-        unload_recorded_unit(unit)?;
+        release_unit(unit, true)?;
     }
     fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     remove_supervisor_logs(vault_dir);
@@ -1221,31 +1223,25 @@ fn install_launchd(
     let dir = launch_agents_dir(home);
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let plist_path = dir.join(format!("{label}.plist"));
+    // Any `?` after the path exists, including a spawn error, drops this and
+    // removes the plist. `write_owner_file` stays a plain write.
+    let mut guard = InstallGuard::arm(SupervisorUnit {
+        kind: SupervisorKind::Launchd,
+        label: label.to_string(),
+        unit_path: plist_path.clone(),
+    });
     let body = render_launchd_plist(label, binary, vault, interval_secs);
     write_owner_file(&plist_path, body.as_bytes())?;
     let domain = gui_domain();
     let service = format!("{domain}/{label}");
     // A rewrite bootouts the loaded job first. Missing is not a failure.
     let _ = run_tool("launchctl", &["bootout", &service]);
-    let boot = run_tool(
-        "launchctl",
-        &["bootstrap", &domain, &plist_path.display().to_string()],
-    )?;
+    let plist_arg = plist_path.display().to_string();
+    let boot = run_tool("launchctl", &["bootstrap", &domain, &plist_arg])?;
     if !boot.ok() {
-        rollback_launchd(label, &plist_path);
         bail!("launchctl bootstrap failed: {}", boot.stderr.trim());
     }
-    Ok(SupervisorUnit {
-        kind: SupervisorKind::Launchd,
-        label: label.to_string(),
-        unit_path: plist_path,
-    })
-}
-
-fn rollback_launchd(label: &str, plist_path: &Path) {
-    let service = format!("{}/{}", gui_domain(), label);
-    let _ = run_tool("launchctl", &["bootout", &service]);
-    let _ = fs::remove_file(plist_path);
+    Ok(guard.disarm())
 }
 
 fn install_systemd(
@@ -1259,6 +1255,11 @@ fn install_systemd(
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let service_path = dir.join(format!("{label}.service"));
     let timer_path = dir.join(format!("{label}.timer"));
+    let mut guard = InstallGuard::arm(SupervisorUnit {
+        kind: SupervisorKind::Systemd,
+        label: label.to_string(),
+        unit_path: timer_path.clone(),
+    });
     write_owner_file(
         &service_path,
         render_systemd_service(binary, vault).as_bytes(),
@@ -1267,32 +1268,42 @@ fn install_systemd(
     let timer_unit = format!("{label}.timer");
     let reload = run_tool("systemctl", &["--user", "daemon-reload"])?;
     if !reload.ok() {
-        rollback_systemd(label, &dir);
         bail!("systemctl daemon-reload failed: {}", reload.stderr.trim());
     }
     let enable = run_tool("systemctl", &["--user", "enable", "--now", &timer_unit])?;
     // Exit 0 is not enough. The timer is installed only when enable linked it
-    // under timers.target.wants. The service is never enabled.
+    // under timers.target.wants. The service is never enabled or started.
     if !enable.ok() || !systemd_timer_wants_link(&dir, label) {
-        rollback_systemd(label, &dir);
         bail!(
             "systemd timer {label} was not installed (enable status {:?})",
             enable.code
         );
     }
-    Ok(SupervisorUnit {
-        kind: SupervisorKind::Systemd,
-        label: label.to_string(),
-        unit_path: timer_path,
-    })
+    Ok(guard.disarm())
 }
 
-fn rollback_systemd(label: &str, dir: &Path) {
-    let timer_unit = format!("{label}.timer");
-    let _ = run_tool("systemctl", &["--user", "disable", "--now", &timer_unit]);
-    let _ = fs::remove_file(dir.join(format!("{label}.service")));
-    let _ = fs::remove_file(dir.join(&timer_unit));
-    let _ = fs::remove_file(dir.join("timers.target.wants").join(timer_unit));
+/// Armed until bootstrap or the wants symlink succeeds. Drop stops the label
+/// and deletes its unit files, including a partial write.
+struct InstallGuard {
+    unit: Option<SupervisorUnit>,
+}
+
+impl InstallGuard {
+    fn arm(unit: SupervisorUnit) -> Self {
+        Self { unit: Some(unit) }
+    }
+
+    fn disarm(&mut self) -> SupervisorUnit {
+        self.unit.take().expect("install guard disarmed twice")
+    }
+}
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        if let Some(unit) = self.unit.take() {
+            let _ = release_unit(&unit, false);
+        }
+    }
 }
 
 fn systemd_timer_wants_link(unit_dir: &Path, label: &str) -> bool {
@@ -1304,24 +1315,11 @@ fn systemd_timer_wants_link(unit_dir: &Path, label: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn rollback_unit(unit: &SupervisorUnit) {
-    if let Err(err) = unload_recorded_unit(unit) {
-        eprintln!("supervisor rollback: {err:#}");
-        remove_unit_files(unit);
-    }
-}
-
-fn unload_recorded_unit(unit: &SupervisorUnit) -> Result<()> {
-    let tool = stop_unit(unit)?;
-    if !tool.ok() && !missing_unit(&tool.stderr, &unit.unit_path) {
-        bail!("unload {}: {}", unit.label, tool.stderr.trim());
-    }
-    remove_unit_files(unit);
-    Ok(())
-}
-
-fn stop_unit(unit: &SupervisorUnit) -> Result<ToolResult> {
-    match unit.kind {
+/// Stop the label and delete its unit files. `strict` is unenroll: a spawn
+/// error or a loaded unit that did not stop leaves the files and returns Err.
+/// Install rollback passes false and still deletes.
+fn release_unit(unit: &SupervisorUnit, strict: bool) -> Result<()> {
+    let stopped = match unit.kind {
         SupervisorKind::Launchd => {
             let target = format!("{}/{}", gui_domain(), unit.label);
             run_tool("launchctl", &["bootout", &target])
@@ -1329,6 +1327,24 @@ fn stop_unit(unit: &SupervisorUnit) -> Result<ToolResult> {
         SupervisorKind::Systemd => {
             let timer = format!("{}.timer", unit.label);
             run_tool("systemctl", &["--user", "disable", "--now", &timer])
+        }
+    };
+    match stopped {
+        Ok(tool) if tool.ok() || missing_unit(&tool.stderr, &unit.unit_path) => {
+            remove_unit_files(unit);
+            Ok(())
+        }
+        Ok(tool) if strict => bail!("unload {}: {}", unit.label, tool.stderr.trim()),
+        Ok(tool) => {
+            eprintln!("supervisor rollback: {}", tool.stderr.trim());
+            remove_unit_files(unit);
+            Ok(())
+        }
+        Err(err) if strict => Err(err),
+        Err(err) => {
+            eprintln!("supervisor rollback: {err:#}");
+            remove_unit_files(unit);
+            Ok(())
         }
     }
 }
@@ -1423,7 +1439,7 @@ fn render_systemd_service(binary: &str, vault: &str) -> String {
 
 fn render_systemd_timer(interval_secs: u64) -> String {
     format!(
-        "[Timer]\nOnActiveSec={interval_secs}s\nOnUnitActiveSec={interval_secs}s\nPersistent=false\n\n[Install]\nWantedBy=timers.target\n"
+        "[Timer]\nOnActiveSec={interval_secs}s\nOnUnitActiveSec={interval_secs}s\nAccuracySec=1s\nPersistent=false\n\n[Install]\nWantedBy=timers.target\n"
     )
 }
 
@@ -1592,15 +1608,16 @@ fn remove_supervisor_logs(vault_dir: &Path) {
 struct SeamState {
     host: SupervisorHost,
     fail_bootstrap: bool,
+    /// `run_tool` returns `Err` after recording the call. The unit file is
+    /// already on disk by then.
+    spawn_error: bool,
     omit_wants_symlink: bool,
     unit_dir: Option<PathBuf>,
-    loaded: Vec<String>,
     calls: Vec<Vec<String>>,
 }
 
 #[cfg(test)]
 struct SeamSnapshot {
-    loaded: Vec<String>,
     calls: Vec<Vec<String>>,
 }
 
@@ -1635,7 +1652,6 @@ fn seam_host() -> Option<SupervisorHost> {
 fn seam_snapshot() -> Option<SeamSnapshot> {
     SUPERVISOR_SEAM.with(|slot| {
         slot.borrow().as_ref().map(|state| SeamSnapshot {
-            loaded: state.loaded.clone(),
             calls: state.calls.clone(),
         })
     })
@@ -1653,20 +1669,16 @@ fn seam_run_tool(program: &str, args: &[&str]) -> Result<ToolResult> {
                 .chain(args.iter().copied().map(str::to_string))
                 .collect(),
         );
+        if seam.spawn_error {
+            bail!("supervisor tool failed to spawn");
+        }
         if program == "launchctl" && args.first() == Some(&"bootout") {
-            seam.loaded.clear();
             return Ok(ToolResult {
                 code: Some(0),
                 stderr: String::new(),
             });
         }
         if program == "launchctl" && args.first() == Some(&"bootstrap") {
-            let label = args
-                .get(2)
-                .and_then(|path| Path::new(path).file_stem())
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            seam.loaded.push(label);
             if seam.fail_bootstrap {
                 return Ok(ToolResult {
                     code: Some(1),
@@ -1711,7 +1723,6 @@ fn seam_run_tool(program: &str, args: &[&str]) -> Result<ToolResult> {
                     let _ = fs::remove_file(dir.join("timers.target.wants").join(unit));
                 }
             }
-            seam.loaded.clear();
             return Ok(ToolResult {
                 code: Some(0),
                 stderr: String::new(),
@@ -2124,11 +2135,19 @@ mod tests {
         SeamState {
             host,
             fail_bootstrap: false,
+            spawn_error: false,
             omit_wants_symlink: false,
             unit_dir,
-            loaded: Vec::new(),
             calls: Vec::new(),
         }
+    }
+
+    fn assert_dir_empty(dir: &Path) {
+        if !dir.exists() {
+            return;
+        }
+        let left: Vec<_> = fs::read_dir(dir).unwrap().collect();
+        assert!(left.is_empty(), "{} not empty: {left:?}", dir.display());
     }
 
     fn calls_text(calls: &[Vec<String>]) -> String {
@@ -2162,11 +2181,6 @@ mod tests {
         assert!(value["supervisor"].is_null(), "{value}");
         assert!(value.get("unit_path").is_none());
         let snap = seam_snapshot().unwrap();
-        assert!(
-            snap.loaded.is_empty(),
-            "half-loaded label: {:?}",
-            snap.loaded
-        );
         let rendered = calls_text(&snap.calls);
         let boot_at = rendered
             .rfind("launchctl bootout")
@@ -2180,6 +2194,72 @@ mod tests {
             let left: Vec<_> = fs::read_dir(&agents).unwrap().collect();
             assert!(left.is_empty(), "plist left behind: {left:?}");
         }
+    }
+
+    #[test]
+    fn tool_spawn_error_after_unit_file_rolls_back() {
+        let home = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let home_canon = home.path().canonicalize().unwrap();
+        {
+            let _guard = install_seam(SeamState {
+                spawn_error: true,
+                ..seam_ok(SupervisorHost::Launchd, None)
+            });
+            let code = command_enroll(
+                &home_canon,
+                vault.path(),
+                &commit_with_supervisor(),
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(code, 1);
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(enrollment_path(vault.path())).unwrap()).unwrap();
+            assert!(value["supervisor"].is_null(), "{value}");
+            assert_dir_empty(&launch_agents_dir(&home_canon));
+            let rendered = calls_text(&seam_snapshot().unwrap().calls);
+            assert!(rendered.contains("launchctl bootstrap"), "{rendered}");
+            let boot_at = rendered
+                .rfind("launchctl bootout")
+                .expect("rollback bootout");
+            let strap_at = rendered
+                .rfind("launchctl bootstrap")
+                .expect("bootstrap attempt");
+            assert!(boot_at > strap_at, "{rendered}");
+        }
+        let home = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let home_canon = home.path().canonicalize().unwrap();
+        let session = home_canon.join(".dsh/sessions/proj/sess");
+        fs::create_dir_all(&session).unwrap();
+        fs::write(session.join("session.jsonl.zstd"), b"not-a-zstd-frame").unwrap();
+        let unit_dir = systemd_user_dir(&home_canon);
+        let _guard = install_seam(SeamState {
+            spawn_error: true,
+            ..seam_ok(SupervisorHost::Systemd, Some(unit_dir.clone()))
+        });
+        let code = command_enroll(
+            &home_canon,
+            vault.path(),
+            &commit_with_supervisor(),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            code, 2,
+            "ingest error must not be hidden by the spawn failure"
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(enrollment_path(vault.path())).unwrap()).unwrap();
+        assert!(value["supervisor"].is_null(), "{value}");
+        assert_dir_empty(&unit_dir);
+        let rendered = calls_text(&seam_snapshot().unwrap().calls);
+        assert!(rendered.contains("daemon-reload"), "{rendered}");
+        assert!(rendered.contains("disable"), "{rendered}");
+        assert!(!rendered.contains(" start "), "{rendered}");
     }
 
     #[test]
@@ -2233,6 +2313,7 @@ mod tests {
         let timer = render_systemd_timer(60);
         assert!(timer.contains("OnActiveSec="), "{timer}");
         assert!(timer.contains("OnUnitActiveSec="), "{timer}");
+        assert!(timer.contains("AccuracySec=1s"), "{timer}");
         assert!(timer.contains("Persistent=false"), "{timer}");
         assert!(timer.contains("[Install]"), "{timer}");
         assert!(timer.contains("WantedBy=timers.target"), "{timer}");
@@ -2323,6 +2404,7 @@ mod tests {
             let timer = fs::read_to_string(unit_path).unwrap();
             assert!(timer.contains("WantedBy=timers.target"), "{timer}");
             assert!(timer.contains("OnActiveSec="), "{timer}");
+            assert!(timer.contains("AccuracySec=1s"), "{timer}");
             assert!(timer.contains("Persistent=false"), "{timer}");
             let snap = seam_snapshot().unwrap();
             assert!(!snap.calls.iter().any(|call| {
@@ -2411,7 +2493,6 @@ mod tests {
         assert!(!plist.contains("supervisor.log"), "{plist}");
         assert!(plist.contains("--enrolled"), "{plist}");
         let snap = seam_snapshot().unwrap();
-        assert_eq!(snap.loaded, vec![label.to_string()]);
         let joined: Vec<String> = snap.calls.iter().map(|call| call.join(" ")).collect();
         let last_boot = joined
             .iter()
