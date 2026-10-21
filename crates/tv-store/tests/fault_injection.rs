@@ -1,27 +1,17 @@
 //! Product durability / fault-boundary tests (M4).
-//! Named boundaries: batch atomicity, migrate fail-closed, backup/restore,
-//! encryption write path, hostile inputs, lock contention simulation,
-//! mid-sequence interrupt (second process cannot take lock).
+//! Named boundaries: batch atomicity, backup/restore, encryption write path,
+//! hostile inputs, lock contention simulation, mid-sequence interrupt
+//! (second process cannot take lock). Migrate fail-closed lives in
+//! `migrate.rs`.
 
 use std::fs;
-use std::process::Command;
 use tempfile::tempdir;
 use tv_domain::hash::ContentHash;
 use tv_domain::raw::{ParseState, ProvenanceCoordinate, RawPayload, RawRecordEnvelope};
 use tv_domain::source::{SourceCursor, SourceKind, SourceObject};
 use tv_domain::time::now_utc;
 use tv_store::security::{decrypt_blob, encrypt_blob, is_hostile_path};
-use tv_store::{migrate, Vault};
-
-#[test]
-fn migrate_fresh_and_reject_newer() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    migrate(&conn).unwrap();
-    let v: i32 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
-    assert!(v >= 3);
-}
+use tv_store::Vault;
 
 #[test]
 fn crash_boundary_batch_idempotent() {
@@ -446,6 +436,22 @@ fn backup_restore_roundtrip() {
     fs::write(blobs.join("abblobhash"), b"blob-bytes").unwrap();
     let rep = v.backup_to(bak.path()).unwrap();
     assert!(rep.path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&rep.path), 0o600);
+        let man = bak
+            .path()
+            .join(format!("vault-backup-{}.manifest.json", rep.backup_id));
+        assert_eq!(mode(&man), 0o600);
+        let blob = bak
+            .path()
+            .join(format!("blobs-{}", rep.backup_id))
+            .join("ab")
+            .join("abblobhash");
+        assert_eq!(mode(&blob), 0o600);
+    }
     assert!(
         bak.path().join(format!("blobs-{}", rep.backup_id)).exists(),
         "backup must copy blobs sibling"
@@ -628,31 +634,30 @@ fn post_commit_interrupt_leaves_consistent_counts() {
     assert_eq!(v.status().unwrap().raw_records, 5);
 }
 
-/// External sqlite3 corruption is detected by verify when orphans exist.
+/// An event whose raw record and session are missing cannot be opened.
+/// `migrate` runs `PRAGMA foreign_key_check` and fails closed before verify.
 #[test]
-fn verify_detects_orphan_after_manual_db_tamper() {
+fn open_fails_closed_when_an_event_points_at_a_missing_raw() {
     let dir = tempdir().unwrap();
     let v = Vault::init(dir.path()).unwrap();
     drop(v);
     let db = dir.path().join("vault.sqlite3");
-    let status = Command::new("sqlite3")
-        .arg(&db)
-        .arg(
-            "PRAGMA foreign_keys=OFF; \
-             INSERT INTO events(id, session_id, sequence, event_type, native_type, occurred_at, content_hash_algo, content_hash_hex, payload_json, parent_event_id, raw_record_id) \
-             VALUES ('e1',NULL,0,'x','x',NULL,'sha256','deadbeef','{}',NULL,'missing');",
-        )
-        .status();
-    if status.map(|s| s.success()).unwrap_or(false) {
-        let v2 = Vault::open(dir.path()).unwrap();
-        let rep = v2.verify().unwrap();
-        assert!(
-            !rep.ok
-                || rep.foreign_key_violations > 0
-                || rep.events_without_raw > 0
-                || !rep.notes.is_empty(),
-            "expected verify to flag orphan: {:?}",
-            rep
-        );
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+    conn.execute(
+        "INSERT INTO events(id, session_id, sequence, event_type, native_type, occurred_at, content_hash_algo, content_hash_hex, payload_json, parent_event_id, raw_record_id) \
+         VALUES ('e1','s-missing',0,'x','x',NULL,'sha256','deadbeef','{}',NULL,'missing')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    match Vault::open(dir.path()) {
+        Err(tv_store::vault::StoreError::Migrate(
+            tv_store::migrate::MigrateError::Interrupted(msg),
+        )) => {
+            assert!(msg.contains("foreign key"), "{msg}");
+        }
+        Err(err) => panic!("expected fail-closed open, got {err}"),
+        Ok(_) => panic!("expected fail-closed open"),
     }
 }

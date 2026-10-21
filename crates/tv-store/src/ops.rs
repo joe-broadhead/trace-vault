@@ -66,6 +66,7 @@ impl Vault {
             let backup = rusqlite::backup::Backup::new(src, &mut dst)?;
             backup.run_to_completion(100, std::time::Duration::from_millis(1), None)?;
         }
+        crate::security::restrict_owner_file(&dest);
         // copy blobs dir if present
         let blobs_src = self.root.join("blobs");
         if blobs_src.exists() {
@@ -128,6 +129,7 @@ impl Vault {
         });
         let man_path = dest_dir.join(format!("vault-backup-{id}.manifest.json"));
         fs::write(&man_path, serde_json::to_string_pretty(&manifest).unwrap())?;
+        crate::security::restrict_owner_file(&man_path);
         Ok(BackupReport {
             backup_id: id,
             path: dest,
@@ -428,6 +430,7 @@ impl Vault {
 
 fn copy_dir(src: &Path, dst: &Path) -> Result<(), crate::vault::StoreError> {
     fs::create_dir_all(dst)?;
+    crate::security::restrict_owner_dir(dst);
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
@@ -435,7 +438,8 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<(), crate::vault::StoreError> {
         if ty.is_dir() {
             copy_dir(&entry.path(), &to)?;
         } else {
-            fs::copy(entry.path(), to)?;
+            fs::copy(entry.path(), &to)?;
+            crate::security::restrict_owner_file(&to);
         }
     }
     Ok(())

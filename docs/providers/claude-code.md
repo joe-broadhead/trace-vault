@@ -15,7 +15,7 @@
 ## Semantics
 - Claude Code 2.1.296 on 2026-10-20 matched the existing fixture shape. Parser stays `0.2.0`. The GA class was not re-qualified.
 - UUID / sessionId / type-driven normalization
-- Tool use and results paired in derivation when ids allow
+- Tool use and results are emitted by the adapter when a content block has `tool_use` or `tool_result` and an id
 - Malformed lines quarantine / fail closed without drop of other lines
 
 ## Privacy

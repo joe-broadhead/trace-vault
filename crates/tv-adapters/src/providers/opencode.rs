@@ -25,7 +25,7 @@ impl Adapter for OpenCodeAdapter {
             self.parser_version(),
             vec!["sqlite_db".into()],
             true,
-            true,
+            false,
             false,
             16 * 1024 * 1024,
             vec!["opencode-sqlite-v1".into()],

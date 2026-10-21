@@ -24,7 +24,7 @@ impl Adapter for ClaudeCodeAdapter {
             self.parser_version(),
             vec!["jsonl_file".into()],
             true,
-            true,
+            false,
             true,
             16 * 1024 * 1024,
             vec!["claude-code-jsonl-v1".into()],

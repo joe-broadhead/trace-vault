@@ -17,7 +17,6 @@ pub enum CanonicalEntity {
     Event(EventEntity),
     Edge(EdgeEntity),
     ToolExecution(ToolExecutionEntity),
-    Occurrence(OccurrenceEntity),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,14 +61,4 @@ pub struct ToolExecutionEntity {
     pub tool_name: Option<String>,
     pub status: String,
     pub metadata: Value,
-}
-
-/// An observation of an (possibly already-known) native event in a new context.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct OccurrenceEntity {
-    pub id: String,
-    pub canonical_event_id: String,
-    pub raw_record_id: String,
-    pub context: String,
-    pub is_copied_ancestry: bool,
 }

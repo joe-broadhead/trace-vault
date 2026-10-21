@@ -68,11 +68,10 @@ pub fn session_id(installation_id: &str, provider: &str, native: &str) -> String
 /// with the logical session id, and emit a canonical `handoff` edge from the
 /// origin session to it.
 ///
-/// Format-agnostic on purpose. The marker is inert text to any harness, and the
-/// serialized JSON contains it verbatim (none of its characters are JSON-escaped),
-/// so searching the serialized value works for every provider shape rather than
-/// needing per-adapter text extraction. Call this once per ingested row with the
-/// row's own value; it is a no-op unless that value actually contains a marker.
+/// Format-agnostic on purpose. The walk accepts only a JSON string that begins
+/// with the marker, so a conversation that quotes the marker mid-text is not a
+/// handoff. Call this once per ingested row, on that row's own emissions, with
+/// the row's own value. It is a no-op unless that value contains a marker.
 pub fn apply_handoff_to_emissions(value: &Value, emissions: &mut Vec<CanonicalEmission>) {
     let Some(marker) = handoff_marker_in(value) else {
         return;

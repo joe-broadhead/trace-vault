@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use tv_adapters::providers::{
-    CodexAdapter, GrokAdapter, HermesAdapter, OpenCodeAdapter, PiAdapter,
+    CodexAdapter, GrokAdapter, HermesAdapter, OpenClawAdapter, OpenCodeAdapter, PiAdapter,
 };
 use tv_adapters::sdk::{Adapter, AdapterContext, JsonlLine};
 use tv_domain::canonical::CanonicalEntity;
@@ -182,6 +182,81 @@ fn opencode_v2_parent_id_is_the_session_parent() {
         CanonicalEntity::Session(s) => {
             s.id == child && s.parent_session_id.as_deref() == Some(parent.as_str())
         }
+        _ => false,
+    });
+    assert!(found, "{ems:?}");
+}
+
+#[test]
+fn openclaw_subagent_run_is_its_own_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("openclaw.sqlite");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE subagent_runs (
+            id TEXT,
+            parent_session_id TEXT,
+            status TEXT,
+            meta_json TEXT
+         );
+         INSERT INTO subagent_runs (id, parent_session_id, status) VALUES ('run-1', 'parent-1', 'ok');",
+    )
+    .unwrap();
+    drop(conn);
+    let adapter = OpenClawAdapter;
+    let (_raws, ems, _) = adapter
+        .read_sqlite_batch(
+            &ctx("openclaw", path, SourceKind::SqliteDb),
+            &SourceCursor::start(),
+            10,
+        )
+        .unwrap();
+    let run = tv_adapters::providers::common::session_id("inst", "openclaw", "run-1");
+    let parent = tv_adapters::providers::common::session_id("inst", "openclaw", "parent-1");
+    let found = ems.iter().any(|e| match &e.entity {
+        CanonicalEntity::Session(s) => {
+            s.id == run
+                && s.native_session_id.as_deref() == Some("run-1")
+                && s.parent_session_id.as_deref() == Some(parent.as_str())
+        }
+        _ => false,
+    });
+    assert!(found, "{ems:?}");
+}
+
+#[test]
+fn openclaw_sqlite_replay_reads_a_leading_handoff_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("openclaw.sqlite");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let payload =
+        r#"{"text":"[trace-vault:handoff v1 pack=cp_abc origin=sess_origin logical=ls_1]\nhello"}"#;
+    conn.execute(
+        "CREATE TABLE acp_replay_events (
+            session_id TEXT,
+            seq INTEGER,
+            type TEXT,
+            payload TEXT
+         )",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO acp_replay_events (session_id, seq, type, payload) VALUES (?1, 1, 'message', ?2)",
+        rusqlite::params!["sess", payload],
+    )
+    .unwrap();
+    drop(conn);
+    let adapter = OpenClawAdapter;
+    let (_raws, ems, _) = adapter
+        .read_sqlite_batch(
+            &ctx("openclaw", path, SourceKind::SqliteDb),
+            &SourceCursor::start(),
+            10,
+        )
+        .unwrap();
+    let found = ems.iter().any(|e| match &e.entity {
+        CanonicalEntity::Edge(edge) => edge.edge_type == "handoff" && edge.from_id == "sess_origin",
         _ => false,
     });
     assert!(found, "{ems:?}");

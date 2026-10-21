@@ -1025,41 +1025,6 @@ impl Vault {
         }))
     }
 
-    /// True if a non-expired raw_record tombstone exists.
-    pub fn has_active_tombstone(&self, raw_record_id: &str) -> Result<bool, StoreError> {
-        let row: Option<String> = self
-            .conn()
-            .query_row(
-                "SELECT provenance_json FROM tombstones
-                 WHERE entity_kind='raw_record' AND entity_id=?1",
-                [raw_record_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(prov_s) = row else {
-            return Ok(false);
-        };
-        let prov: serde_json::Value =
-            serde_json::from_str(&prov_s).unwrap_or(serde_json::json!({}));
-        let expires = prov.get("expires_at").and_then(|x| x.as_str());
-        Ok(tombstone_not_expired(expires))
-    }
-
-    /// Drop tombstone for raw id (explicit rescan override).
-    pub fn lift_tombstone(&self, raw_record_id: &str) -> Result<bool, StoreError> {
-        let n = self.conn().execute(
-            "DELETE FROM tombstones WHERE entity_kind='raw_record' AND entity_id=?1",
-            [raw_record_id],
-        )?;
-        if n > 0 {
-            self.audit(
-                "lift_tombstone",
-                serde_json::json!({"raw_record_id": raw_record_id}),
-            )?;
-        }
-        Ok(n > 0)
-    }
-
     /// Remove expired tombstones (returns count).
     pub fn purge_expired_tombstones(&self) -> Result<u64, StoreError> {
         let rows: Vec<(String, String)> = {
@@ -1097,6 +1062,32 @@ pub(crate) fn tombstone_not_expired(expires_at: Option<&str>) -> bool {
     match chrono::DateTime::parse_from_rfc3339(exp) {
         Ok(dt) => dt.with_timezone(&chrono::Utc) > now_utc(),
         Err(_) => true, // unparseable ⇒ keep active (fail closed for privacy)
+    }
+}
+
+/// Owner-read/write. A permissions failure is ignored, matching vault init.
+pub(crate) fn restrict_owner_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Owner-only directory. A permissions failure is ignored, matching vault init.
+pub(crate) fn restrict_owner_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
 }
 

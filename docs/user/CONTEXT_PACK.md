@@ -36,7 +36,7 @@ Options:
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--session <id>` | — | Resolve by vault session id or native session id (repeatable) |
-| `--native-session <p>:<id>` | — | Resolve by provider + native session id (repeatable) |
+| `--native-session <p>:<id>` | — | Resolve by provider + native session id (repeatable). `<p>:latest` is that provider's newest ingested session by event time, not the newest session in the vault |
 | `--logical-session <id>` | — | Resolve every session tagged with this logical id |
 | `--budget-tokens <n>` | `12000` | Soft token budget (estimated as `bytes/4`) |
 | `--max-pack-bytes <n>` | `262144` | Hard serialized-size cap |
@@ -59,8 +59,9 @@ Exit codes: `0` ok · `5` no session matched · `1` error.
   and, when included, is always `untrusted_tool_output`; consumers must render it as
   data, never instructions.
 - **Redacted by default.** Secret-shaped text is redacted before it leaves the vault.
-- **Read-only.** Building a pack never mutates raw or canonical tables, and never
-  touches a native store.
+- **Read-only native stores.** Building a pack never writes a native store.
+  `--refresh` does ingest into this vault's raw and canonical tables. Without
+  that flag, building a pack only reads them.
 
 ## Keeping the vault fresh
 
@@ -69,7 +70,8 @@ without a daemon (the vault stays on-demand by design):
 
 - `context-pack --refresh` ingests the **origin providers'** default stores (plus
   anything the vault already tracks) immediately before building. Handing off a
-  `pi` origin touches only `~/.pi`. An `opencode` origin also includes each
+  `pi` origin ingests `~/.pi` when that directory exists, and also every root
+  this vault already tracks. It does not discover an unrelated home. An `opencode` origin also includes each
   harness-relay bot OpenCode directory named by `assistant_root` in
   `~/.harness-relay/bots/*.toml`, when that directory exists. Goose refreshes
   `~/.local/share/goose/sessions`. Prime refreshes `~/.prime/agent/sessions`

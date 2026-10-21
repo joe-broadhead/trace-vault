@@ -174,7 +174,7 @@ trace-vault search "query"          # FTS over redacted canonical text
 trace-vault sessions [--limit N] | session <id> | lineage <id>
 trace-vault repositories | files | usage | context-pack
 
-trace-vault export <kind> | backup --out DIR | restore <backup> | gc | retention
+trace-vault export --out DIR | backup --out DIR | restore --from BACKUP --to DIR | gc | retention
 trace-vault delete --raw-record-id <id>      # provenance tombstone
 trace-vault tombstones
 trace-vault encrypt-key | support-bundle --out FILE

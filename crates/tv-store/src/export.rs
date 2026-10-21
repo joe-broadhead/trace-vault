@@ -205,6 +205,7 @@ fn write_bytes(
 ) -> Result<ExportFile, crate::vault::StoreError> {
     let path = dir.join(name);
     fs::write(&path, bytes)?;
+    crate::security::restrict_owner_file(&path);
     Ok(ExportFile {
         path: name.into(),
         sha256: ContentHash::sha256_bytes(bytes).hex,

@@ -5,12 +5,6 @@ use std::path::Path;
 pub enum BlobError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
-    #[error("sqlite: {0}")]
-    Sqlite(#[from] rusqlite::Error),
-    #[error("integrity: expected {expected} got {actual}")]
-    Integrity { expected: String, actual: String },
-    #[error("missing blob {0}")]
-    Missing(String),
 }
 
 pub struct BlobStore;
