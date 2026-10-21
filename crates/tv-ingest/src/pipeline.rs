@@ -139,9 +139,14 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             src.installation_id = install_uuid.clone();
         }
     }
-    vault
-        .upsert_installation(&report.installation)
-        .map_err(|e| e.to_string())?;
+    // Enrolled passes still ingest files, but must not union those roots into
+    // known_roots or rewrite an existing observational fingerprint.
+    let upserted = if cfg.record_roots {
+        vault.upsert_installation(&report.installation)
+    } else {
+        vault.upsert_installation_preserving_roots(&report.installation)
+    };
+    upserted.map_err(|e| e.to_string())?;
 
     let mut discoveries = Vec::new();
     for r in &report.results {

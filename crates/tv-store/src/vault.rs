@@ -280,6 +280,31 @@ impl Vault {
         Ok(())
     }
 
+    /// Record hostname and username without merging this call's roots.
+    ///
+    /// Clearing `inst.roots` and calling [`Self::upsert_installation`] would
+    /// still overwrite the observational fingerprint. On conflict only hostname
+    /// and username change. On insert, `roots_json` is `[]`.
+    pub fn upsert_installation_preserving_roots(
+        &self,
+        inst: &Installation,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO installations(id, fingerprint, hostname, username, roots_json, created_at)
+             VALUES (?1,?2,?3,?4,'[]',?5)
+             ON CONFLICT(id) DO UPDATE SET hostname=excluded.hostname,
+                                           username=excluded.username",
+            params![
+                inst.id,
+                inst.fingerprint,
+                inst.hostname,
+                inst.username,
+                inst.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Every root this vault has recorded across its installations, deduplicated,
     /// sorted, and restricted to paths that still exist.
     ///

@@ -661,6 +661,10 @@ fn bot_roots(home: &Path, opts: &MachineRootsOpts) -> Vec<MachineRoot> {
     roots
 }
 
+fn default_record_roots() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IngestConfig {
     pub roots: Vec<PathBuf>,
@@ -678,6 +682,11 @@ pub struct IngestConfig {
     /// Substring path exclusions (case-insensitive). Also loadable from
     /// vault_config key `exclude_path_substrings` (JSON array or comma-separated).
     pub exclude_path_substrings: Vec<String>,
+    /// When false, discovered files are still ingested, but `cfg.roots` are not
+    /// merged into `installations.roots_json` and the installation fingerprint
+    /// is left alone. Enrolled passes set this. Every other caller leaves it true.
+    #[serde(default = "default_record_roots")]
+    pub record_roots: bool,
 }
 
 impl Default for IngestConfig {
@@ -692,6 +701,7 @@ impl Default for IngestConfig {
             force_rescan: false,
             exclude_providers: vec![],
             exclude_path_substrings: vec![],
+            record_roots: default_record_roots(),
         }
     }
 }
@@ -1430,6 +1440,16 @@ mod tests {
         assert!(!got.enroll.iter().any(|root| root.path == pi));
         assert!(!got.refused.iter().any(|root| root.path == pi));
         assert!(got.enroll.iter().any(|root| root.path == explicit));
+    }
+
+    #[test]
+    fn record_roots_defaults_true_when_json_omits_the_field() {
+        assert!(IngestConfig::default().record_roots);
+        let mut value = serde_json::to_value(IngestConfig::default()).expect("config json");
+        let obj = value.as_object_mut().expect("config object");
+        assert!(obj.remove("record_roots").is_some());
+        let cfg: IngestConfig = serde_json::from_value(value).expect("deserialize omitted field");
+        assert!(cfg.record_roots);
     }
 
     fn paths_of(got: &MachineRoots) -> Vec<PathBuf> {
