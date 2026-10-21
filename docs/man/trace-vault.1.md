@@ -19,11 +19,12 @@ Not a sole archive of native provider stores. See `docs/release/V1_SOLE_ARCHIVE_
 
 ## Enrollment
 
-Installing the binary does nothing until `enroll --commit`, which may install
-an optional external oneshot. `enroll --commit --no-supervisor` writes the
-policy without a unit. `enrollment` prints the policy. `unenroll` stops a
-recorded unit and deletes the policy file, not the evidence. `sync --enrolled`
-ingests that set.
+Installing the binary does nothing until `enroll --commit`. `enroll` without
+`--commit` only previews. `enroll --commit` ingests the resolved roots, then
+writes the policy, and only then may install an optional external oneshot.
+`enroll --commit --no-supervisor` writes the policy without a unit.
+`enrollment` prints the policy. `unenroll` stops a recorded unit and deletes
+the policy file, not the evidence. `sync --enrolled` ingests that set.
 
 ## See also
 

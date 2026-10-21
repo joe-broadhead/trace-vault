@@ -85,8 +85,8 @@ The gateway runs `trace-vault` as a subprocess. There is no shared crate.
 optional `--include-tool-output`, and `--format json`.
 
 It does not pass `--refresh-root`. `--include-file-effects` stays at the CLI
-default, which is on. If an older binary rejects `--refresh`, harness-relay
-retries the same call without that flag.
+default, which is on. On Failed or Timeout with `--refresh`, harness-relay
+retries that call once without the flag. An integrity failure is not retried.
 
 The gateway map is owned by harness-relay. The shared harness ids are `pi`,
 `claude-code`, `codex`, `grok`, `opencode`, `hermes`, `openclaw`, `goose`,
