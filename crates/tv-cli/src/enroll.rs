@@ -1,8 +1,8 @@
 //! Opt-in machine enrollment. Policy is `$VAULT/enrollment.json`.
 //!
-//! This build writes `"supervisor": null` and does not install a unit, render
-//! a plist, or append `supervisor.log`. A later change can install a unit
-//! after the same ingest pass without recording roots.
+//! `--no-supervisor` and the default both persist `"supervisor": null`.
+//! The vault directory is created before the ingest pass. Enrolled passes
+//! do not record roots. Unenroll deletes only the policy file.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -22,7 +22,7 @@ const SQLITE_PROVIDERS: &[&str] = &["opencode", "hermes", "openclaw", "goose", "
 
 pub(crate) enum EnrollMode {
     Preview,
-    /// `no_supervisor` is accepted. This build never installs a unit either way.
+    /// Both values persist `"supervisor": null`.
     Commit {
         no_supervisor: bool,
     },
@@ -197,8 +197,7 @@ pub(crate) fn command_enroll(
             );
         }
     }
-    // The directory has to exist before the label hash. This build does not
-    // hash or install a unit; it still creates the directory before ingest.
+    // Create the vault directory before the ingest pass.
     ensure_vault_dir(vault_dir)?;
     let stop = run_enrolled_pass(vault_dir, &roots.enroll, args.batch_size)?;
     let (code, write) = commit_status(stop);
@@ -302,8 +301,7 @@ pub(crate) fn command_unenroll(vault_dir: &Path) -> Result<i32> {
     if file.version != 1 {
         bail!("enrollment version {} is unsupported", file.version);
     }
-    // No unit was installed. Deleting the policy file is the whole unenroll,
-    // including when supervisor is null. Evidence stays.
+    // Delete only the policy file. Evidence stays; `supervisor` is not acted on.
     let _ = file.supervisor;
     fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     Ok(0)
@@ -519,7 +517,8 @@ fn resolve_roots(
 }
 
 /// Keep only paths [`machine_roots_in`] already returned.
-/// A miss must not fall through to `resolve_sync_roots`, which records.
+/// The recording upsert is `run_ingest` with the default `record_roots: true`.
+/// A miss must stay an error so it cannot fall through to that call.
 fn narrow_enrolled(roots: &[MachineRoot], only: &[PathBuf]) -> Result<Vec<MachineRoot>> {
     let mut matched = Vec::new();
     for want in only {
@@ -733,8 +732,7 @@ fn read_policy(vault_dir: &Path, with_status: bool) -> Result<PolicyRead> {
 }
 
 fn new_enrollment(prepared: &Prepared, args: &EnrollArgs, no_supervisor: bool) -> EnrollmentFile {
-    // No unit installer in this build. `--no-supervisor` and the default both
-    // persist null so a commit cannot leave a watcher running.
+    // Both `--no-supervisor` and the default persist `"supervisor": null`.
     let _ = no_supervisor;
     EnrollmentFile {
         version: 1,

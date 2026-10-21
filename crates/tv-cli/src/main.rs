@@ -131,7 +131,7 @@ enum Command {
         /// Supervisor interval in seconds. Default 60. Minimum 15.
         #[arg(long, default_value_t = 60)]
         interval_secs: u64,
-        /// Do not install a supervisor. This build never installs one.
+        /// Do not install a supervisor.
         #[arg(long)]
         no_supervisor: bool,
     },
@@ -691,8 +691,9 @@ fn run() -> Result<i32> {
             enrolled,
         } => {
             if enrolled {
-                // The file is the provider set. resolve_sync_roots records an
-                // explicit --root; an enrolled pass must not call it.
+                // The file is the provider set. The recording upsert is `run_ingest`
+                // with the default `record_roots: true`. A miss must stay an error
+                // so it cannot fall through to that call.
                 let home = enroll::current_home()?;
                 return enroll::command_sync_enrolled(
                     &home,
