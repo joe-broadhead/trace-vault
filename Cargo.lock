@@ -1027,6 +1027,7 @@ dependencies = [
  "directories",
  "serde",
  "serde_json",
+ "tempfile",
  "tv-adapters",
  "tv-domain",
  "tv-ingest",

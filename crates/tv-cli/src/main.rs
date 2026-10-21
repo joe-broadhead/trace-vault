@@ -995,23 +995,23 @@ fn run() -> Result<i32> {
                 } else {
                     // Refresh only the origin providers' stores (plus whatever
                     // this vault already tracks) — never an unrelated tree.
-                    let mut rr: Vec<PathBuf> = Vec::new();
+                    let mut origins = Vec::new();
                     for raw in &native_sessions {
                         if let Ok((provider, _)) = native_session_parts(raw) {
-                            for r in tv_ingest::provider_roots(provider) {
-                                if !rr.contains(&r) {
-                                    rr.push(r);
-                                }
-                            }
+                            origins.push(provider);
                         }
                     }
-                    let vv = open_or_init(&root)?;
-                    for r in vv.known_roots()? {
-                        if !rr.contains(&r) {
-                            rr.push(r);
-                        }
+                    // Drop the vault before ingest so this pass does not hold
+                    // vault.lock across the refresh.
+                    let known = {
+                        let vv = open_or_init(&root)?;
+                        vv.known_roots()?
+                    };
+                    // Same HOME/USERPROFILE lookup as `provider_roots`.
+                    match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+                        Some(home) => tv_ingest::refresh_roots(Path::new(&home), &origins, &known),
+                        None => known,
                     }
-                    rr
                 };
                 if !rr.is_empty() {
                     // Ingest only: a Context Pack reads canonical events, so it

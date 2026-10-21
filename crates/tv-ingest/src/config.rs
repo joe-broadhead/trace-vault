@@ -25,58 +25,113 @@ pub fn provider_roots(provider: &str) -> Vec<PathBuf> {
     }
 }
 
+/// Providers enroll may name. Canonical ids only.
+/// `claude` and `opencode2` are accepted on input and stored as
+/// `claude-code` and `opencode`. `generic` and `generic_cli` are ignored
+/// and do not produce a root or an error.
+pub const ENROLLABLE_PROVIDERS: &[&str] = &[
+    "pi",
+    "claude-code",
+    "codex",
+    "grok",
+    "opencode",
+    "hermes",
+    "openclaw",
+    "goose",
+    "prime",
+    "pi-durable",
+    "dsh",
+];
+
+// Grok is the session tree only: a live ~/.grok can hold tens of GB of
+// unrelated caches, and discovery walks the whole root.
+const CONVENTIONAL: &[(&str, &str, &[&str])] = &[
+    ("pi", "GA", &[".pi"]),
+    ("claude-code", "GA", &[".claude"]),
+    ("codex", "Supported", &[".codex"]),
+    ("grok", "GA", &[".grok/sessions"]),
+    ("opencode", "GA", &[".local/share/opencode"]),
+    ("hermes", "Supported", &[".hermes"]),
+    ("openclaw", "Supported", &[".openclaw"]),
+    ("goose", "Supported", &[".local/share/goose/sessions"]),
+    (
+        "prime",
+        "Supported",
+        &[".prime/agent/sessions", ".prime/agent/sessions-archive"],
+    ),
+    (
+        "pi-durable",
+        "Supported",
+        &[".harness-relay/pi-durable/sessions"],
+    ),
+    ("dsh", "Supported", &[".dsh/sessions"]),
+];
+
+/// Case-sensitive. `canonical_enroll_id` lowercases before calling this.
+fn provider_alias(provider: &str) -> &str {
+    match provider {
+        "claude" => "claude-code",
+        "opencode2" => "opencode",
+        other => other,
+    }
+}
+
+fn conventional_rels(provider: &str) -> &'static [&'static str] {
+    let id = provider_alias(provider);
+    CONVENTIONAL
+        .iter()
+        .find(|row| row.0 == id)
+        .map(|row| row.2)
+        .unwrap_or(&[])
+}
+
+fn support_class(provider: &str) -> &'static str {
+    CONVENTIONAL
+        .iter()
+        .find(|row| row.0 == provider)
+        .map(|row| row.1)
+        .unwrap_or("operator")
+}
+
 /// Testable core of [`provider_roots`] against an explicit home directory.
 fn provider_roots_in(home: &Path, provider: &str) -> Vec<PathBuf> {
-    let rel: &[&str] = match provider {
-        "pi" => &[".pi"],
-        "claude" | "claude-code" => &[".claude"],
-        "codex" => &[".codex"],
-        // Narrow to the session tree: a live ~/.grok can hold tens of GB of
-        // unrelated caches, and discovery walks the whole root.
-        "grok" => &[".grok/sessions"],
-        "hermes" => &[".hermes"],
-        "opencode" | "opencode2" => &[".local/share/opencode"],
-        "openclaw" => &[".openclaw"],
-        "goose" => &[".local/share/goose/sessions"],
-        "prime" => &[".prime/agent/sessions", ".prime/agent/sessions-archive"],
-        "dsh" => &[".dsh/sessions"],
-        "pi-durable" => &[".harness-relay/pi-durable/sessions"],
-        _ => return Vec::new(),
-    };
+    let rel = conventional_rels(provider);
+    if rel.is_empty() {
+        return Vec::new();
+    }
     let mut roots: Vec<PathBuf> = rel
         .iter()
         .map(|c| home.join(c))
         .filter(|p| p.exists())
         .collect();
-    if provider == "opencode" || provider == "opencode2" {
+    if matches!(
+        provider_alias(provider),
+        "opencode" | "pi-durable" | "dsh" | "openclaw"
+    ) {
         push_new(
             &mut roots,
-            dirs_under(
-                &assistant_roots(home),
-                &[".home/.local/share/opencode", ".local/share/opencode"],
-            ),
+            bot_extra_dirs(home, &assistant_roots(home), provider),
         );
-    }
-    if provider == "pi-durable" {
-        push_new(
-            &mut roots,
-            dirs_under(
-                &assistant_roots(home),
-                &[".harness-relay/pi-durable/sessions"],
-            ),
-        );
-    }
-    if provider == "dsh" {
-        push_new(&mut roots, dsh_session_roots(home));
-    }
-    if provider == "openclaw" {
-        push_new(
-            &mut roots,
-            dirs_under(&assistant_roots(home), &[".openclaw"]),
-        );
-        push_new(&mut roots, openclaw_state_dirs(home));
     }
     roots
+}
+
+/// Bot stores for one provider. `assistants` is the caller's `assistant_roots`.
+fn bot_extra_dirs(home: &Path, assistants: &[PathBuf], provider: &str) -> Vec<PathBuf> {
+    match provider_alias(provider) {
+        "opencode" => dirs_under(
+            assistants,
+            &[".home/.local/share/opencode", ".local/share/opencode"],
+        ),
+        "pi-durable" => dirs_under(assistants, &[".harness-relay/pi-durable/sessions"]),
+        "dsh" => dsh_session_roots(home),
+        "openclaw" => {
+            let mut roots = dirs_under(assistants, &[".openclaw"]);
+            push_new(&mut roots, openclaw_state_dirs(home));
+            roots
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Absolute `[openclaw] state_dir` values from bot profiles, when that directory exists.
@@ -306,6 +361,306 @@ fn assistant_roots_from_profile(text: &str) -> Vec<PathBuf> {
     roots
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootOrigin {
+    Conventional,
+    AlreadyTracked,
+    Explicit,
+    Bot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineRoot {
+    pub provider: String,
+    pub path: PathBuf,
+    pub origin: RootOrigin,
+    /// Support-matrix class (`GA`, `Supported`) or `operator` for a path
+    /// that is not a conventional or bot store.
+    pub class: &'static str,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MachineRootsOpts {
+    /// Canonical provider ids. Empty means every [`ENROLLABLE_PROVIDERS`] id.
+    /// `claude` and `opencode2` are stored as `claude-code` and `opencode`.
+    /// `generic` and `generic_cli` are ignored and do not produce a root or an error.
+    pub providers: Vec<String>,
+    /// Desktop conventional roots only when false. When true, also the four
+    /// bot stores [`provider_roots_in`] already adds.
+    pub include_bots: bool,
+    /// Operator opt-in paths. Not discovered and not canonicalized here.
+    pub explicit_roots: Vec<PathBuf>,
+    /// Dropped from [`MachineRoots::enroll`]. Nothing is deleted.
+    pub exclude_roots: Vec<PathBuf>,
+    /// Case-insensitive. Conventional and bot roots only.
+    pub exclude_providers: Vec<String>,
+    /// Case-insensitive substrings matched against the full path.
+    pub exclude_path_substrings: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedRoot {
+    pub provider: String,
+    pub class: &'static str,
+    pub origin: RootOrigin,
+    pub path: PathBuf,
+    pub reason: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineRoots {
+    /// Ingested, and installed into the timer set.
+    pub enroll: Vec<MachineRoot>,
+    pub skipped_missing: Vec<MachineRoot>,
+    /// Not ingested and not part of the timer set.
+    pub refused: Vec<RefusedRoot>,
+}
+
+/// Stat the fixed conventional table under `home`, union `known` paths that
+/// still exist, and refuse excluded roots.
+///
+/// Stats only. Does not canonicalize. A missing explicit path is
+/// [`MachineRoots::skipped_missing`].
+pub fn machine_roots_in(home: &Path, known: &[PathBuf], opts: &MachineRootsOpts) -> MachineRoots {
+    let mut enroll = Vec::new();
+    let mut skipped_missing = Vec::new();
+    let mut refused = Vec::new();
+    // Every conventional path is claimed, including providers this call does
+    // not enroll. Unselected paths are omitted from the result; claiming them
+    // stops a known path at that location from being re-added as `tracked`.
+    let mut claimed: Vec<PathBuf> = Vec::new();
+
+    for provider in ENROLLABLE_PROVIDERS {
+        let class = support_class(provider);
+        let selected = provider_selected(opts, provider);
+        for rel in conventional_rels(provider) {
+            let path = home.join(rel);
+            claimed.push(path.clone());
+            if !selected {
+                continue;
+            }
+            if !path.is_dir() {
+                skipped_missing.push(MachineRoot {
+                    provider: (*provider).to_string(),
+                    path,
+                    origin: RootOrigin::Conventional,
+                    class,
+                });
+                continue;
+            }
+            admit(
+                &mut enroll,
+                &mut refused,
+                opts,
+                provider,
+                class,
+                RootOrigin::Conventional,
+                path,
+            );
+        }
+    }
+
+    if opts.include_bots {
+        for root in bot_roots(home, opts) {
+            if claimed.iter().any(|path| path == &root.path) {
+                continue;
+            }
+            claimed.push(root.path.clone());
+            admit(
+                &mut enroll,
+                &mut refused,
+                opts,
+                &root.provider,
+                root.class,
+                RootOrigin::Bot,
+                root.path,
+            );
+        }
+    }
+
+    let mut tracked: Vec<PathBuf> = known
+        .iter()
+        .filter(|path| path.exists() && !claimed.iter().any(|claimed| claimed == *path))
+        .cloned()
+        .collect();
+    tracked.sort();
+    tracked.dedup();
+    for path in tracked {
+        admit(
+            &mut enroll,
+            &mut refused,
+            opts,
+            "tracked",
+            "operator",
+            RootOrigin::AlreadyTracked,
+            path,
+        );
+    }
+
+    let mut explicit = opts.explicit_roots.clone();
+    explicit.sort();
+    explicit.dedup();
+    for path in explicit {
+        if claimed.iter().any(|claimed| claimed == &path)
+            || enroll.iter().any(|root| root.path == path)
+            || refused.iter().any(|root| root.path == path)
+        {
+            continue;
+        }
+        if !path.exists() {
+            skipped_missing.push(MachineRoot {
+                provider: "explicit".to_string(),
+                path,
+                origin: RootOrigin::Explicit,
+                class: "operator",
+            });
+            continue;
+        }
+        admit(
+            &mut enroll,
+            &mut refused,
+            opts,
+            "explicit",
+            "operator",
+            RootOrigin::Explicit,
+            path,
+        );
+    }
+
+    MachineRoots {
+        enroll,
+        skipped_missing,
+        refused,
+    }
+}
+
+/// For each origin, conventional stores that exist plus that provider's bot
+/// extras, then `known` paths that exist. Duplicates are dropped. Origin
+/// order is preserved.
+pub fn refresh_roots(home: &Path, origins: &[&str], known: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for provider in origins {
+        for path in provider_roots_in(home, provider) {
+            if !roots.contains(&path) {
+                roots.push(path);
+            }
+        }
+    }
+    for path in known {
+        if path.exists() && !roots.contains(path) {
+            roots.push(path.clone());
+        }
+    }
+    roots
+}
+
+fn provider_selected(opts: &MachineRootsOpts, provider: &str) -> bool {
+    if opts.providers.is_empty() {
+        return true;
+    }
+    opts.providers
+        .iter()
+        .any(|name| canonical_enroll_id(name) == Some(provider))
+}
+
+/// `None` when the id is ignored (`generic`, `generic_cli`) or not enrollable.
+fn canonical_enroll_id(name: &str) -> Option<&'static str> {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "generic" | "generic_cli") {
+        return None;
+    }
+    let aliased = provider_alias(&lower);
+    ENROLLABLE_PROVIDERS
+        .iter()
+        .copied()
+        .find(|id| *id == aliased)
+}
+
+fn provider_list_excluded(provider: &str, names: &[String]) -> bool {
+    let provider = provider.to_ascii_lowercase();
+    names
+        .iter()
+        .any(|name| name.to_ascii_lowercase() == provider)
+}
+
+fn excluded_path_needle<'a>(path: &Path, needles: &'a [String]) -> Option<&'a str> {
+    let hay = path.to_string_lossy().to_ascii_lowercase();
+    needles.iter().find_map(|needle| {
+        let folded = needle.to_ascii_lowercase();
+        if !folded.is_empty() && hay.contains(&folded) {
+            Some(needle.as_str())
+        } else {
+            None
+        }
+    })
+}
+
+fn admit(
+    enroll: &mut Vec<MachineRoot>,
+    refused: &mut Vec<RefusedRoot>,
+    opts: &MachineRootsOpts,
+    provider: &str,
+    class: &'static str,
+    origin: RootOrigin,
+    path: PathBuf,
+) {
+    if matches!(origin, RootOrigin::Conventional | RootOrigin::Bot)
+        && provider_list_excluded(provider, &opts.exclude_providers)
+    {
+        refused.push(RefusedRoot {
+            provider: provider.to_string(),
+            class,
+            origin,
+            path,
+            reason: "exclude_providers",
+        });
+        return;
+    }
+    if excluded_path_needle(&path, &opts.exclude_path_substrings).is_some() {
+        refused.push(RefusedRoot {
+            provider: provider.to_string(),
+            class,
+            origin,
+            path,
+            reason: "exclude_path_substrings",
+        });
+        return;
+    }
+    if opts.exclude_roots.iter().any(|excluded| excluded == &path) {
+        return;
+    }
+    enroll.push(MachineRoot {
+        provider: provider.to_string(),
+        path,
+        origin,
+        class,
+    });
+}
+
+fn bot_roots(home: &Path, opts: &MachineRootsOpts) -> Vec<MachineRoot> {
+    let assistants = assistant_roots(home);
+    let mut roots = Vec::new();
+    for provider in ["opencode", "dsh", "openclaw", "pi-durable"] {
+        if !provider_selected(opts, provider) {
+            continue;
+        }
+        let class = support_class(provider);
+        for path in bot_extra_dirs(home, &assistants, provider) {
+            if roots.iter().any(|root: &MachineRoot| root.path == path) {
+                continue;
+            }
+            roots.push(MachineRoot {
+                provider: provider.to_string(),
+                path,
+                origin: RootOrigin::Bot,
+                class,
+            });
+        }
+    }
+    roots.sort_by(|a, b| a.path.cmp(&b.path));
+    roots
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IngestConfig {
     pub roots: Vec<PathBuf>,
@@ -357,21 +712,12 @@ impl IngestConfig {
     }
 
     pub fn path_excluded(&self, path: &Path) -> Option<String> {
-        let s = path.to_string_lossy().to_ascii_lowercase();
-        for needle in &self.exclude_path_substrings {
-            let n = needle.to_ascii_lowercase();
-            if !n.is_empty() && s.contains(&n) {
-                return Some(format!("path matches exclude_path_substrings: {needle}"));
-            }
-        }
-        None
+        excluded_path_needle(path, &self.exclude_path_substrings)
+            .map(|needle| format!("path matches exclude_path_substrings: {needle}"))
     }
 
     pub fn provider_excluded(&self, provider: &str) -> bool {
-        let p = provider.to_ascii_lowercase();
-        self.exclude_providers
-            .iter()
-            .any(|x| x.to_ascii_lowercase() == p)
+        provider_list_excluded(provider, &self.exclude_providers)
     }
 }
 
@@ -570,5 +916,528 @@ mod tests {
         assert!(cfg
             .path_excluded(Path::new("/home/u/.claude/projects/a.jsonl"))
             .is_none());
+    }
+
+    #[test]
+    fn machine_roots_unions_conventional_and_known_and_drops_missing() {
+        let mut ids: Vec<&str> = CONVENTIONAL.iter().map(|row| row.0).collect();
+        ids.dedup();
+        assert_eq!(ids, ENROLLABLE_PROVIDERS);
+
+        let home = tempfile::tempdir().unwrap();
+        let pi = home.path().join(".pi");
+        let claude = home.path().join(".claude");
+        std::fs::create_dir_all(&pi).unwrap();
+        std::fs::create_dir_all(&claude).unwrap();
+        let tracked = home.path().join("work/notes");
+        std::fs::create_dir_all(&tracked).unwrap();
+        let missing_known = home.path().join("gone");
+        let missing_explicit = home.path().join("also-gone");
+
+        let opts = MachineRootsOpts {
+            explicit_roots: vec![missing_explicit.clone()],
+            ..MachineRootsOpts::default()
+        };
+        let got = machine_roots_in(
+            home.path(),
+            &[tracked.clone(), missing_known.clone()],
+            &opts,
+        );
+
+        assert_eq!(
+            got.enroll
+                .iter()
+                .map(|root| root.path.clone())
+                .collect::<Vec<_>>(),
+            vec![pi.clone(), claude.clone(), tracked.clone()]
+        );
+        assert_eq!(got.enroll[0].provider, "pi");
+        assert_eq!(got.enroll[0].class, "GA");
+        assert_eq!(got.enroll[0].origin, RootOrigin::Conventional);
+        assert_eq!(got.enroll[1].provider, "claude-code");
+        assert_eq!(got.enroll[1].class, "GA");
+        assert_eq!(got.enroll[2].provider, "tracked");
+        assert_eq!(got.enroll[2].class, "operator");
+        assert_eq!(got.enroll[2].origin, RootOrigin::AlreadyTracked);
+        assert!(!got.enroll.iter().any(|root| root.path == missing_known));
+        assert!(!got
+            .skipped_missing
+            .iter()
+            .any(|root| root.path == missing_known));
+
+        let skipped: Vec<_> = got
+            .skipped_missing
+            .iter()
+            .map(|root| {
+                (
+                    root.provider.as_str(),
+                    root.path.strip_prefix(home.path()).unwrap().to_path_buf(),
+                    root.origin,
+                )
+            })
+            .collect();
+        assert_eq!(
+            skipped,
+            vec![
+                ("codex", PathBuf::from(".codex"), RootOrigin::Conventional),
+                (
+                    "grok",
+                    PathBuf::from(".grok/sessions"),
+                    RootOrigin::Conventional
+                ),
+                (
+                    "opencode",
+                    PathBuf::from(".local/share/opencode"),
+                    RootOrigin::Conventional
+                ),
+                ("hermes", PathBuf::from(".hermes"), RootOrigin::Conventional),
+                (
+                    "openclaw",
+                    PathBuf::from(".openclaw"),
+                    RootOrigin::Conventional
+                ),
+                (
+                    "goose",
+                    PathBuf::from(".local/share/goose/sessions"),
+                    RootOrigin::Conventional
+                ),
+                (
+                    "prime",
+                    PathBuf::from(".prime/agent/sessions"),
+                    RootOrigin::Conventional
+                ),
+                (
+                    "prime",
+                    PathBuf::from(".prime/agent/sessions-archive"),
+                    RootOrigin::Conventional
+                ),
+                (
+                    "pi-durable",
+                    PathBuf::from(".harness-relay/pi-durable/sessions"),
+                    RootOrigin::Conventional
+                ),
+                (
+                    "dsh",
+                    PathBuf::from(".dsh/sessions"),
+                    RootOrigin::Conventional
+                ),
+                ("explicit", PathBuf::from("also-gone"), RootOrigin::Explicit),
+            ]
+        );
+        assert!(got.refused.is_empty());
+
+        let sessions = home.path().join(".prime/agent/sessions");
+        let archive = home.path().join(".prime/agent/sessions-archive");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        let got = machine_roots_in(home.path(), &[], &MachineRootsOpts::default());
+        let sessions_at = got
+            .enroll
+            .iter()
+            .position(|root| root.path == sessions)
+            .unwrap();
+        let archive_at = got
+            .enroll
+            .iter()
+            .position(|root| root.path == archive)
+            .unwrap();
+        assert_eq!(archive_at, sessions_at + 1);
+        assert_eq!(got.enroll[sessions_at].provider, "prime");
+        assert_eq!(got.enroll[archive_at].provider, "prime");
+    }
+
+    #[test]
+    fn machine_roots_does_not_treat_arbitrary_sessions_dir_as_dsh() {
+        let home = tempfile::tempdir().unwrap();
+        let dsh_file = home.path().join(".dsh/sessions/proj/sess/session.jsonl");
+        std::fs::create_dir_all(dsh_file.parent().unwrap()).unwrap();
+        std::fs::write(&dsh_file, "{}\n").unwrap();
+        let notes = home.path().join("notes/sessions");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("session.jsonl"), "{}\n").unwrap();
+
+        let opts = MachineRootsOpts::default();
+        let got = machine_roots_in(home.path(), &[], &opts);
+        let dsh_root = home.path().join(".dsh/sessions");
+        assert_eq!(
+            got.enroll
+                .iter()
+                .find(|root| root.path == dsh_root)
+                .map(|root| (root.provider.as_str(), root.class, root.origin)),
+            Some(("dsh", "Supported", RootOrigin::Conventional))
+        );
+        assert!(paths_of(&got).iter().all(|path| path != &notes));
+        assert!(!paths_of(&got)
+            .iter()
+            .any(|path| path.ends_with("session.jsonl")));
+
+        let known = [notes];
+        let got = machine_roots_in(home.path(), &known, &opts);
+        let labeled = got
+            .enroll
+            .iter()
+            .find(|root| root.path == known[0])
+            .unwrap();
+        assert_eq!(labeled.provider, "tracked");
+        assert_eq!(labeled.class, "operator");
+        assert_eq!(labeled.origin, RootOrigin::AlreadyTracked);
+        assert_ne!(labeled.provider, "dsh");
+        assert_ne!(labeled.class, "GA");
+    }
+
+    #[test]
+    fn machine_roots_skips_bots_retired_and_generic() {
+        let home = tempfile::tempdir().unwrap();
+        let pi = home.path().join(".pi");
+        std::fs::create_dir_all(&pi).unwrap();
+        let retired_root = home.path().join("retired-agent");
+        let retired_paths = [
+            retired_root.join(".local/share/opencode"),
+            home.path().join("retired-dsh/sessions"),
+            retired_root.join(".openclaw"),
+            home.path().join("retired-state"),
+            retired_root.join(".harness-relay/pi-durable/sessions"),
+        ];
+        for path in &retired_paths {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let retired = home.path().join(".harness-relay/bots.retired");
+        std::fs::create_dir_all(&retired).unwrap();
+        std::fs::write(
+            retired.join("old.toml"),
+            format!(
+                "assistant_root = \"{}\"\n\n[dsh]\nhome = \"{}\"\n\n[openclaw]\nstate_dir = \"{}\"\n",
+                retired_root.display(),
+                home.path().join("retired-dsh").display(),
+                home.path().join("retired-state").display()
+            ),
+        )
+        .unwrap();
+
+        let opts = MachineRootsOpts {
+            providers: vec!["generic".into(), "generic_cli".into(), "pi".into()],
+            include_bots: true,
+            ..MachineRootsOpts::default()
+        };
+        let got = machine_roots_in(home.path(), &[], &opts);
+        assert_eq!(got.enroll.len(), 1, "{:?}", got.enroll);
+        assert_eq!(got.enroll[0].path, pi);
+        assert_eq!(got.enroll[0].provider, "pi");
+        assert!(got.skipped_missing.is_empty());
+        assert!(got.refused.is_empty());
+        for path in &retired_paths {
+            assert!(
+                paths_of(&got).iter().all(|got_path| got_path != path),
+                "retired path returned: {}",
+                path.display()
+            );
+        }
+        assert!(paths_of(&got)
+            .iter()
+            .all(|path| !path.components().any(|c| c.as_os_str() == "bots.retired")));
+
+        let only_generic = MachineRootsOpts {
+            providers: vec!["generic".into(), "GENERIC_CLI".into()],
+            include_bots: true,
+            ..MachineRootsOpts::default()
+        };
+        let got = machine_roots_in(home.path(), &[], &only_generic);
+        assert!(got.enroll.is_empty());
+        assert!(got.skipped_missing.is_empty());
+        assert!(got.refused.is_empty());
+
+        std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+        std::fs::create_dir_all(home.path().join(".local/share/opencode")).unwrap();
+        let aliased = MachineRootsOpts {
+            providers: vec!["claude".into(), "opencode2".into()],
+            ..MachineRootsOpts::default()
+        };
+        let got = machine_roots_in(home.path(), &[], &aliased);
+        assert_eq!(
+            got.enroll
+                .iter()
+                .map(|root| root.provider.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude-code", "opencode"]
+        );
+    }
+
+    #[test]
+    fn refresh_roots_for_pi_does_not_include_claude_home() {
+        let home = tempfile::tempdir().unwrap();
+        let pi = home.path().join(".pi");
+        let claude = home.path().join(".claude");
+        std::fs::create_dir_all(&pi).unwrap();
+        std::fs::create_dir_all(&claude).unwrap();
+        assert_eq!(refresh_roots(home.path(), &["pi"], &[]), vec![pi]);
+    }
+
+    #[test]
+    fn refresh_roots_still_includes_an_explicitly_tracked_root() {
+        let home = tempfile::tempdir().unwrap();
+        let pi = home.path().join(".pi");
+        let claude = home.path().join(".claude");
+        std::fs::create_dir_all(&pi).unwrap();
+        std::fs::create_dir_all(&claude).unwrap();
+        let missing = home.path().join("missing-tracked");
+        assert_eq!(
+            refresh_roots(home.path(), &["pi"], &[claude.clone(), missing]),
+            vec![pi, claude]
+        );
+    }
+
+    #[test]
+    fn include_bots_adds_existing_bot_stores_only() {
+        let home = tempfile::tempdir().unwrap();
+        let bot = home.path().join("agents/bot");
+        let opencode = bot.join(".local/share/opencode");
+        let openclaw = bot.join(".openclaw");
+        let pi_durable = bot.join(".harness-relay/pi-durable/sessions");
+        let claude = bot.join(".claude/projects");
+        let codex = bot.join(".codex");
+        let pi_tree = bot.join(".pi/agent/sessions");
+        let dsh_home = home.path().join("var/dsh-home");
+        let dsh = dsh_home.join("sessions");
+        let state_dir = home.path().join("var/openclaw-state");
+        for path in [
+            &opencode,
+            &openclaw,
+            &pi_durable,
+            &claude,
+            &codex,
+            &pi_tree,
+            &dsh,
+            &state_dir,
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(claude.join("session.jsonl"), "{}\n").unwrap();
+        std::fs::write(codex.join("rollout-1.jsonl"), "{}\n").unwrap();
+        std::fs::write(pi_tree.join("session.jsonl"), "{}\n").unwrap();
+
+        let retired_root = home.path().join("agents/retired");
+        let retired_store = retired_root.join(".local/share/opencode");
+        std::fs::create_dir_all(&retired_store).unwrap();
+        let bots = home.path().join(".harness-relay/bots");
+        std::fs::create_dir_all(&bots).unwrap();
+        std::fs::write(
+            bots.join("bot.toml"),
+            format!(
+                "assistant_root = \"{}\"\n\n[dsh]\nhome = \"{}\"\n\n[openclaw]\nstate_dir = \"{}\"\n",
+                bot.display(),
+                dsh_home.display(),
+                state_dir.display()
+            ),
+        )
+        .unwrap();
+        let retired = home.path().join(".harness-relay/bots.retired");
+        std::fs::create_dir_all(&retired).unwrap();
+        std::fs::write(
+            retired.join("old.toml"),
+            format!("assistant_root = \"{}\"\n", retired_root.display()),
+        )
+        .unwrap();
+
+        let off = machine_roots_in(home.path(), &[], &MachineRootsOpts::default());
+        assert!(off.enroll.is_empty(), "{:?}", off.enroll);
+
+        let opts = MachineRootsOpts {
+            include_bots: true,
+            ..MachineRootsOpts::default()
+        };
+        let got = machine_roots_in(home.path(), &[], &opts);
+        let mut expected = vec![
+            MachineRoot {
+                provider: "opencode".into(),
+                path: opencode,
+                origin: RootOrigin::Bot,
+                class: "GA",
+            },
+            MachineRoot {
+                provider: "dsh".into(),
+                path: dsh,
+                origin: RootOrigin::Bot,
+                class: "Supported",
+            },
+            MachineRoot {
+                provider: "openclaw".into(),
+                path: openclaw,
+                origin: RootOrigin::Bot,
+                class: "Supported",
+            },
+            MachineRoot {
+                provider: "openclaw".into(),
+                path: state_dir,
+                origin: RootOrigin::Bot,
+                class: "Supported",
+            },
+            MachineRoot {
+                provider: "pi-durable".into(),
+                path: pi_durable,
+                origin: RootOrigin::Bot,
+                class: "Supported",
+            },
+        ];
+        expected.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(got.enroll, expected);
+        assert!(got.refused.is_empty());
+        for banned in [
+            bot.join(".claude"),
+            bot.join(".codex"),
+            bot.join(".pi"),
+            retired_store,
+        ] {
+            assert!(
+                paths_of(&got).iter().all(|path| !path.starts_with(&banned)),
+                "unexpected {}",
+                banned.display()
+            );
+        }
+    }
+
+    #[test]
+    fn machine_roots_labels_nonconventional_known_as_operator() {
+        let home = tempfile::tempdir().unwrap();
+        let pi = home.path().join(".pi");
+        std::fs::create_dir_all(&pi).unwrap();
+        let notes = home.path().join("notes/sessions");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(notes.join("session.jsonl"), "{}\n").unwrap();
+        let explicit = home.path().join("work/explicit-root");
+        std::fs::create_dir_all(&explicit).unwrap();
+        let opts = MachineRootsOpts {
+            explicit_roots: vec![explicit.clone(), home.path().to_path_buf()],
+            ..MachineRootsOpts::default()
+        };
+        let got = machine_roots_in(home.path(), &[pi.clone(), notes.clone()], &opts);
+
+        let pi_root = got.enroll.iter().find(|root| root.path == pi).unwrap();
+        assert_eq!(pi_root.provider, "pi");
+        assert_eq!(pi_root.class, "GA");
+        assert_eq!(pi_root.origin, RootOrigin::Conventional);
+        assert_eq!(got.enroll.iter().filter(|root| root.path == pi).count(), 1);
+
+        let notes_root = got.enroll.iter().find(|root| root.path == notes).unwrap();
+        assert_eq!(notes_root.provider, "tracked");
+        assert_eq!(notes_root.class, "operator");
+        assert_eq!(notes_root.origin, RootOrigin::AlreadyTracked);
+        assert_ne!(notes_root.provider, "dsh");
+        assert_ne!(notes_root.class, "GA");
+
+        let explicit_root = got
+            .enroll
+            .iter()
+            .find(|root| root.path == explicit)
+            .unwrap();
+        assert_eq!(explicit_root.provider, "explicit");
+        assert_eq!(explicit_root.class, "operator");
+        assert_eq!(explicit_root.origin, RootOrigin::Explicit);
+
+        let home_root = got
+            .enroll
+            .iter()
+            .find(|root| root.path == home.path())
+            .unwrap();
+        assert_eq!(home_root.provider, "explicit");
+        assert_eq!(home_root.class, "operator");
+        assert_eq!(home_root.origin, RootOrigin::Explicit);
+        assert!(got.refused.iter().all(|root| root.path != home.path()));
+    }
+
+    #[test]
+    fn machine_roots_refuses_excluded_provider_and_substring_before_walk() {
+        let home = tempfile::tempdir().unwrap();
+        let pi = home.path().join(".pi");
+        let hermes = home.path().join(".hermes");
+        let codex = home.path().join(".codex");
+        std::fs::create_dir_all(pi.join("agent/sessions")).unwrap();
+        std::fs::create_dir_all(&hermes).unwrap();
+        std::fs::create_dir_all(&codex).unwrap();
+        let pi_file = pi.join("agent/sessions/session.jsonl");
+        let hermes_file = hermes.join("state.db");
+        std::fs::write(&pi_file, "{}\n").unwrap();
+        std::fs::write(&hermes_file, b"not-sqlite").unwrap();
+        let tracked = home.path().join("var/secret-scratch/notes");
+        let explicit = home.path().join("var/secret-scratch/explicit");
+        std::fs::create_dir_all(&tracked).unwrap();
+        std::fs::create_dir_all(&explicit).unwrap();
+        std::fs::write(tracked.join("session.jsonl"), "{}\n").unwrap();
+
+        let opts = MachineRootsOpts {
+            explicit_roots: vec![explicit.clone()],
+            exclude_providers: vec!["Hermes".into(), "goose".into()],
+            exclude_path_substrings: vec!["Secret-Scratch".into(), ".codex".into()],
+            ..MachineRootsOpts::default()
+        };
+        let known = [tracked];
+        let got = machine_roots_in(home.path(), &known, &opts);
+
+        assert!(got
+            .enroll
+            .iter()
+            .any(|root| root.path == pi && root.provider == "pi"));
+        assert!(!paths_of(&got)
+            .iter()
+            .any(|path| { path.ends_with("session.jsonl") || path.ends_with("state.db") }));
+        assert!(got
+            .skipped_missing
+            .iter()
+            .any(|root| { root.provider == "goose" && root.origin == RootOrigin::Conventional }));
+        assert!(!got.refused.iter().any(|root| root.provider == "goose"));
+        assert!(!got
+            .skipped_missing
+            .iter()
+            .any(|root| root.path == hermes || root.path == codex));
+
+        let hermes_root = got.refused.iter().find(|root| root.path == hermes).unwrap();
+        assert_eq!(hermes_root.reason, "exclude_providers");
+        assert_eq!(hermes_root.provider, "hermes");
+        assert_eq!(hermes_root.class, "Supported");
+        assert_eq!(hermes_root.origin, RootOrigin::Conventional);
+
+        let codex_root = got.refused.iter().find(|root| root.path == codex).unwrap();
+        assert_eq!(codex_root.reason, "exclude_path_substrings");
+        assert_eq!(codex_root.provider, "codex");
+        assert_eq!(codex_root.class, "Supported");
+        assert_eq!(codex_root.origin, RootOrigin::Conventional);
+
+        let tracked_root = got
+            .refused
+            .iter()
+            .find(|root| root.path == known[0])
+            .unwrap();
+        assert_eq!(tracked_root.reason, "exclude_path_substrings");
+        assert_eq!(tracked_root.provider, "tracked");
+        assert_eq!(tracked_root.class, "operator");
+        assert_eq!(tracked_root.origin, RootOrigin::AlreadyTracked);
+
+        let explicit_root = got
+            .refused
+            .iter()
+            .find(|root| root.path == explicit)
+            .unwrap();
+        assert_eq!(explicit_root.reason, "exclude_path_substrings");
+        assert_eq!(explicit_root.provider, "explicit");
+        assert_eq!(explicit_root.class, "operator");
+        assert_eq!(explicit_root.origin, RootOrigin::Explicit);
+
+        let dropped = MachineRootsOpts {
+            explicit_roots: vec![explicit.clone()],
+            exclude_roots: vec![pi.clone()],
+            ..MachineRootsOpts::default()
+        };
+        let got = machine_roots_in(home.path(), &known, &dropped);
+        assert!(!got.enroll.iter().any(|root| root.path == pi));
+        assert!(!got.refused.iter().any(|root| root.path == pi));
+        assert!(got.enroll.iter().any(|root| root.path == explicit));
+    }
+
+    fn paths_of(got: &MachineRoots) -> Vec<PathBuf> {
+        got.enroll
+            .iter()
+            .map(|root| root.path.clone())
+            .chain(got.skipped_missing.iter().map(|root| root.path.clone()))
+            .chain(got.refused.iter().map(|root| root.path.clone()))
+            .collect()
     }
 }
