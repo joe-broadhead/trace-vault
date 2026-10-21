@@ -107,7 +107,8 @@ enum Command {
         batch_size: usize,
     },
     /// Preview harness roots on this machine. `--commit` ingests them and
-    /// writes enrollment policy. Nothing is scheduled.
+    /// writes enrollment policy, then installs a user scheduler unit unless
+    /// `--no-supervisor` is set or the host is Windows.
     Enroll {
         /// Ingest resolved roots and write `enrollment.json`. Without this, preview only.
         #[arg(long)]
@@ -137,7 +138,8 @@ enum Command {
     },
     /// Print enrollment policy and the roots it resolves to now.
     Enrollment,
-    /// Delete enrollment policy. Does not delete vault evidence.
+    /// Delete enrollment policy and a recorded supervisor unit.
+    /// Does not delete vault evidence.
     Unenroll,
     /// Verify raw/canonical integrity (read-only; exit 0 clean, 2 warnings, 3 integrity fail)
     Verify,

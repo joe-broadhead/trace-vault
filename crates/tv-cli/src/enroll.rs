@@ -1,15 +1,16 @@
 //! Opt-in machine enrollment. Policy is `$VAULT/enrollment.json`.
 //!
-//! `--no-supervisor` and the default both persist `"supervisor": null`.
-//! The vault directory is created before the ingest pass. Enrolled passes
-//! do not record roots. Unenroll deletes only the policy file.
+//! `--commit` writes that file after a finished pass, then installs a user
+//! launchd or systemd unit unless `--no-supervisor` is set or the host is
+//! Windows. Enrolled passes do not record roots. Unenroll removes the policy,
+//! a recorded unit, and the supervisor logs. It does not remove vault evidence.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use tv_ingest::{
     ingest, machine_roots_in, IngestConfig, MachineRoot, MachineRoots, MachineRootsOpts,
     RefusedRoot, RootOrigin, ENROLLABLE_PROVIDERS,
@@ -22,7 +23,7 @@ const SQLITE_PROVIDERS: &[&str] = &["opencode", "hermes", "openclaw", "goose", "
 
 pub(crate) enum EnrollMode {
     Preview,
-    /// Both values persist `"supervisor": null`.
+    /// `no_supervisor` skips the unit. The policy file is still written.
     Commit {
         no_supervisor: bool,
     },
@@ -80,15 +81,16 @@ struct EnrollmentFile {
     created_at: Option<String>,
 }
 
-/// `Option` would accept a missing key as `None`. This type is not `Option`,
-/// so a missing `supervisor` key stays corrupt, while JSON null stays valid.
+/// JSON null means no unit. Not `Option` and not `#[serde(default)]`: an
+/// absent key must stay an error. See `Deserialize` — forwarding to
+/// `Option::deserialize` would accept that absent key.
 #[derive(Debug, Clone, PartialEq)]
-struct Supervisor(Option<serde_json::Value>);
+struct Supervisor(Option<SupervisorUnit>);
 
 impl Serialize for Supervisor {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match &self.0 {
-            Some(value) => value.serialize(serializer),
+            Some(unit) => unit.serialize(serializer),
             None => serializer.serialize_none(),
         }
     }
@@ -96,9 +98,39 @@ impl Serialize for Supervisor {
 
 impl<'de> Deserialize<'de> for Supervisor {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // `missing_field` calls this impl. `Option::deserialize` hits
+        // `deserialize_option` and becomes None. `Value` hits `deserialize_any`
+        // and stays a hard error. JSON null is still no unit.
         let value = serde_json::Value::deserialize(deserializer)?;
-        Ok(Self(if value.is_null() { None } else { Some(value) }))
+        if value.is_null() {
+            return Ok(Self(None));
+        }
+        match serde_json::from_value::<SupervisorUnit>(value) {
+            Ok(unit) => Ok(Self(Some(unit))),
+            Err(err) => Err(serde::de::Error::custom(err)),
+        }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct SupervisorUnit {
+    kind: SupervisorKind,
+    label: String,
+    unit_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SupervisorKind {
+    Launchd,
+    Systemd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SupervisorHost {
+    Launchd,
+    Systemd,
+    Windows,
 }
 
 struct OpenedPolicy {
@@ -132,6 +164,7 @@ struct PreviewView<'a> {
     vault: &'a Path,
     include_bots: bool,
     interval_secs: u64,
+    label: String,
     label_provisional: bool,
     vault_will_be_created: bool,
     roots: &'a MachineRoots,
@@ -139,6 +172,7 @@ struct PreviewView<'a> {
 
 struct OneRoot {
     inserted: u64,
+    previously_seen: u64,
     failed: bool,
 }
 
@@ -201,20 +235,45 @@ pub(crate) fn command_enroll(
     ensure_vault_dir(vault_dir)?;
     let stop = run_enrolled_pass(vault_dir, &roots.enroll, args.batch_size)?;
     let (code, write) = commit_status(stop);
-    if write {
-        let no_supervisor = match args.mode {
-            EnrollMode::Commit { no_supervisor } => no_supervisor,
-            EnrollMode::Preview => false,
-        };
-        let file = new_enrollment(&prepared, args, no_supervisor);
-        write_enrollment_file(vault_dir, &file)?;
-        let path = enrollment_path(vault_dir);
-        crate::print_out(json, ndjson, &file, || {
-            println!("wrote {}", path.display());
-            println!("supervisor: null");
-        })?;
+    if !write {
+        return Ok(code);
     }
-    Ok(code)
+    let no_supervisor = match args.mode {
+        EnrollMode::Commit { no_supervisor } => no_supervisor,
+        EnrollMode::Preview => false,
+    };
+    let host = host_supervisor();
+    let mut file = new_enrollment(&prepared, args);
+    write_enrollment_file(vault_dir, &file)?;
+    if no_supervisor {
+        report_enrollment(json, ndjson, vault_dir, &file)?;
+        return Ok(code);
+    }
+    if host == SupervisorHost::Windows {
+        eprintln!("{}", windows_schedule_note(file.interval_secs));
+        report_enrollment(json, ndjson, vault_dir, &file)?;
+        return Ok(code);
+    }
+    match install_supervisor(&home, vault_dir, &file, host) {
+        Ok(unit) => {
+            file.supervisor = Supervisor(Some(unit.clone()));
+            if let Err(err) = write_enrollment_file(vault_dir, &file) {
+                let _ = release_unit(&unit, false);
+                file.supervisor = Supervisor(None);
+                let _ = write_enrollment_file(vault_dir, &file);
+                eprintln!("supervisor install failed: {err:#}");
+                report_enrollment(json, ndjson, vault_dir, &file)?;
+                return Ok(exit_after_unit_failure(code));
+            }
+            report_enrollment(json, ndjson, vault_dir, &file)?;
+            Ok(code)
+        }
+        Err(err) => {
+            eprintln!("supervisor install failed: {err:#}");
+            report_enrollment(json, ndjson, vault_dir, &file)?;
+            Ok(exit_after_unit_failure(code))
+        }
+    }
 }
 
 pub(crate) fn command_show(home: &Path, vault_dir: &Path, json: bool, ndjson: bool) -> Result<i32> {
@@ -265,7 +324,10 @@ pub(crate) fn command_show(home: &Path, vault_dir: &Path, json: bool, ndjson: bo
         print_path_list(&file.exclude_roots);
         match &file.supervisor.0 {
             None => println!("supervisor: null"),
-            Some(value) => println!("supervisor: {value}"),
+            Some(unit) => println!(
+                "supervisor: {}",
+                serde_json::to_string(unit).unwrap_or_else(|_| "{}".to_string())
+            ),
         }
         println!("live:");
         if roots.enroll.is_empty() {
@@ -293,6 +355,7 @@ pub(crate) fn command_show(home: &Path, vault_dir: &Path, json: bool, ndjson: bo
 pub(crate) fn command_unenroll(vault_dir: &Path) -> Result<i32> {
     let path = enrollment_path(vault_dir);
     if !path.exists() {
+        remove_supervisor_logs(vault_dir);
         return Ok(0);
     }
     let text = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
@@ -301,9 +364,12 @@ pub(crate) fn command_unenroll(vault_dir: &Path) -> Result<i32> {
     if file.version != 1 {
         bail!("enrollment version {} is unsupported", file.version);
     }
-    // Delete only the policy file. Evidence stays; `supervisor` is not acted on.
-    let _ = file.supervisor;
+    if let Some(unit) = &file.supervisor.0 {
+        // A missing unit still drops the policy. Evidence files are not the unit.
+        release_unit(unit, true)?;
+    }
     fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    remove_supervisor_logs(vault_dir);
     Ok(0)
 }
 
@@ -600,6 +666,7 @@ fn run_enrolled_pass(
         let mut vault = match open_for_ingest(vault_dir) {
             OpenForIngest::Locked => {
                 eprintln!("event=lock_busy");
+                log_pass(vault_dir, "lock_busy", "lock");
                 return Ok(PassStop::LockBusy { any_error });
             }
             OpenForIngest::Failed(err) => return Err(err),
@@ -613,6 +680,7 @@ fn run_enrolled_pass(
         any_inserted |= outcome.inserted > 0;
         any_error |= outcome.failed;
         drop(vault); // releases vault.lock before the next root
+        log_root(vault_dir, &root, &outcome);
     }
 
     if saw_vault && (any_inserted || never_derived) {
@@ -620,6 +688,7 @@ fn run_enrolled_pass(
             Ok(vault) => vault,
             Err(StoreError::Lock(_)) => {
                 eprintln!("event=lock_busy");
+                log_pass(vault_dir, "lock_busy", "lock");
                 return Ok(PassStop::LockBusy { any_error });
             }
             Err(err) => return Err(err.into()),
@@ -628,8 +697,10 @@ fn run_enrolled_pass(
             drop(vault);
             if matches!(err, StoreError::Lock(_)) {
                 eprintln!("event=lock_busy");
+                log_pass(vault_dir, "lock_busy", "lock");
                 return Ok(PassStop::LockBusy { any_error });
             }
+            log_pass(vault_dir, "rebuild_failed", "rebuild");
             return Ok(PassStop::RebuildFailed { any_error });
         }
         drop(vault);
@@ -667,6 +738,7 @@ fn ingest_one(vault: &mut Vault, root: &Path, batch_size: usize) -> Result<OneRo
     }
     Ok(OneRoot {
         inserted: out.stats.inserted,
+        previously_seen: out.stats.previously_seen,
         failed: !out.errors.is_empty(),
     })
 }
@@ -731,9 +803,7 @@ fn read_policy(vault_dir: &Path, with_status: bool) -> Result<PolicyRead> {
     Ok(PolicyRead::Ready(ready))
 }
 
-fn new_enrollment(prepared: &Prepared, args: &EnrollArgs, no_supervisor: bool) -> EnrollmentFile {
-    // Both `--no-supervisor` and the default persist `"supervisor": null`.
-    let _ = no_supervisor;
+fn new_enrollment(prepared: &Prepared, args: &EnrollArgs) -> EnrollmentFile {
     EnrollmentFile {
         version: 1,
         scope: "desktop".to_string(),
@@ -742,7 +812,9 @@ fn new_enrollment(prepared: &Prepared, args: &EnrollArgs, no_supervisor: bool) -
         providers: prepared.providers.clone(),
         explicit_roots: prepared.explicit.clone(),
         exclude_roots: prepared.exclude.clone(),
+        // Null until the unit is loaded. A failed install must leave this null.
         supervisor: Supervisor(None),
+        // This process, not a `PATH` lookup. The unit execs the same path.
         binary: std::env::current_exe()
             .ok()
             .map(|path| path.display().to_string()),
@@ -780,11 +852,14 @@ fn emit_preview(
     json: bool,
     ndjson: bool,
 ) -> Result<()> {
+    let (identity, label_provisional) = supervisor_identity_path(vault_dir)?;
+    let suffix = label_suffix(&identity)?;
     let view = PreviewView {
         vault: vault_dir,
         include_bots: args.include_bots,
         interval_secs: args.interval_secs,
-        label_provisional: !vault_dir.exists(),
+        label: unit_label(host_supervisor(), &suffix),
+        label_provisional,
         vault_will_be_created,
         roots,
     };
@@ -843,6 +918,7 @@ fn preview_human(view: &PreviewView<'_>) -> String {
         );
     }
     let _ = writeln!(out, "supervisor: null");
+    let _ = writeln!(out, "label: {}", view.label);
     let _ = writeln!(out, "interval_secs: {}", view.interval_secs);
     if view.label_provisional {
         out.push_str("label is provisional\n");
@@ -860,6 +936,7 @@ fn preview_value(view: &PreviewView<'_>) -> serde_json::Value {
         "vault": view.vault,
         "include_bots": view.include_bots,
         "interval_secs": view.interval_secs,
+        "label": view.label,
         "label_provisional": view.label_provisional,
         "enroll": view.roots.enroll.iter().map(root_json).collect::<Vec<_>>(),
         "skipped_missing": view.roots.skipped_missing.iter().map(root_json).collect::<Vec<_>>(),
@@ -989,6 +1066,672 @@ fn dedupe_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
+/// Ingest exit 2 wins over a unit-install failure. A bad pass must not be
+/// reported as a clean supervisor failure.
+fn exit_after_unit_failure(pass_code: i32) -> i32 {
+    if pass_code == 2 {
+        2
+    } else {
+        1
+    }
+}
+
+fn report_enrollment(
+    json: bool,
+    ndjson: bool,
+    vault_dir: &Path,
+    file: &EnrollmentFile,
+) -> Result<()> {
+    let path = enrollment_path(vault_dir);
+    crate::print_out(json, ndjson, file, || {
+        println!("wrote {}", path.display());
+        match &file.supervisor.0 {
+            None => println!("supervisor: null"),
+            Some(unit) => println!(
+                "supervisor: {} {} {}",
+                supervisor_kind_label(unit.kind),
+                unit.label,
+                unit.unit_path.display()
+            ),
+        }
+    })
+}
+
+fn supervisor_kind_label(kind: SupervisorKind) -> &'static str {
+    match kind {
+        SupervisorKind::Launchd => "launchd",
+        SupervisorKind::Systemd => "systemd",
+    }
+}
+
+fn windows_schedule_note(interval_secs: u64) -> String {
+    format!(
+        "schedule \"trace-vault sync --enrolled\" in Task Scheduler as a oneshot every {interval_secs}s and do not overlap writers"
+    )
+}
+
+fn host_supervisor() -> SupervisorHost {
+    #[cfg(test)]
+    if let Some(host) = seam_host() {
+        return host;
+    }
+    if cfg!(windows) {
+        SupervisorHost::Windows
+    } else if cfg!(target_os = "macos") {
+        SupervisorHost::Launchd
+    } else {
+        SupervisorHost::Systemd
+    }
+}
+
+/// Directory exists: hash `canonicalize` (symlinks included). Otherwise hash
+/// the absolute path with `.` and `..` removed and do not walk symlinks.
+fn supervisor_identity_path(vault_dir: &Path) -> Result<(PathBuf, bool)> {
+    if vault_dir.exists() {
+        return Ok((canonical_existing(vault_dir)?, false));
+    }
+    Ok((lexical_absolute(vault_dir)?, true))
+}
+
+fn lexical_absolute(path: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(path).with_context(|| format!("absolute {}", path.display()))?;
+    Ok(normalize_lexical(&abs))
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::RootDir => out.push(comp),
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+fn label_suffix(path: &Path) -> Result<String> {
+    let text = path
+        .to_str()
+        .with_context(|| format!("vault path is not utf-8: {}", path.display()))?;
+    let hex = tv_domain::hash::ContentHash::sha256_bytes(text.as_bytes()).hex;
+    Ok(hex[..8].to_string())
+}
+
+fn unit_label(host: SupervisorHost, suffix: &str) -> String {
+    match host {
+        SupervisorHost::Launchd => format!("com.trace-vault.sync.{suffix}"),
+        SupervisorHost::Systemd | SupervisorHost::Windows => {
+            format!("trace-vault-sync-{suffix}")
+        }
+    }
+}
+
+fn launch_agents_dir(home: &Path) -> PathBuf {
+    home.join("Library/LaunchAgents")
+}
+
+/// Default user unit dir. `XDG_CONFIG_HOME` is ignored: the wants-symlink
+/// check has to see the directory just written, and enroll may only touch
+/// the home it was given.
+fn systemd_user_dir(home: &Path) -> PathBuf {
+    home.join(".config/systemd/user")
+}
+
+fn install_supervisor(
+    home: &Path,
+    vault_dir: &Path,
+    file: &EnrollmentFile,
+    host: SupervisorHost,
+) -> Result<SupervisorUnit> {
+    let binary = std::env::current_exe().context("locate current executable")?;
+    let bin_arg = binary
+        .to_str()
+        .context("current executable path is not utf-8")?
+        .to_string();
+    // The vault directory already exists. Hash the canonical path so a
+    // symlink and its target share one label.
+    let (identity, _) = supervisor_identity_path(vault_dir)?;
+    let suffix = label_suffix(&identity)?;
+    let label = unit_label(host, &suffix);
+    let vault_arg = identity
+        .to_str()
+        .with_context(|| format!("vault path is not utf-8: {}", identity.display()))?
+        .to_string();
+    match host {
+        SupervisorHost::Windows => bail!("this host does not install a supervisor unit"),
+        SupervisorHost::Launchd => {
+            install_launchd(home, &label, &bin_arg, &vault_arg, file.interval_secs)
+        }
+        SupervisorHost::Systemd => {
+            install_systemd(home, &label, &bin_arg, &vault_arg, file.interval_secs)
+        }
+    }
+}
+
+fn install_launchd(
+    home: &Path,
+    label: &str,
+    binary: &str,
+    vault: &str,
+    interval_secs: u64,
+) -> Result<SupervisorUnit> {
+    let dir = launch_agents_dir(home);
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let plist_path = dir.join(format!("{label}.plist"));
+    // Any `?` after the path exists, including a spawn error, drops this and
+    // removes the plist. `write_owner_file` stays a plain write.
+    let mut guard = InstallGuard::arm(SupervisorUnit {
+        kind: SupervisorKind::Launchd,
+        label: label.to_string(),
+        unit_path: plist_path.clone(),
+    });
+    let body = render_launchd_plist(label, binary, vault, interval_secs);
+    write_owner_file(&plist_path, body.as_bytes())?;
+    let domain = gui_domain();
+    let service = format!("{domain}/{label}");
+    // A rewrite bootouts the loaded job first. Missing is not a failure.
+    let _ = run_tool("launchctl", &["bootout", &service]);
+    let plist_arg = plist_path.display().to_string();
+    let boot = run_tool("launchctl", &["bootstrap", &domain, &plist_arg])?;
+    if !boot.ok() {
+        bail!("launchctl bootstrap failed: {}", boot.stderr.trim());
+    }
+    Ok(guard.disarm())
+}
+
+fn install_systemd(
+    home: &Path,
+    label: &str,
+    binary: &str,
+    vault: &str,
+    interval_secs: u64,
+) -> Result<SupervisorUnit> {
+    let dir = systemd_user_dir(home);
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let service_path = dir.join(format!("{label}.service"));
+    let timer_path = dir.join(format!("{label}.timer"));
+    let mut guard = InstallGuard::arm(SupervisorUnit {
+        kind: SupervisorKind::Systemd,
+        label: label.to_string(),
+        unit_path: timer_path.clone(),
+    });
+    write_owner_file(
+        &service_path,
+        render_systemd_service(binary, vault).as_bytes(),
+    )?;
+    write_owner_file(&timer_path, render_systemd_timer(interval_secs).as_bytes())?;
+    let timer_unit = format!("{label}.timer");
+    let reload = run_tool("systemctl", &["--user", "daemon-reload"])?;
+    if !reload.ok() {
+        bail!("systemctl daemon-reload failed: {}", reload.stderr.trim());
+    }
+    let enable = run_tool("systemctl", &["--user", "enable", "--now", &timer_unit])?;
+    // Exit 0 is not enough. The timer is installed only when enable linked it
+    // under timers.target.wants. The service is never enabled or started.
+    if !enable.ok() || !systemd_timer_wants_link(&dir, label) {
+        bail!(
+            "systemd timer {label} was not installed (enable status {:?})",
+            enable.code
+        );
+    }
+    Ok(guard.disarm())
+}
+
+/// Armed until bootstrap or the wants symlink succeeds. Drop stops the label
+/// and deletes its unit files, including a partial write.
+struct InstallGuard {
+    unit: Option<SupervisorUnit>,
+}
+
+impl InstallGuard {
+    fn arm(unit: SupervisorUnit) -> Self {
+        Self { unit: Some(unit) }
+    }
+
+    fn disarm(&mut self) -> SupervisorUnit {
+        self.unit.take().expect("install guard disarmed twice")
+    }
+}
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        if let Some(unit) = self.unit.take() {
+            let _ = release_unit(&unit, false);
+        }
+    }
+}
+
+fn systemd_timer_wants_link(unit_dir: &Path, label: &str) -> bool {
+    let path = unit_dir
+        .join("timers.target.wants")
+        .join(format!("{label}.timer"));
+    fs::symlink_metadata(&path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Stop the label and delete its unit files. `strict` is unenroll: a spawn
+/// error or a loaded unit that did not stop leaves the files and returns Err.
+/// Install rollback passes false and still deletes.
+fn release_unit(unit: &SupervisorUnit, strict: bool) -> Result<()> {
+    let stopped = match unit.kind {
+        SupervisorKind::Launchd => {
+            let target = format!("{}/{}", gui_domain(), unit.label);
+            run_tool("launchctl", &["bootout", &target])
+        }
+        SupervisorKind::Systemd => {
+            let timer = format!("{}.timer", unit.label);
+            run_tool("systemctl", &["--user", "disable", "--now", &timer])
+        }
+    };
+    match stopped {
+        Ok(tool) if tool.ok() || missing_unit(&tool.stderr, &unit.unit_path) => {
+            remove_unit_files(unit);
+            Ok(())
+        }
+        Ok(tool) if strict => bail!("unload {}: {}", unit.label, tool.stderr.trim()),
+        Ok(tool) => {
+            eprintln!("supervisor rollback: {}", tool.stderr.trim());
+            remove_unit_files(unit);
+            Ok(())
+        }
+        Err(err) if strict => Err(err),
+        Err(err) => {
+            eprintln!("supervisor rollback: {err:#}");
+            remove_unit_files(unit);
+            Ok(())
+        }
+    }
+}
+
+fn missing_unit(stderr: &str, unit_path: &Path) -> bool {
+    if !unit_path.exists() {
+        return true;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    ["no such", "not found", "does not exist", "not loaded"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+/// Only the unit file named by the label. A recorded path must not be able
+/// to point unenroll at `vault.sqlite3` or another evidence file.
+fn remove_unit_files(unit: &SupervisorUnit) {
+    let expected = match unit.kind {
+        SupervisorKind::Launchd => format!("{}.plist", unit.label),
+        SupervisorKind::Systemd => format!("{}.timer", unit.label),
+    };
+    if unit.unit_path.file_name().and_then(|name| name.to_str()) != Some(expected.as_str()) {
+        return;
+    }
+    let _ = fs::remove_file(&unit.unit_path);
+    if unit.kind == SupervisorKind::Systemd {
+        if let Some(parent) = unit.unit_path.parent() {
+            let _ = fs::remove_file(parent.join(format!("{}.service", unit.label)));
+            let _ = fs::remove_file(
+                parent
+                    .join("timers.target.wants")
+                    .join(format!("{}.timer", unit.label)),
+            );
+        }
+    }
+}
+
+fn render_launchd_plist(label: &str, binary: &str, vault: &str, interval_secs: u64) -> String {
+    let label = xml_escape(label);
+    let binary = xml_escape(binary);
+    let vault = xml_escape(vault);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+         \t<key>Label</key>\n\
+         \t<string>{label}</string>\n\
+         \t<key>ProgramArguments</key>\n\
+         \t<array>\n\
+         \t\t<string>{binary}</string>\n\
+         \t\t<string>--vault</string>\n\
+         \t\t<string>{vault}</string>\n\
+         \t\t<string>sync</string>\n\
+         \t\t<string>--enrolled</string>\n\
+         \t</array>\n\
+         \t<key>StartInterval</key>\n\
+         \t<integer>{interval_secs}</integer>\n\
+         \t<key>RunAtLoad</key>\n\
+         \t<false/>\n\
+         </dict>\n\
+         </plist>\n"
+    )
+}
+
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn render_systemd_service(binary: &str, vault: &str) -> String {
+    let exec = [
+        systemd_arg(binary),
+        systemd_arg("--vault"),
+        systemd_arg(vault),
+        systemd_arg("sync"),
+        systemd_arg("--enrolled"),
+    ]
+    .join(" ");
+    format!("[Service]\nType=oneshot\nExecStart={exec}\n")
+}
+
+fn render_systemd_timer(interval_secs: u64) -> String {
+    format!(
+        "[Timer]\nOnActiveSec={interval_secs}s\nOnUnitActiveSec={interval_secs}s\nAccuracySec=1s\nPersistent=false\n\n[Install]\nWantedBy=timers.target\n"
+    )
+}
+
+fn systemd_arg(arg: &str) -> String {
+    let mut out = String::from("\"");
+    for c in arg.chars() {
+        match c {
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '%' => out.push_str("%%"),
+            '\n' | '\r' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn gui_domain() -> String {
+    format!("gui/{}", current_uid())
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    unsafe { getuid() }
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn getuid() -> u32;
+}
+
+#[cfg(not(unix))]
+fn current_uid() -> u32 {
+    0
+}
+
+struct ToolResult {
+    code: Option<i32>,
+    stderr: String,
+}
+
+impl ToolResult {
+    fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+fn run_tool(program: &str, args: &[&str]) -> Result<ToolResult> {
+    #[cfg(test)]
+    {
+        seam_run_tool(program, args)
+    }
+    #[cfg(not(test))]
+    {
+        let output = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .with_context(|| format!("run {program}"))?;
+        Ok(ToolResult {
+            code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+}
+
+const SUPERVISOR_LOG_LIMIT: u64 = 1024 * 1024;
+
+struct LogFields<'a> {
+    event: &'a str,
+    provider: &'a str,
+    path: &'a Path,
+    inserted: u64,
+    previously_seen: u64,
+    failed: bool,
+    error_class: &'a str,
+}
+
+fn log_root(vault_dir: &Path, root: &MachineRoot, outcome: &OneRoot) {
+    append_supervisor_record(
+        vault_dir,
+        LogFields {
+            event: "ingest",
+            provider: &root.provider,
+            path: &root.path,
+            inserted: outcome.inserted,
+            previously_seen: outcome.previously_seen,
+            failed: outcome.failed,
+            error_class: if outcome.failed { "ingest" } else { "none" },
+        },
+    );
+}
+
+fn log_pass(vault_dir: &Path, event: &str, error_class: &str) {
+    append_supervisor_record(
+        vault_dir,
+        LogFields {
+            event,
+            provider: "-",
+            path: Path::new("-"),
+            inserted: 0,
+            previously_seen: 0,
+            failed: false,
+            error_class,
+        },
+    );
+}
+
+fn append_supervisor_record(vault_dir: &Path, fields: LogFields<'_>) {
+    let ts = tv_domain::time::now_utc().to_rfc3339();
+    let line = format!(
+        "{ts} event={} provider={} path={} inserted={} previously_seen={} failed={} error_class={}\n",
+        fields.event,
+        one_line(fields.provider),
+        one_line(&fields.path.display().to_string()),
+        fields.inserted,
+        fields.previously_seen,
+        fields.failed,
+        fields.error_class,
+    );
+    if let Err(err) = append_supervisor_log(vault_dir, &line) {
+        eprintln!("supervisor log: {err:#}");
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
+}
+
+fn append_supervisor_log(vault_dir: &Path, line: &str) -> Result<()> {
+    let path = vault_dir.join("supervisor.log");
+    if let Ok(meta) = fs::metadata(&path) {
+        let next = meta.len().saturating_add(line.len() as u64);
+        if next > SUPERVISOR_LOG_LIMIT {
+            // Rename keeps an already-open descriptor on the old inode.
+            // Truncating would wipe bytes that reader still has mapped.
+            let backup = vault_dir.join("supervisor.log.1");
+            fs::rename(&path, &backup).with_context(|| format!("rotate {}", path.display()))?;
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.write_all(line.as_bytes())?;
+    set_owner_file(&path);
+    Ok(())
+}
+
+fn remove_supervisor_logs(vault_dir: &Path) {
+    for name in ["supervisor.log", "supervisor.log.1", "supervisor.stdio.log"] {
+        let _ = fs::remove_file(vault_dir.join(name));
+    }
+}
+
+#[cfg(test)]
+struct SeamState {
+    host: SupervisorHost,
+    fail_bootstrap: bool,
+    /// `run_tool` returns `Err` after recording the call. The unit file is
+    /// already on disk by then.
+    spawn_error: bool,
+    omit_wants_symlink: bool,
+    unit_dir: Option<PathBuf>,
+    calls: Vec<Vec<String>>,
+}
+
+#[cfg(test)]
+struct SeamSnapshot {
+    calls: Vec<Vec<String>>,
+}
+
+#[cfg(test)]
+struct SeamGuard;
+
+#[cfg(test)]
+impl Drop for SeamGuard {
+    fn drop(&mut self) {
+        SUPERVISOR_SEAM.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SUPERVISOR_SEAM: std::cell::RefCell<Option<SeamState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn install_seam(state: SeamState) -> SeamGuard {
+    SUPERVISOR_SEAM.with(|slot| *slot.borrow_mut() = Some(state));
+    SeamGuard
+}
+
+#[cfg(test)]
+fn seam_host() -> Option<SupervisorHost> {
+    SUPERVISOR_SEAM.with(|slot| slot.borrow().as_ref().map(|state| state.host))
+}
+
+#[cfg(test)]
+fn seam_snapshot() -> Option<SeamSnapshot> {
+    SUPERVISOR_SEAM.with(|slot| {
+        slot.borrow().as_ref().map(|state| SeamSnapshot {
+            calls: state.calls.clone(),
+        })
+    })
+}
+
+#[cfg(test)]
+fn seam_run_tool(program: &str, args: &[&str]) -> Result<ToolResult> {
+    SUPERVISOR_SEAM.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let seam = guard
+            .as_mut()
+            .context("refusing to spawn a supervisor tool without the test seam")?;
+        seam.calls.push(
+            std::iter::once(program.to_string())
+                .chain(args.iter().copied().map(str::to_string))
+                .collect(),
+        );
+        if seam.spawn_error {
+            bail!("supervisor tool failed to spawn");
+        }
+        if program == "launchctl" && args.first() == Some(&"bootout") {
+            return Ok(ToolResult {
+                code: Some(0),
+                stderr: String::new(),
+            });
+        }
+        if program == "launchctl" && args.first() == Some(&"bootstrap") {
+            if seam.fail_bootstrap {
+                return Ok(ToolResult {
+                    code: Some(1),
+                    stderr: "bootstrap failed".to_string(),
+                });
+            }
+            return Ok(ToolResult {
+                code: Some(0),
+                stderr: String::new(),
+            });
+        }
+        if program == "systemctl" && args.contains(&"daemon-reload") {
+            return Ok(ToolResult {
+                code: Some(0),
+                stderr: String::new(),
+            });
+        }
+        if program == "systemctl" && args.contains(&"enable") {
+            if seam.fail_bootstrap {
+                return Ok(ToolResult {
+                    code: Some(1),
+                    stderr: "enable failed".to_string(),
+                });
+            }
+            if !seam.omit_wants_symlink {
+                if let (Some(dir), Some(unit)) = (seam.unit_dir.clone(), args.last().copied()) {
+                    let wants = dir.join("timers.target.wants");
+                    let _ = fs::create_dir_all(&wants);
+                    let link = wants.join(unit);
+                    let _ = fs::remove_file(&link);
+                    let _ = std::os::unix::fs::symlink(dir.join(unit), &link);
+                }
+            }
+            return Ok(ToolResult {
+                code: Some(0),
+                stderr: String::new(),
+            });
+        }
+        if program == "systemctl" && args.contains(&"disable") {
+            if let Some(dir) = seam.unit_dir.clone() {
+                if let Some(unit) = args.last().copied() {
+                    let _ = fs::remove_file(dir.join("timers.target.wants").join(unit));
+                }
+            }
+            return Ok(ToolResult {
+                code: Some(0),
+                stderr: String::new(),
+            });
+        }
+        bail!("unexpected supervisor tool: {program} {}", args.join(" "))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1043,6 +1786,7 @@ mod tests {
             vault: &vault,
             include_bots: false,
             interval_secs: 60,
+            label: "com.trace-vault.sync.0123abcd".to_string(),
             label_provisional: false,
             vault_will_be_created: false,
             roots: &roots,
@@ -1064,12 +1808,15 @@ mod tests {
         .unwrap();
         assert!(!text.contains(fixture.lines().next().unwrap()));
         assert!(text.contains("supervisor: null"));
+        assert!(text.contains("label: com.trace-vault.sync.0123abcd"));
+        assert!(!text.contains("label is provisional"));
         assert!(text.contains("no session contents read"));
 
         let value = preview_value(&view);
         assert_eq!(value["dry_run"], true);
         assert_eq!(value["include_bots"], false);
         assert_eq!(value["interval_secs"], 60);
+        assert_eq!(value["label"], "com.trace-vault.sync.0123abcd");
         assert_eq!(value["label_provisional"], false);
         assert_eq!(value["enroll"][0]["provider"], "tracked");
         assert_eq!(value["enroll"][0]["class"], "operator");
@@ -1294,10 +2041,14 @@ mod tests {
         drop(opened);
         assert!(vault.path().join("vault.sqlite3").exists());
         assert!(vault.path().join("blobs").exists());
+        assert!(vault.path().join("supervisor.log").is_file());
         assert_eq!(command_unenroll(vault.path()).unwrap(), 0);
         assert!(!path.exists());
         assert!(vault.path().join("vault.sqlite3").exists());
         assert!(vault.path().join("blobs").exists());
+        assert!(!vault.path().join("supervisor.log").exists());
+        assert!(!vault.path().join("supervisor.log.1").exists());
+        assert!(!vault.path().join("supervisor.stdio.log").exists());
         assert_eq!(command_unenroll(vault.path()).unwrap(), 0);
 
         let vault = tempfile::tempdir().unwrap();
@@ -1369,5 +2120,544 @@ mod tests {
         assert!(raw > 0, "enrolled pi root did not commit");
         drop(opened);
         assert_eq!(fs::read(&native).unwrap(), before);
+    }
+
+    fn commit_with_supervisor() -> EnrollArgs {
+        EnrollArgs {
+            mode: EnrollMode::Commit {
+                no_supervisor: false,
+            },
+            ..EnrollArgs::default()
+        }
+    }
+
+    fn seam_ok(host: SupervisorHost, unit_dir: Option<PathBuf>) -> SeamState {
+        SeamState {
+            host,
+            fail_bootstrap: false,
+            spawn_error: false,
+            omit_wants_symlink: false,
+            unit_dir,
+            calls: Vec::new(),
+        }
+    }
+
+    fn assert_dir_empty(dir: &Path) {
+        if !dir.exists() {
+            return;
+        }
+        let left: Vec<_> = fs::read_dir(dir).unwrap().collect();
+        assert!(left.is_empty(), "{} not empty: {left:?}", dir.display());
+    }
+
+    fn calls_text(calls: &[Vec<String>]) -> String {
+        calls
+            .iter()
+            .map(|call| call.join(" "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn failed_bootstrap_does_not_exit_0() {
+        let home = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let home_canon = home.path().canonicalize().unwrap();
+        let _guard = install_seam(SeamState {
+            fail_bootstrap: true,
+            ..seam_ok(SupervisorHost::Launchd, None)
+        });
+        let code = command_enroll(
+            &home_canon,
+            vault.path(),
+            &commit_with_supervisor(),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(code, 1);
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(enrollment_path(vault.path())).unwrap()).unwrap();
+        assert!(value["supervisor"].is_null(), "{value}");
+        assert!(value.get("unit_path").is_none());
+        let snap = seam_snapshot().unwrap();
+        let rendered = calls_text(&snap.calls);
+        let boot_at = rendered
+            .rfind("launchctl bootout")
+            .expect("rollback bootout");
+        let strap_at = rendered
+            .rfind("launchctl bootstrap")
+            .expect("bootstrap attempt");
+        assert!(boot_at > strap_at, "{rendered}");
+        let agents = launch_agents_dir(&home_canon);
+        if agents.exists() {
+            let left: Vec<_> = fs::read_dir(&agents).unwrap().collect();
+            assert!(left.is_empty(), "plist left behind: {left:?}");
+        }
+    }
+
+    #[test]
+    fn tool_spawn_error_after_unit_file_rolls_back() {
+        let home = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let home_canon = home.path().canonicalize().unwrap();
+        {
+            let _guard = install_seam(SeamState {
+                spawn_error: true,
+                ..seam_ok(SupervisorHost::Launchd, None)
+            });
+            let code = command_enroll(
+                &home_canon,
+                vault.path(),
+                &commit_with_supervisor(),
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(code, 1);
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(enrollment_path(vault.path())).unwrap()).unwrap();
+            assert!(value["supervisor"].is_null(), "{value}");
+            assert_dir_empty(&launch_agents_dir(&home_canon));
+            let rendered = calls_text(&seam_snapshot().unwrap().calls);
+            assert!(rendered.contains("launchctl bootstrap"), "{rendered}");
+            let boot_at = rendered
+                .rfind("launchctl bootout")
+                .expect("rollback bootout");
+            let strap_at = rendered
+                .rfind("launchctl bootstrap")
+                .expect("bootstrap attempt");
+            assert!(boot_at > strap_at, "{rendered}");
+        }
+        let home = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let home_canon = home.path().canonicalize().unwrap();
+        let session = home_canon.join(".dsh/sessions/proj/sess");
+        fs::create_dir_all(&session).unwrap();
+        fs::write(session.join("session.jsonl.zstd"), b"not-a-zstd-frame").unwrap();
+        let unit_dir = systemd_user_dir(&home_canon);
+        let _guard = install_seam(SeamState {
+            spawn_error: true,
+            ..seam_ok(SupervisorHost::Systemd, Some(unit_dir.clone()))
+        });
+        let code = command_enroll(
+            &home_canon,
+            vault.path(),
+            &commit_with_supervisor(),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            code, 2,
+            "ingest error must not be hidden by the spawn failure"
+        );
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(enrollment_path(vault.path())).unwrap()).unwrap();
+        assert!(value["supervisor"].is_null(), "{value}");
+        assert_dir_empty(&unit_dir);
+        let rendered = calls_text(&seam_snapshot().unwrap().calls);
+        assert!(rendered.contains("daemon-reload"), "{rendered}");
+        assert!(rendered.contains("disable"), "{rendered}");
+        assert!(!rendered.contains(" start "), "{rendered}");
+    }
+
+    #[test]
+    fn launchd_plist_is_oneshot_without_keepalive() {
+        let plist = render_launchd_plist(
+            "com.trace-vault.sync.0123abcd",
+            "/opt/trace-vault",
+            "/vaults/demo",
+            60,
+        );
+        assert!(plist.contains("<key>StartInterval</key>"), "{plist}");
+        assert!(plist.contains("<integer>60</integer>"), "{plist}");
+        assert!(
+            plist.contains("<key>RunAtLoad</key>\n\t<false/>"),
+            "{plist}"
+        );
+        assert!(!plist.contains("<true/>"), "{plist}");
+        assert!(!plist.contains("KeepAlive"), "{plist}");
+        assert!(!plist.contains("StandardOutPath"), "{plist}");
+        assert!(!plist.contains("StandardErrorPath"), "{plist}");
+        assert!(!plist.contains("supervisor.log"), "{plist}");
+        let sync_at = plist.rfind("<string>sync</string>").expect("sync argv");
+        let enrolled_at = plist
+            .rfind("<string>--enrolled</string>")
+            .expect("enrolled argv");
+        assert!(enrolled_at > sync_at, "{plist}");
+        assert!(
+            !plist[enrolled_at + "<string>--enrolled</string>".len()..].contains("<string>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<string>/opt/trace-vault</string>"),
+            "{plist}"
+        );
+        assert!(plist.contains("<string>--vault</string>"), "{plist}");
+        assert!(plist.contains("<string>/vaults/demo</string>"), "{plist}");
+    }
+
+    #[test]
+    fn linux_timer_fires_without_a_prior_service_start() {
+        let service = render_systemd_service("/opt/trace-vault", "/vaults/demo");
+        assert!(service.contains("Type=oneshot"), "{service}");
+        assert!(!service.contains("Restart=always"), "{service}");
+        assert!(!service.contains("[Install]"), "{service}");
+        assert!(!service.contains("StandardOutput"), "{service}");
+        assert!(!service.contains("StandardError"), "{service}");
+        assert!(!service.contains("supervisor.log"), "{service}");
+        assert!(service.contains("sync"), "{service}");
+        assert!(service.contains("--enrolled"), "{service}");
+
+        let timer = render_systemd_timer(60);
+        assert!(timer.contains("OnActiveSec="), "{timer}");
+        assert!(timer.contains("OnUnitActiveSec="), "{timer}");
+        assert!(timer.contains("AccuracySec=1s"), "{timer}");
+        assert!(timer.contains("Persistent=false"), "{timer}");
+        assert!(timer.contains("[Install]"), "{timer}");
+        assert!(timer.contains("WantedBy=timers.target"), "{timer}");
+        assert!(!timer.contains("Unit="), "{timer}");
+
+        let probe = tempfile::tempdir().unwrap();
+        let label = "trace-vault-sync-0123abcd";
+        assert!(!systemd_timer_wants_link(probe.path(), label));
+        let wants = probe.path().join("timers.target.wants");
+        fs::create_dir_all(&wants).unwrap();
+        std::os::unix::fs::symlink(
+            probe.path().join(format!("{label}.timer")),
+            wants.join(format!("{label}.timer")),
+        )
+        .unwrap();
+        assert!(systemd_timer_wants_link(probe.path(), label));
+
+        let home = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let home_canon = home.path().canonicalize().unwrap();
+        let unit_dir = systemd_user_dir(&home_canon);
+        {
+            let _guard = install_seam(SeamState {
+                omit_wants_symlink: true,
+                ..seam_ok(SupervisorHost::Systemd, Some(unit_dir.clone()))
+            });
+            let code = command_enroll(
+                &home_canon,
+                vault.path(),
+                &commit_with_supervisor(),
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(code, 1);
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(enrollment_path(vault.path())).unwrap()).unwrap();
+            assert!(value["supervisor"].is_null(), "{value}");
+            let snap = seam_snapshot().unwrap();
+            assert!(snap.calls.iter().any(|call| {
+                call.iter().any(|arg| arg == "enable")
+                    && call.iter().any(|arg| arg.ends_with(".timer"))
+            }));
+            assert!(snap.calls.iter().any(|call| {
+                call.iter().any(|arg| arg == "disable")
+                    && call.iter().any(|arg| arg.ends_with(".timer"))
+            }));
+            assert!(!snap.calls.iter().any(|call| {
+                call.iter().any(|arg| arg == "enable")
+                    && call.iter().any(|arg| arg.ends_with(".service"))
+            }));
+            assert!(!snap
+                .calls
+                .iter()
+                .any(|call| call.iter().any(|arg| arg == "start")));
+            assert!(
+                !unit_dir.join("timers.target.wants").exists() || {
+                    fs::read_dir(unit_dir.join("timers.target.wants"))
+                        .map(|dir| dir.count() == 0)
+                        .unwrap_or(true)
+                }
+            );
+        }
+        {
+            let _guard = install_seam(seam_ok(SupervisorHost::Systemd, Some(unit_dir.clone())));
+            let code = command_enroll(
+                &home_canon,
+                vault.path(),
+                &commit_with_supervisor(),
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(code, 0);
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(enrollment_path(vault.path())).unwrap()).unwrap();
+            assert_eq!(value["supervisor"]["kind"], "systemd");
+            let unit_path = value["supervisor"]["unit_path"].as_str().unwrap();
+            assert!(unit_path.ends_with(".timer"), "{unit_path}");
+            assert!(Path::new(unit_path).starts_with(&home_canon), "{unit_path}");
+            let label = value["supervisor"]["label"].as_str().unwrap();
+            assert!(systemd_timer_wants_link(&unit_dir, label));
+            let service =
+                fs::read_to_string(Path::new(unit_path).with_extension("service")).unwrap();
+            assert!(service.contains("Type=oneshot"), "{service}");
+            assert!(!service.contains("[Install]"), "{service}");
+            assert!(!service.contains("Restart=always"), "{service}");
+            let timer = fs::read_to_string(unit_path).unwrap();
+            assert!(timer.contains("WantedBy=timers.target"), "{timer}");
+            assert!(timer.contains("OnActiveSec="), "{timer}");
+            assert!(timer.contains("AccuracySec=1s"), "{timer}");
+            assert!(timer.contains("Persistent=false"), "{timer}");
+            let snap = seam_snapshot().unwrap();
+            assert!(!snap.calls.iter().any(|call| {
+                call.iter().any(|arg| arg == "enable")
+                    && call.iter().any(|arg| arg.ends_with(".service"))
+            }));
+        }
+    }
+
+    #[test]
+    fn windows_plan_installs_no_unit() {
+        let home = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let home_canon = home.path().canonicalize().unwrap();
+        let _guard = install_seam(seam_ok(SupervisorHost::Windows, None));
+        let code = command_enroll(
+            &home_canon,
+            vault.path(),
+            &commit_with_supervisor(),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(enrollment_path(vault.path())).unwrap()).unwrap();
+        assert!(value["supervisor"].is_null(), "{value}");
+        assert!(value["supervisor"].get("unit_path").is_none());
+        assert!(value.get("unit_path").is_none());
+        let note = windows_schedule_note(value["interval_secs"].as_u64().unwrap());
+        assert!(note.contains("trace-vault sync --enrolled"), "{note}");
+        assert!(note.contains("Task Scheduler"), "{note}");
+        assert!(note.contains("oneshot"), "{note}");
+        assert!(note.contains(&value["interval_secs"].to_string()), "{note}");
+        assert!(note.to_lowercase().contains("overlap"), "{note}");
+        let binary = value["binary"].as_str().unwrap();
+        assert!(Path::new(binary).is_absolute(), "{binary}");
+        assert!(seam_snapshot().unwrap().calls.is_empty());
+        assert!(!launch_agents_dir(&home_canon).exists());
+        assert!(!systemd_user_dir(&home_canon).exists());
+    }
+
+    #[test]
+    fn commit_records_launchd_supervisor_after_bootstrap() {
+        let home = tempfile::tempdir().unwrap();
+        let real = tempfile::tempdir().unwrap();
+        let home_canon = home.path().canonicalize().unwrap();
+        let link = home_canon.join("vault-link");
+        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+        let _guard = install_seam(seam_ok(SupervisorHost::Launchd, None));
+        let code =
+            command_enroll(&home_canon, &link, &commit_with_supervisor(), false, false).unwrap();
+        assert_eq!(code, 0);
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(enrollment_path(&link)).unwrap()).unwrap();
+        assert_eq!(value["supervisor"]["kind"], "launchd");
+        let label = value["supervisor"]["label"].as_str().unwrap();
+        assert!(label.starts_with("com.trace-vault.sync."), "{label}");
+        assert_eq!(label.len(), "com.trace-vault.sync.".len() + 8);
+        let (identity, provisional) = supervisor_identity_path(real.path()).unwrap();
+        assert!(!provisional);
+        assert_eq!(
+            supervisor_identity_path(&link).unwrap().0,
+            identity,
+            "symlink vault and target must share one label"
+        );
+        assert!(label.ends_with(&label_suffix(&identity).unwrap()));
+        let unit_path = PathBuf::from(value["supervisor"]["unit_path"].as_str().unwrap());
+        assert!(
+            unit_path.starts_with(&home_canon),
+            "{}",
+            unit_path.display()
+        );
+        let plist_name = format!("{label}.plist");
+        assert_eq!(
+            unit_path.file_name().and_then(|name| name.to_str()),
+            Some(plist_name.as_str())
+        );
+        let plist = fs::read_to_string(&unit_path).unwrap();
+        assert!(plist.contains("<key>StartInterval</key>"), "{plist}");
+        assert!(
+            plist.contains("<key>RunAtLoad</key>\n\t<false/>"),
+            "{plist}"
+        );
+        assert!(!plist.contains("KeepAlive"), "{plist}");
+        assert!(!plist.contains("supervisor.log"), "{plist}");
+        assert!(plist.contains("--enrolled"), "{plist}");
+        let snap = seam_snapshot().unwrap();
+        let joined: Vec<String> = snap.calls.iter().map(|call| call.join(" ")).collect();
+        let last_boot = joined
+            .iter()
+            .rposition(|line| line.contains("bootout"))
+            .unwrap();
+        let last_strap = joined
+            .iter()
+            .rposition(|line| line.contains("bootstrap"))
+            .unwrap();
+        assert!(last_strap > last_boot, "{joined:?}");
+        let binary = value["binary"].as_str().unwrap();
+        assert!(Path::new(binary).is_absolute(), "{binary}");
+        assert!(plist.contains(&xml_escape(binary)), "{plist}");
+    }
+
+    #[test]
+    fn missing_vault_label_is_provisional_and_lexical() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("a/../b/./vault");
+        let (path, provisional) = supervisor_identity_path(&missing).unwrap();
+        assert!(provisional);
+        assert_eq!(path, root.path().join("b/vault"));
+        assert!(!missing.exists());
+        let suffix = label_suffix(&path).unwrap();
+        assert_eq!(suffix.len(), 8);
+        assert!(suffix
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn supervisor_log_rotates_by_rename() {
+        let vault = tempfile::tempdir().unwrap();
+        append_supervisor_log(
+            vault.path(),
+            "event=ingest provider=pi path=/x inserted=0 previously_seen=0 failed=false error_class=none\n",
+        )
+        .unwrap();
+        assert!(!vault.path().join("supervisor.log.1").exists());
+        let old = vec![b'x'; (SUPERVISOR_LOG_LIMIT as usize) - 8];
+        let path = vault.path().join("supervisor.log");
+        fs::write(&path, &old).unwrap();
+        let mut held = fs::File::open(&path).unwrap();
+        let line = "event=ingest provider=pi path=/tmp/pi inserted=1 previously_seen=0 failed=false error_class=none\n";
+        append_supervisor_log(vault.path(), line).unwrap();
+        assert_eq!(
+            fs::read(vault.path().join("supervisor.log.1")).unwrap(),
+            old
+        );
+        assert_eq!(fs::read(&path).unwrap(), line.as_bytes());
+        use std::io::{Read, Seek, SeekFrom};
+        held.seek(SeekFrom::Start(0)).unwrap();
+        let mut buf = Vec::new();
+        held.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, old);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn enrolled_pass_appends_supervisor_log_without_rewriting_policy() {
+        let home = tempfile::tempdir().unwrap();
+        copy_pi(home.path());
+        let vault = tempfile::tempdir().unwrap();
+        let policy = desktop_policy();
+        fs::write(enrollment_path(vault.path()), &policy).unwrap();
+        let code = command_sync_enrolled(
+            home.path(),
+            vault.path(),
+            &SyncArgs {
+                only_roots: vec![],
+                batch_size: 64,
+            },
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(
+            fs::read(enrollment_path(vault.path())).unwrap(),
+            policy.as_bytes()
+        );
+        let log = fs::read_to_string(vault.path().join("supervisor.log")).unwrap();
+        assert!(log.contains("event=ingest"), "{log}");
+        assert!(log.contains("provider=pi"), "{log}");
+        assert!(log.contains("previously_seen="), "{log}");
+        assert!(log.contains("error_class=none"), "{log}");
+        assert!(!log.contains("payload_json"), "{log}");
+        assert!(!log.contains("hello fixture"), "{log}");
+        assert_eq!(log.lines().count(), 1, "{log}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(vault.path().join("supervisor.log"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn unenroll_bootouts_recorded_unit_and_keeps_evidence() {
+        let home = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let opened = tv_store::Vault::init(vault.path()).unwrap();
+        drop(opened);
+        fs::create_dir_all(vault.path().join("blobs")).unwrap();
+        let home_canon = home.path().canonicalize().unwrap();
+        let label = "com.trace-vault.sync.abcdef01";
+        let plist = launch_agents_dir(&home_canon).join(format!("{label}.plist"));
+        fs::create_dir_all(plist.parent().unwrap()).unwrap();
+        fs::write(&plist, b"plist").unwrap();
+        let body = serde_json::json!({
+            "version": 1,
+            "scope": "desktop",
+            "include_bots": false,
+            "interval_secs": 60,
+            "providers": ["pi"],
+            "explicit_roots": [],
+            "exclude_roots": [],
+            "supervisor": {
+                "kind": "launchd",
+                "label": label,
+                "unit_path": plist,
+            }
+        });
+        fs::write(
+            enrollment_path(vault.path()),
+            serde_json::to_vec_pretty(&body).unwrap(),
+        )
+        .unwrap();
+        fs::write(vault.path().join("supervisor.log"), b"old\n").unwrap();
+        fs::write(vault.path().join("supervisor.log.1"), b"older\n").unwrap();
+        fs::write(vault.path().join("supervisor.stdio.log"), b"stdio\n").unwrap();
+        let sqlite = fs::read(vault.path().join("vault.sqlite3")).unwrap();
+        let _guard = install_seam(seam_ok(SupervisorHost::Launchd, None));
+        assert_eq!(command_unenroll(vault.path()).unwrap(), 0);
+        assert!(!enrollment_path(vault.path()).exists());
+        assert!(!plist.exists());
+        assert!(!vault.path().join("supervisor.log").exists());
+        assert!(!vault.path().join("supervisor.log.1").exists());
+        assert!(!vault.path().join("supervisor.stdio.log").exists());
+        assert_eq!(
+            fs::read(vault.path().join("vault.sqlite3")).unwrap(),
+            sqlite
+        );
+        assert!(vault.path().join("blobs").exists());
+        let snap = seam_snapshot().unwrap();
+        assert!(snap
+            .calls
+            .iter()
+            .any(|call| call.iter().any(|arg| arg == "bootout")));
+        assert_eq!(command_unenroll(vault.path()).unwrap(), 0);
+    }
+
+    #[test]
+    fn missing_unit_text_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("com.trace-vault.sync.abcdef01.plist");
+        fs::write(&unit, b"x").unwrap();
+        assert!(missing_unit("Boot-out failed: 3: No such process", &unit));
+        assert!(!missing_unit("permission denied", &unit));
     }
 }
