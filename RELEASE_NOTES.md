@@ -24,8 +24,8 @@ certificate on multi-GB vaults, and there is no daemon, network, or telemetry.
   (complete / partial / unknown / excluded / quarantined / failed).
 - **Exact provenance, deterministic identities.** Derived layers rebuild
   byte-stable from raw and canonical tables.
-- **Providers.** Pi, Claude Code, Grok, and OpenCode are **GA**; Codex, Hermes,
-  and OpenClaw are **experimental**.
+- **Providers.** Pi, Claude Code, Grok, and OpenCode are **GA**. Codex, Hermes,
+  OpenClaw, Goose, Prime, Pi Durable, and dsh are **Supported**.
 - **Cross-harness Context Packs** let a live gateway continue one logical session
   in a different harness without re-explaining it.
 

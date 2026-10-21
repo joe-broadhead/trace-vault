@@ -1535,8 +1535,13 @@ fn embedded_json_secret_re() -> &'static regex::Regex {
 /// `{"password":"hunter2"}` shapes (audit re-P0-4: the key quote sits before
 /// the colon, so a simple `key\s*[:=]` regex misses them).
 pub fn redact_text(input: &str) -> String {
-    let mut out = input.to_string();
-    // Truncate on a UTF-8 char boundary (never mid-codepoint).
+    // Redact the whole value first. Cutting to 8000 bytes before the JSON
+    // walk leaves a secret in the indexed prefix whenever the cut breaks
+    // the object the walker needed.
+    let mut out = redact_json_secrets(input);
+    for (re, rep) in free_text_redact_res() {
+        out = re.replace_all(&out, *rep).to_string();
+    }
     if out.len() > 8000 {
         let mut end = 8000;
         while end > 0 && !out.is_char_boundary(end) {
@@ -1544,11 +1549,6 @@ pub fn redact_text(input: &str) -> String {
         }
         out.truncate(end);
         out.push('…');
-    }
-    // Structural JSON redaction when input is (or embeds) JSON objects.
-    out = redact_json_secrets(&out);
-    for (re, rep) in free_text_redact_res() {
-        out = re.replace_all(&out, *rep).to_string();
     }
     out
 }
@@ -1582,6 +1582,15 @@ fn is_secret_json_key(key: &str) -> bool {
             | "idtoken"
             | "aws_secret_access_key"
             | "secret_access_key"
+            | "secret_key"
+            | "secret-key"
+            | "secretkey"
+            | "access-key"
+            | "private-key"
+            | "client-secret"
+            | "refresh-token"
+            | "session-token"
+            | "auth-token"
     ) || k.contains("password")
         || k.ends_with("_secret")
         || k.ends_with("_token")
@@ -1874,5 +1883,25 @@ mod tests {
         let s = redact_text("api_key=sk-abcdefghijklmnopqrstuvwxyz password: hunter2");
         assert!(s.contains("REDACTED"));
         assert!(!s.contains("hunter2"));
+    }
+
+    #[test]
+    fn redacts_a_secret_inside_json_longer_than_the_index_cap() {
+        let pad = "x".repeat(9000);
+        let raw = format!(r#"{{"secret_key":"supersecret","pad":"{pad}"}}"#);
+        assert!(raw.len() > 8000);
+        let s = redact_text(&raw);
+        // The redacted field can sit past the index cap after the object is
+        // rewritten. The indexed prefix must still not contain the secret.
+        assert!(!s.contains("supersecret"), "{s}");
+        assert!(s.chars().count() <= 8001);
+    }
+
+    #[test]
+    fn redacts_hyphenated_api_key() {
+        let s = redact_text(r#"{"api-key":"abcd","ok":"keep"}"#);
+        assert!(s.contains("[REDACTED]"), "{s}");
+        assert!(!s.contains("abcd"), "{s}");
+        assert!(s.contains("keep"), "{s}");
     }
 }

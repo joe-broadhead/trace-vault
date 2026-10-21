@@ -7,6 +7,71 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Bot profiles. `HARNESS_RELAY_BOTS_DIR` overrides `~/.harness-relay/bots`
+/// when that directory exists, so a non-default gateway layout is visible.
+fn bots_dir(home: &Path) -> PathBuf {
+    if let Some(path) = configured_bots_dir() {
+        if path.is_dir() {
+            return path;
+        }
+    }
+    home.join(".harness-relay").join("bots")
+}
+
+fn configured_bots_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = BOTS_DIR_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return Some(path);
+    }
+    std::env::var_os("HARNESS_RELAY_BOTS_DIR").map(PathBuf::from)
+}
+
+fn hermes_extra_root() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = HERMES_HOME_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return Some(path);
+    }
+    std::env::var_os("HERMES_HOME").map(PathBuf::from)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BOTS_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static HERMES_HOME_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `~/rest` is the home directory. `~user` is left unchanged.
+fn expand_tilde(path: &Path, home: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    path.to_path_buf()
+}
+
+/// A walk root may be a directory under home. Home itself and the
+/// filesystem root are refused after canonicalize, so a dsh `home = "/"`
+/// cannot become a walk of `/sessions` by string inequality alone.
+fn accept_walk_root(path: &Path, home: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    let Ok(canon) = path.canonicalize() else {
+        return false;
+    };
+    if let Ok(home) = home.canonicalize() {
+        if canon == home {
+            return false;
+        }
+    }
+    if let Ok(root) = Path::new("/").canonicalize() {
+        if canon == root {
+            return false;
+        }
+    }
+    true
+}
+
 /// The conventional store location(s) for one provider, restricted to those
 /// that exist on this machine.
 ///
@@ -102,8 +167,15 @@ fn provider_roots_in(home: &Path, provider: &str) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = rel
         .iter()
         .map(|c| home.join(c))
-        .filter(|p| p.exists())
+        .filter(|p| accept_walk_root(p, home))
         .collect();
+    if provider_alias(provider) == "hermes" {
+        if let Some(path) = hermes_extra_root() {
+            if accept_walk_root(&path, home) && !roots.contains(&path) {
+                roots.push(path);
+            }
+        }
+    }
     if matches!(
         provider_alias(provider),
         "opencode" | "pi-durable" | "dsh" | "openclaw"
@@ -136,7 +208,7 @@ fn bot_extra_dirs(home: &Path, assistants: &[PathBuf], provider: &str) -> Vec<Pa
 
 /// Absolute `[openclaw] state_dir` values from bot profiles, when that directory exists.
 fn openclaw_state_dirs(home: &Path) -> Vec<PathBuf> {
-    let bots = home.join(".harness-relay").join("bots");
+    let bots = bots_dir(home);
     let Ok(entries) = std::fs::read_dir(&bots) else {
         return Vec::new();
     };
@@ -150,7 +222,7 @@ fn openclaw_state_dirs(home: &Path) -> Vec<PathBuf> {
             continue;
         };
         for state_dir in openclaw_state_dirs_from_profile(&text) {
-            if state_dir.is_dir() && !roots.contains(&state_dir) {
+            if accept_walk_root(&state_dir, home) && !roots.contains(&state_dir) {
                 roots.push(state_dir);
             }
         }
@@ -207,7 +279,7 @@ fn openclaw_state_dirs_from_profile(text: &str) -> Vec<PathBuf> {
 
 /// `<DSH_HOME>/sessions` from `[dsh] home` in bot profiles, when that directory exists.
 fn dsh_session_roots(home: &Path) -> Vec<PathBuf> {
-    let bots = home.join(".harness-relay").join("bots");
+    let bots = bots_dir(home);
     let Ok(entries) = std::fs::read_dir(&bots) else {
         return Vec::new();
     };
@@ -221,8 +293,14 @@ fn dsh_session_roots(home: &Path) -> Vec<PathBuf> {
             continue;
         };
         for dsh_home in dsh_homes_from_profile(&text) {
+            let dsh_home = expand_tilde(&dsh_home, home);
+            // Refuse the home itself before joining `sessions`, so `home = "/"`
+            // cannot become a walk of `/sessions`.
+            if !accept_walk_root(&dsh_home, home) {
+                continue;
+            }
             let sessions = dsh_home.join("sessions");
-            if sessions.is_dir() && !roots.contains(&sessions) {
+            if accept_walk_root(&sessions, home) && !roots.contains(&sessions) {
                 roots.push(sessions);
             }
         }
@@ -291,7 +369,7 @@ fn dirs_under(bases: &[PathBuf], rels: &[&str]) -> Vec<PathBuf> {
     for base in bases {
         for rel in rels {
             let candidate = base.join(rel);
-            if candidate.is_dir() && !roots.contains(&candidate) {
+            if accept_walk_root(&candidate, base) && !roots.contains(&candidate) {
                 roots.push(candidate);
             }
         }
@@ -302,7 +380,7 @@ fn dirs_under(bases: &[PathBuf], rels: &[&str]) -> Vec<PathBuf> {
 
 /// `assistant_root` values from `~/.harness-relay/bots/*.toml` only.
 fn assistant_roots(home: &Path) -> Vec<PathBuf> {
-    let bots = home.join(".harness-relay").join("bots");
+    let bots = bots_dir(home);
     let Ok(entries) = std::fs::read_dir(&bots) else {
         return Vec::new();
     };
@@ -316,7 +394,8 @@ fn assistant_roots(home: &Path) -> Vec<PathBuf> {
             continue;
         };
         for assistant_root in assistant_roots_from_profile(&text) {
-            if !roots.contains(&assistant_root) {
+            let assistant_root = expand_tilde(&assistant_root, home);
+            if accept_walk_root(&assistant_root, home) && !roots.contains(&assistant_root) {
                 roots.push(assistant_root);
             }
         }
@@ -1450,6 +1529,50 @@ mod tests {
         assert!(obj.remove("record_roots").is_some());
         let cfg: IngestConfig = serde_json::from_value(value).expect("deserialize omitted field");
         assert!(cfg.record_roots);
+    }
+
+    #[test]
+    fn hermes_home_is_a_refresh_root_and_home_itself_is_not() {
+        let home = tempfile::tempdir().unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        HERMES_HOME_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(extra.path().to_path_buf()));
+        let roots = provider_roots_in(home.path(), "hermes");
+        HERMES_HOME_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(home.path().to_path_buf()));
+        let refused = provider_roots_in(home.path(), "hermes");
+        HERMES_HOME_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(roots, vec![extra.path().to_path_buf()]);
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    #[test]
+    fn bots_dir_env_and_tilde_assistant_root() {
+        let home = tempfile::tempdir().unwrap();
+        let bots = tempfile::tempdir().unwrap();
+        let assistant = home.path().join("work/bot");
+        let store = assistant.join(".local/share/opencode");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(
+            bots.path().join("bot.toml"),
+            "assistant_root = \"~/work/bot\"\n",
+        )
+        .unwrap();
+        BOTS_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(bots.path().to_path_buf()));
+        let roots = provider_roots_in(home.path(), "opencode");
+        BOTS_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+        assert!(roots.contains(&store), "{roots:?}");
+    }
+
+    #[test]
+    fn dsh_home_of_slash_is_not_a_session_walk() {
+        let home = tempfile::tempdir().unwrap();
+        let bots = home.path().join(".harness-relay/bots");
+        std::fs::create_dir_all(&bots).unwrap();
+        std::fs::write(bots.join("dsh.toml"), "[dsh]\nhome = \"/\"\n").unwrap();
+        let roots = provider_roots_in(home.path(), "dsh");
+        assert!(
+            roots.iter().all(|path| path != Path::new("/sessions")),
+            "{roots:?}"
+        );
     }
 
     fn paths_of(got: &MachineRoots) -> Vec<PathBuf> {

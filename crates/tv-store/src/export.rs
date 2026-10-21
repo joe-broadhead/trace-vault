@@ -160,8 +160,15 @@ impl Vault {
         Ok(manifest)
     }
 
-    pub fn export_ndjson_events(&self, path: &Path) -> Result<u64, crate::vault::StoreError> {
+    pub fn export_ndjson_events(
+        &self,
+        path: &Path,
+        redact: bool,
+    ) -> Result<u64, crate::vault::StoreError> {
         let mut f = fs::File::create(path)?;
+        // The ndjson file holds event bodies. Owner-only, same as the vault db,
+        // whether or not the caller asked for the raw payload.
+        crate::security::restrict_owner_file(path);
         let mut stmt = self.conn().prepare(
             "SELECT id, session_id, event_type, native_type, payload_json FROM events ORDER BY session_id, COALESCE(sequence,0), id",
         )?;
@@ -177,9 +184,16 @@ impl Vault {
         let mut n = 0u64;
         for row in rows {
             let (id, sid, et, nt, payload) = row?;
+            let payload_value = if redact {
+                let redacted = crate::derive::redact_text(&payload);
+                serde_json::from_str::<serde_json::Value>(&redacted)
+                    .unwrap_or(serde_json::Value::String(redacted))
+            } else {
+                serde_json::from_str::<serde_json::Value>(&payload).unwrap_or_default()
+            };
             let line = serde_json::json!({
                 "id": id, "session_id": sid, "event_type": et, "native_type": nt,
-                "payload": serde_json::from_str::<serde_json::Value>(&payload).unwrap_or_default()
+                "payload": payload_value
             });
             writeln!(f, "{}", line)?;
             n += 1;

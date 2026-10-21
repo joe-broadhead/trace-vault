@@ -198,6 +198,28 @@ fn goose_sessions_db(name: &str, path_l: &str) -> bool {
         && (path_l.contains("/goose/sessions/sessions.db") || path_l.contains("/providers/goose/"))
 }
 
+/// When ingest was asked for exactly one provider, files under that pass's
+/// roots keep that provider. An absolute OpenClaw `state_dir` does not
+/// contain the word "openclaw", so the path heuristic would call it reference.
+fn forced_provider<'a>(path: &Path, cfg: &'a IngestConfig) -> Option<&'a str> {
+    let name = path.file_name()?.to_string_lossy();
+    let interesting = name.ends_with(".jsonl")
+        || name.ends_with(".sqlite")
+        || name.ends_with(".sqlite3")
+        || name.ends_with(".db");
+    if !interesting {
+        return None;
+    }
+    let ids = cfg.providers.as_ref()?;
+    if ids.len() != 1 {
+        return None;
+    }
+    if !cfg.roots.iter().any(|root| path.starts_with(root)) {
+        return None;
+    }
+    Some(ids[0].as_str())
+}
+
 fn classify_file(
     installation: &Installation,
     path: &Path,
@@ -257,6 +279,13 @@ fn classify_file(
 
     let (provider, kind) = if zstd_dsh || plain_dsh {
         ("dsh", SourceKind::JsonlFile)
+    } else if let Some(forced) = forced_provider(path, cfg) {
+        let kind = if name.ends_with(".jsonl") {
+            SourceKind::JsonlFile
+        } else {
+            SourceKind::SqliteDb
+        };
+        (forced, kind)
     } else if name.ends_with(".jsonl") {
         let provider = if prime_session_path(&path_l) {
             "prime"
@@ -451,6 +480,30 @@ mod tests {
         assert!(report.results.iter().any(|r| {
             r.decision == DiscoveryDecision::Skipped && r.reason.contains("mixes plain and zstd")
         }));
+    }
+
+    #[test]
+    fn absolute_openclaw_state_dir_keeps_the_openclaw_provider() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("var/data/state");
+        let db = state.join("sessions.db");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(&db, b"not-sqlite").unwrap();
+        let cfg = IngestConfig {
+            roots: vec![state],
+            providers: Some(vec!["openclaw".into()]),
+            ..IngestConfig::default()
+        };
+        let report = discover_sources(&cfg);
+        let provider = report.results.iter().find_map(|result| {
+            result.source.as_ref().and_then(|source| {
+                source
+                    .path
+                    .ends_with("sessions.db")
+                    .then_some(source.provider.as_str())
+            })
+        });
+        assert_eq!(provider, Some("openclaw"));
     }
 
     #[test]

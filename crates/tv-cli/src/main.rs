@@ -1210,7 +1210,7 @@ fn run() -> Result<i32> {
             if ndjson_events {
                 let path = out.join("events.ndjson");
                 std::fs::create_dir_all(&out)?;
-                let n = v.export_ndjson_events(&path)?;
+                let n = v.export_ndjson_events(&path, !include_raw)?;
                 print_out(
                     json,
                     ndjson,

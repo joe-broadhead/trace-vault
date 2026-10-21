@@ -23,7 +23,7 @@
     "pack_id": {
       "type": "string",
       "pattern": "^cp_[0-9a-f]{32}$",
-      "description": "Deterministic identity of the pack body: 'cp_' + sha256(canonical json of the pack without pack_id/integrity)[..32]."
+      "description": "Deterministic identity of the pack body: 'cp_' + sha256(canonical json of the pack without pack_id, integrity, and generated_at)[..32]."
     },
     "logical_session_id": {
       "type": ["string", "null"],
