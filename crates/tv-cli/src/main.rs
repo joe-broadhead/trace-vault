@@ -374,7 +374,6 @@ fn apply_vault_exclusions(v: &Vault, cfg: &mut IngestConfig) {
     cfg.merge_exclusions_from_vault(ep.as_deref(), ex.as_deref());
 }
 
-#[derive(Default)]
 struct RunIngestOpts {
     fail_fast: bool,
     force_rescan: bool,
@@ -383,6 +382,24 @@ struct RunIngestOpts {
     json: bool,
     ndjson: bool,
     quiet: bool,
+    /// Default true so `..Default::default()` stays on the recording path.
+    /// Enrolled passes set this false; there is no CLI flag for it yet.
+    record_roots: bool,
+}
+
+impl Default for RunIngestOpts {
+    fn default() -> Self {
+        Self {
+            fail_fast: false,
+            force_rescan: false,
+            rebuild: false,
+            rebuild_if_changed: false,
+            json: false,
+            ndjson: false,
+            quiet: false,
+            record_roots: true,
+        }
+    }
 }
 
 /// Open (or init) the vault at `root` and run one incremental ingest over
@@ -401,6 +418,7 @@ fn run_ingest(
         batch_size,
         fail_fast: opts.fail_fast,
         force_rescan: opts.force_rescan,
+        record_roots: opts.record_roots,
         ..IngestConfig::default()
     };
     if !providers.is_empty() {
