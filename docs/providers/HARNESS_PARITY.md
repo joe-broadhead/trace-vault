@@ -88,12 +88,13 @@ It does not pass `--refresh-root`. `--include-file-effects` stays at the CLI
 default, which is on. If an older binary rejects `--refresh`, harness-relay
 retries the same call without that flag.
 
-The gateway map is owned by harness-relay. The binary installed from commit
-`402b238` sends `pi`, `claude` as `claude-code`, `codex`, `grok`, `opencode`,
-`opencode2` as `opencode`, `hermes`, and `openclaw`. It does not send `prime`,
-`goose`, `pi-durable`, `dsh`, or `generic_cli`. A later map names the first
-four. That map is not what the running `402b238` process requests. Installing
-it is separate from this tree.
+The gateway map is owned by harness-relay. The shared harness ids are `pi`,
+`claude-code`, `codex`, `grok`, `opencode`, `hermes`, `openclaw`, `goose`,
+`prime`, `pi-durable`, and `dsh`. `claude` is sent as `claude-code`.
+`opencode2` is sent as `opencode`. `generic_cli` has no store and is not a
+provider. The gateway process that is installed today does not change until
+that binary is replaced, and it does not call trace-vault unless `[context]`
+is enabled.
 
 ## Installed versions
 

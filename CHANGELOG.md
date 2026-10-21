@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Added
+- `claude` is an alias of `claude-code` at the registry and on
+  `context-pack --native-session`. `claude:latest` reads sessions stored as
+  `claude-code`. The manifest still has one Claude Code row. `opencode2`
+  resolves to `opencode` the same way. Existing rows are not rewritten.
+- `context-pack --refresh` for OpenClaw also ingests each harness-relay bot
+  state directory. A profile in `~/.harness-relay/bots/*.toml` contributes
+  `<assistant_root>/.openclaw` and an absolute `[openclaw] state_dir` when
+  that directory exists. The desktop `~/.openclaw` root is unchanged.
+  Retired profile directories are not scanned.
 - Supported adapters for Goose (`goose`), Prime (`prime`), Pi Durable
   (`pi-durable`), and dsh (`dsh`). Each has a synthetic fixture, a discovery
   rule, and a `context-pack --refresh` root. Goose reads `sessions` and

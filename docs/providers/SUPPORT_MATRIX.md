@@ -43,7 +43,7 @@ use that word for the freeze as it stood then.
 | Grok | `~/.grok/sessions/**/events.jsonl`, `chat_history.jsonl` |
 | OpenCode | `~/.local/share/opencode/opencode.db`, plus each harness-relay bot store at `<assistant_root>/.home/.local/share/opencode` or `<assistant_root>/.local/share/opencode` when `~/.harness-relay/bots/*.toml` sets `assistant_root` and that directory exists. See [Harness parity](HARNESS_PARITY.md). |
 | Hermes | `~/.hermes/state.db` |
-| OpenClaw | `~/.openclaw/**/*.sqlite`, `**/sessions/*.jsonl` |
+| OpenClaw | `~/.openclaw/**/*.sqlite`, `**/sessions/*.jsonl`, plus `<assistant_root>/.openclaw` and an absolute `[openclaw] state_dir` when a harness-relay bot profile names that directory and it exists |
 | Goose | `~/.local/share/goose/sessions/sessions.db` |
 | Prime | `~/.prime/agent/sessions/**/*.jsonl`, `~/.prime/agent/sessions-archive/**/*.jsonl` |
 | Pi Durable | `~/.harness-relay/pi-durable/sessions/*.sqlite`, plus `<assistant_root>/.harness-relay/pi-durable/sessions` when a harness-relay bot profile names that root and the directory exists |
@@ -57,6 +57,8 @@ Fixtures under `fixtures/providers/` are synthetic. Live ingest may contain secr
 
 A schema check is not live dogfood. Supported providers carry the limits in this
 table. They are not the GA class and must not be described as the v1.0.0 dogfood
-set. The harness-relay binary installed from commit `402b238` does not request
-`goose`, `prime`, `pi-durable`, or `dsh`. Named versions and what each check
-saw are in [Harness parity](HARNESS_PARITY.md).
+set. The gateway map names the same eleven harness ids, with `claude` as an
+alias of `claude-code`. `generic_cli` is not a provider. The installed
+gateway process is unchanged until that binary is replaced, and it does not
+call trace-vault unless `[context]` is enabled. Named versions and what each
+check saw are in [Harness parity](HARNESS_PARITY.md).

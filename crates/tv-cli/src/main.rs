@@ -266,6 +266,19 @@ enum PackFormatArg {
     Markdown,
 }
 
+/// Split `provider:native_id` and store the canonical provider.
+///
+/// `claude:latest` queries `claude-code`. `opencode2` queries `opencode`.
+fn native_session_parts(raw: &str) -> anyhow::Result<(&str, &str)> {
+    let Some((provider, native)) = raw.split_once(':') else {
+        anyhow::bail!("--native-session must be provider:native_id, got {raw}");
+    };
+    if provider.is_empty() || native.is_empty() {
+        anyhow::bail!("--native-session must be provider:native_id, got {raw}");
+    }
+    Ok((tv_adapters::registry::canonical_provider(provider), native))
+}
+
 /// Human-readable rendering of a Context Pack (for operator inspection; not a
 /// wire format and not consumed by harness-relay).
 fn render_pack_markdown(pack: &ContextPack) -> String {
@@ -984,7 +997,7 @@ fn run() -> Result<i32> {
                     // this vault already tracks) — never an unrelated tree.
                     let mut rr: Vec<PathBuf> = Vec::new();
                     for raw in &native_sessions {
-                        if let Some((provider, _)) = raw.split_once(':') {
+                        if let Ok((provider, _)) = native_session_parts(raw) {
                             for r in tv_ingest::provider_roots(provider) {
                                 if !rr.contains(&r) {
                                     rr.push(r);
@@ -1019,15 +1032,11 @@ fn run() -> Result<i32> {
             }
             let v = Vault::open(&root)?;
             let mut native_refs = Vec::new();
-            for raw in native_sessions {
-                let Some((provider, native)) = raw.split_once(':') else {
-                    bail!("--native-session must be provider:native_id, got {raw}");
-                };
-                if provider.is_empty() || native.is_empty() {
-                    bail!("--native-session must be provider:native_id, got {raw}");
-                }
+            for raw in &native_sessions {
+                let (provider, native) = native_session_parts(raw)?;
                 // `provider:latest` resolves the newest ingested session for that
                 // provider (after any `--refresh`), so a caller needn't know the id.
+                // The provider is canonical: `claude:latest` reads `claude-code` rows.
                 let native = if native == "latest" {
                     v.latest_native_session(provider)?.ok_or_else(|| {
                         anyhow::anyhow!(
@@ -1276,5 +1285,29 @@ fn run() -> Result<i32> {
             }
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::native_session_parts;
+
+    #[test]
+    fn native_session_selectors_use_the_canonical_provider() {
+        assert_eq!(
+            native_session_parts("claude:latest").unwrap(),
+            ("claude-code", "latest")
+        );
+        assert_eq!(
+            native_session_parts("claude-code:abc").unwrap(),
+            ("claude-code", "abc")
+        );
+        assert_eq!(
+            native_session_parts("opencode2:abc").unwrap(),
+            ("opencode", "abc")
+        );
+        assert_eq!(native_session_parts("pi:abc").unwrap(), ("pi", "abc"));
+        assert!(native_session_parts("claude").is_err());
+        assert!(native_session_parts("claude:").is_err());
     }
 }

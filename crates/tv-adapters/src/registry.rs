@@ -27,9 +27,22 @@ fn build() -> HashMap<String, Box<dyn Adapter>> {
     m
 }
 
+/// Provider id stored on a session.
+///
+/// `claude` is the historical gateway selector and is `claude-code` in the
+/// vault. `opencode2` is a removed selector for the same OpenCode store.
+/// Any other name, including `reference` and `reference-sqlite`, is unchanged.
+pub fn canonical_provider(name: &str) -> &str {
+    match name {
+        "claude" => "claude-code",
+        "opencode2" => "opencode",
+        other => other,
+    }
+}
+
 pub fn get(name: &str) -> Option<&'static dyn Adapter> {
     let reg = REGISTRY.get_or_init(build);
-    reg.get(name).map(|b| b.as_ref())
+    reg.get(canonical_provider(name)).map(|b| b.as_ref())
 }
 
 pub fn list_manifests() -> Vec<crate::capability::CapabilityManifest> {
@@ -54,7 +67,7 @@ pub fn support_matrix() -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{get, list_manifests};
+    use super::{canonical_provider, get, list_manifests};
 
     #[test]
     fn capability_flags_match_emitted_rows() {
@@ -77,6 +90,18 @@ mod tests {
         assert_eq!(flag("opencode"), (true, false, false));
         assert!(get("startrace").is_none());
         assert!(get("generic").is_none());
+        assert_eq!(get("claude").unwrap().name(), "claude-code");
+        assert_eq!(get("claude-code").unwrap().name(), "claude-code");
+        assert_eq!(get("opencode2").unwrap().name(), "opencode");
+        assert_eq!(canonical_provider("pi"), "pi");
+        assert_eq!(
+            manifests
+                .iter()
+                .filter(|m| m.provider == "claude-code")
+                .count(),
+            1
+        );
+        assert!(manifests.iter().all(|m| m.provider != "claude"));
         assert_eq!(flag("hermes"), (true, false, false));
         assert_eq!(flag("openclaw"), (true, true, false));
         assert_eq!(flag("goose"), (false, false, true));
