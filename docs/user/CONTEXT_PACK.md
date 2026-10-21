@@ -79,9 +79,13 @@ without a daemon (the vault stays on-demand by design):
   each bot `[dsh] home` joined with `sessions`, when that directory exists.
   Pi Durable refreshes `~/.harness-relay/pi-durable/sessions` and each bot
   `<assistant_root>/.harness-relay/pi-durable/sessions` when those directories
-  exist. The gateway asks for a provider only when its own map names it. The
-  binary installed from harness-relay commit `402b238` does not name `goose`,
-  `prime`, `pi-durable`, or `dsh`.
+  exist. OpenClaw refreshes `~/.openclaw`, each bot
+  `<assistant_root>/.openclaw`, and an absolute `[openclaw] state_dir` when
+  that directory exists. `claude:latest` reads rows stored as `claude-code`.
+  The gateway asks for a provider only when its own map names it. That map
+  names the same eleven harness ids. The installed gateway process does not
+  change until its binary is replaced, and it does not call trace-vault
+  unless `[context]` is enabled.
   Unrelated stores,
   which can be many GB, are never walked. This is the flag `harness-relay`
   passes. It **ingests only**: a

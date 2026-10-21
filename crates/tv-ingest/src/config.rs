@@ -15,6 +15,9 @@ fn home_dir() -> Option<PathBuf> {
 /// OpenCode also includes each harness-relay bot's own OpenCode home, because
 /// those sessions are not under `~/.local/share/opencode`. Pi Durable sessions
 /// live under the turn's work directory, including each bot `assistant_root`.
+/// OpenClaw also includes `<assistant_root>/.openclaw` and an absolute
+/// `[openclaw] state_dir` from `~/.harness-relay/bots/*.toml` when that
+/// directory exists. Retired profile directories are not scanned.
 pub fn provider_roots(provider: &str) -> Vec<PathBuf> {
     match home_dir() {
         Some(home) => provider_roots_in(&home, provider),
@@ -66,7 +69,85 @@ fn provider_roots_in(home: &Path, provider: &str) -> Vec<PathBuf> {
     if provider == "dsh" {
         push_new(&mut roots, dsh_session_roots(home));
     }
+    if provider == "openclaw" {
+        push_new(
+            &mut roots,
+            dirs_under(&assistant_roots(home), &[".openclaw"]),
+        );
+        push_new(&mut roots, openclaw_state_dirs(home));
+    }
     roots
+}
+
+/// Absolute `[openclaw] state_dir` values from bot profiles, when that directory exists.
+fn openclaw_state_dirs(home: &Path) -> Vec<PathBuf> {
+    let bots = home.join(".harness-relay").join("bots");
+    let Ok(entries) = std::fs::read_dir(&bots) else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for state_dir in openclaw_state_dirs_from_profile(&text) {
+            if state_dir.is_dir() && !roots.contains(&state_dir) {
+                roots.push(state_dir);
+            }
+        }
+    }
+    roots.sort();
+    roots
+}
+
+/// `state_dir` assignments inside an `[openclaw]` table. Other sections are ignored.
+fn openclaw_state_dirs_from_profile(text: &str) -> Vec<PathBuf> {
+    let mut section = String::new();
+    let mut dirs = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                section = rest[..end].trim().to_string();
+            }
+            continue;
+        }
+        if section != "openclaw" {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("state_dir") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim();
+        let value = if let Some(quoted) = rest.strip_prefix('"') {
+            let Some(end) = quoted.find('"') else {
+                continue;
+            };
+            &quoted[..end]
+        } else if let Some(quoted) = rest.strip_prefix('\'') {
+            let Some(end) = quoted.find('\'') else {
+                continue;
+            };
+            &quoted[..end]
+        } else {
+            rest.split_whitespace().next().unwrap_or("")
+        };
+        if !value.is_empty() {
+            dirs.push(PathBuf::from(value));
+        }
+    }
+    dirs
 }
 
 /// `<DSH_HOME>/sessions` from `[dsh] home` in bot profiles, when that directory exists.
@@ -426,6 +507,53 @@ mod tests {
         let pi = provider_roots_in(home.path(), "pi-durable");
         assert!(pi.contains(&bot_pi), "{pi:?}");
         assert_eq!(pi.len(), 1, "{pi:?}");
+    }
+
+    #[test]
+    fn openclaw_refresh_includes_bot_state_dirs() {
+        let home = tempfile::tempdir().unwrap();
+        let desktop = home.path().join(".openclaw");
+        std::fs::create_dir_all(&desktop).unwrap();
+        let bot = home.path().join("agents/opencode");
+        let bot_state = bot.join(".openclaw");
+        std::fs::create_dir_all(&bot_state).unwrap();
+        let custom = home.path().join("var/openclaw-state");
+        std::fs::create_dir_all(&custom).unwrap();
+        let retired_state = home.path().join("retired-state");
+        std::fs::create_dir_all(&retired_state).unwrap();
+        let bots = home.path().join(".harness-relay/bots");
+        std::fs::create_dir_all(&bots).unwrap();
+        std::fs::write(
+            bots.join("opencode.toml"),
+            format!("assistant_root = \"{}\"\n", bot.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            bots.join("custom.toml"),
+            format!(
+                "assistant_root = \"{}\"\n\n[openclaw]\nstate_dir = \"{}\"\n",
+                home.path().join("agents/custom").display(),
+                custom.display()
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.path().join(".harness-relay/bots.retired")).unwrap();
+        std::fs::write(
+            home.path().join(".harness-relay/bots.retired/old.toml"),
+            format!(
+                "assistant_root = \"/retired/openclaw\"\n\n[openclaw]\nstate_dir = \"{}\"\n",
+                retired_state.display()
+            ),
+        )
+        .unwrap();
+
+        let roots = provider_roots_in(home.path(), "openclaw");
+        assert!(roots.contains(&desktop), "{roots:?}");
+        assert!(roots.contains(&bot_state), "{roots:?}");
+        assert!(roots.contains(&custom), "{roots:?}");
+        assert!(!roots.contains(&retired_state), "{roots:?}");
+        assert_eq!(roots.len(), 3, "{roots:?}");
+        assert_eq!(provider_roots_in(home.path(), "pi"), Vec::<PathBuf>::new());
     }
 
     #[test]
