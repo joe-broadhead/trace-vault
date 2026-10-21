@@ -65,11 +65,14 @@ Exit codes: `0` ok · `5` no session matched · `1` error.
 
 ## Keeping the vault fresh
 
-A pack reflects whatever is already in the vault. Two commands keep it current
-without a daemon (the vault stays on-demand by design):
+A pack reflects whatever is already in the vault. `enroll` is orthogonal to
+context-pack. `--refresh` does not read `enrollment.json` and does not walk
+every enrolled harness. `--refresh-root`, when non-empty, stays a short-circuit
+and is the entire set. Ingest stays explicit.
 
 - `context-pack --refresh` ingests the **origin providers'** default stores (plus
-  anything the vault already tracks) immediately before building. Handing off a
+  anything the vault already tracks) immediately before building. A non-empty
+  `--refresh-root` replaces that set. Handing off a
   `pi` origin ingests `~/.pi` when that directory exists, and also every root
   this vault already tracks. It does not discover an unrelated home. An `opencode` origin also includes each
   harness-relay bot OpenCode directory named by `assistant_root` in
@@ -85,7 +88,13 @@ without a daemon (the vault stays on-demand by design):
   The gateway asks for a provider only when its own map names it. That map
   names the same eleven harness ids. The installed gateway process does not
   change until its binary is replaced, and it does not call trace-vault
-  unless `[context]` is enabled.
+  unless `[context]` is enabled. When that call is made, the argv stays
+  optional `--vault`, `context-pack`, repeated `--native-session`, optional
+  `--logical-session`, budget flags (`--budget-tokens`, `--max-pack-bytes`,
+  `--redaction`), optional `--refresh`, optional `--include-tool-output`, and
+  `--format json`. On Failed or Timeout with `--refresh`, that call is
+  retried once without `--refresh`. Defaults stay enabled false, binary `trace-vault`,
+  auto_ingest true, timeout 10, budget 12000, max pack 262144.
   Unrelated stores,
   which can be many GB, are never walked. This is the flag `harness-relay`
   passes. It **ingests only**: a
@@ -96,7 +105,8 @@ without a daemon (the vault stays on-demand by design):
 - `trace-vault sync` re-ingests the roots the vault already tracks; `sync --root
   DIR` bootstraps a root you have not ingested yet.
 - `trace-vault watch` keeps those roots fresh continuously in the foreground
-  (polling every `--interval-secs`, default 5). It is **not** a daemon: it is a
+  (polling every `--interval-secs`, default 5). It remains the foreground
+  poller of tracked roots, not the enrolled timer. It is **not** a daemon: it is a
   normal foreground process you stop with Ctrl-C, and it only ever touches the
   roots the vault already tracks. Use it when you want the vault current without
   a handoff to trigger a refresh.
