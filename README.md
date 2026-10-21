@@ -58,7 +58,7 @@ and dsh, and each keeps partial history. trace-vault unifies that evidence
 | It is | It is not |
 |-------|-----------|
 | Local CLI + embeddable Rust library | Hosted SaaS or multi-tenant service |
-| Read-only collector | Agent harness or supervisor |
+| Read-only collector | Agent harness or long-running process |
 | Rebuildable derived index | Replacement for a native session replay UI |
 | Privacy-first private vault | A perfect secret detector |
 | Evidence graph | Model memory / RAG system |
@@ -66,7 +66,7 @@ and dsh, and each keeps partial history. trace-vault unifies that evidence
 > **Not a system of record and not a sole archive.** Provider depth varies (see
 > the support matrix), verification is strong but is not a complete zero-drop
 > certificate on multi-GB vaults, and the repository is **private until the S3
-> GO**. Ingest is explicit and on-demand — there is no daemon.
+> GO**. There is no required daemon, and installing the binary still does nothing. Ingest stays explicit; `enroll --commit` may install an optional external oneshot.
 
 ## Highlights
 
