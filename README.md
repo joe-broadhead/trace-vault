@@ -42,7 +42,7 @@ export / backup / deletion.
 trace-vault is a **private CLI and Rust library** for agent work traces:
 
 1. **Discovers** the native stores of supported agent harnesses (JSONL and SQLite).
-2. **Ingests them read-only** — it never writes to or locks a native store.
+2. **Ingests them read-only** — it never writes a native store. SQLite ingest takes a shared lock through the online backup API. JSONL ingest does not lock.
 3. **Preserves every observed record** with exact provenance (raw bytes, content
    hashes, coordinates) and a hash-chained evidence trail.
 4. **Reconstructs canonical** sessions, events, tools, and occurrences, then
@@ -181,9 +181,10 @@ trace-vault encrypt-key | support-bundle --out FILE
 trace-vault adapters | conformance | completions <shell>
 ```
 
-Exit codes: `0` ok · `1` error · `2` ingest warnings · `3` verify failure ·
-`4` conformance failure · `5` not found. The full command surface is in the
-[CLI manual](docs/man/trace-vault.1.md).
+Exit codes: `0` ok · `1` error · `2` verify incompleteness, or a blob delete
+whose `deletion_state` is `failed` · `3` hard verify failure, or a blob delete
+still `pending` · `4` conformance failure · `5` not found. The full command
+surface is in the [CLI manual](docs/man/trace-vault.1.md).
 
 ## Documentation
 

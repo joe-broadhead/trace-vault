@@ -810,7 +810,13 @@ impl Vault {
             }
             fs::remove_file(&canon).map_err(StoreError::Io)?;
         } else if path.exists() {
-            fs::remove_file(&path).map_err(StoreError::Io)?;
+            // Canonicalize failed, so the confinement check never ran.
+            // Do not unlink the lexical path: it can be a symlink whose
+            // real path we could not prove is under blobs/.
+            return Err(StoreError::Invalid(format!(
+                "blob path could not be confined: {}",
+                path.display()
+            )));
         }
         // Missing file is success (already gone).
         let _ = hash_hex;

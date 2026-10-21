@@ -43,9 +43,8 @@ A missing directory is skipped. Unknown provider names produce no roots.
 
 ## OpenCode bot homes
 
-harness-relay bots do not write the desktop OpenCode store. Each bot wrapper
-sets `HOME` to `<assistant_root>/.home`, and OpenCode writes
-`<HOME>/.local/share/opencode`.
+harness-relay does not set `HOME` or `XDG_DATA_HOME` for an OpenCode bot.
+Refresh still walks the desktop store and each bot `assistant_root` below.
 
 `context-pack --refresh` for `opencode` or `opencode2` therefore includes:
 
@@ -53,10 +52,11 @@ sets `HOME` to `<assistant_root>/.home`, and OpenCode writes
 - `<assistant_root>/.home/.local/share/opencode` when that directory exists
 - `<assistant_root>/.local/share/opencode` when that directory exists
 
-`assistant_root` is read from `~/.harness-relay/bots/*.toml` only. Comments are
-ignored. The rest of the profile is not interpreted. A tilde in the value is
-not expanded. Retired profiles in other directories are not read. The assistant
-root itself is not walked.
+`assistant_root` is read from `~/.harness-relay/bots/*.toml`, or from
+`HARNESS_RELAY_BOTS_DIR` when that directory exists. A leading `~/` expands to
+the home directory. `~user` is not expanded. Comments are ignored. Retired
+profiles in other directories are not read. The assistant root itself is not
+walked.
 
 ### Schema check on 2026-10-20
 
