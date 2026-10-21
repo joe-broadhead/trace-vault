@@ -205,6 +205,44 @@ fn derived_rebuild_runs_at_most_once_per_pass() {
 }
 
 #[test]
+fn one_root_snapshot_error_does_not_drop_the_other() {
+    let home = tempfile::tempdir().expect("home");
+    let pi = copy_fixture_root(home.path(), ".pi", "pi/session.jsonl");
+    let bad_dir = home.path().join("bad-sqlite");
+    std::fs::create_dir_all(&bad_dir).expect("bad dir");
+    std::fs::write(
+        bad_dir.join("not-a-db.sqlite"),
+        b"this is not a sqlite database",
+    )
+    .expect("bad sqlite");
+
+    let dir = tempfile::tempdir().expect("vault");
+    let mut vault = must(Vault::init(dir.path()), "init");
+    // fail_fast stays false. A snapshot error is `Ok` with `errors`, and the
+    // other root still commits. No new error type.
+    let outcome = ingest_roots(&mut vault, vec![bad_dir, pi], false);
+    assert!(
+        outcome
+            .errors
+            .iter()
+            .any(|err| err.starts_with("snapshot ") && err.contains("not-a-db.sqlite")),
+        "expected the existing snapshot error, got {:?}",
+        outcome.errors
+    );
+    assert!(
+        outcome.stats.inserted > 0,
+        "the other root was dropped: inserted={} errors={:?}",
+        outcome.stats.inserted,
+        outcome.errors
+    );
+    let pi_sources = count(
+        &vault,
+        "SELECT COUNT(*) FROM source_objects WHERE path LIKE '%.jsonl'",
+    );
+    assert!(pi_sources >= 1, "pi source was not committed");
+}
+
+#[test]
 fn recording_ingest_puts_the_root_in_known_roots() {
     let home = tempfile::tempdir().expect("home");
     let pi = copy_fixture_root(home.path(), ".pi", "pi/session.jsonl");

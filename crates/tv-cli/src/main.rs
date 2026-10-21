@@ -10,6 +10,8 @@ use tv_domain::context_pack::{
 use tv_ingest::{discover_sources, ingest, IngestConfig};
 use tv_store::Vault;
 
+mod enroll;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "trace-vault",
@@ -76,12 +78,16 @@ enum Command {
     /// a store this vault has not ingested before.
     Sync {
         /// Explicit roots. When omitted, only roots already stored on the vault.
+        /// With `--enrolled`, each path must already be in that set and is not recorded.
         #[arg(long = "root")]
         roots: Vec<PathBuf>,
         #[arg(long)]
         provider: Vec<String>,
         #[arg(long, default_value_t = 64)]
         batch_size: usize,
+        /// Re-resolve `enrollment.json` and ingest without recording roots.
+        #[arg(long)]
+        enrolled: bool,
     },
     /// Continuously ingest the roots this vault tracks (foreground; **not** a
     /// daemon). Ctrl-C stops it. Each pass is incremental, so it is cheap.
@@ -100,6 +106,39 @@ enum Command {
         #[arg(long, default_value_t = 64)]
         batch_size: usize,
     },
+    /// Preview harness roots on this machine. `--commit` ingests them and
+    /// writes enrollment policy. Nothing is scheduled.
+    Enroll {
+        /// Ingest resolved roots and write `enrollment.json`. Without this, preview only.
+        #[arg(long)]
+        commit: bool,
+        /// Preview only. Wins over `--commit`.
+        #[arg(long)]
+        dry_run: bool,
+        /// Also resolve the four harness-relay bot stores. Default is desktop roots only.
+        #[arg(long)]
+        include_bots: bool,
+        /// Provider to enroll. Repeatable. `claude` is stored as `claude-code`.
+        #[arg(long = "provider")]
+        providers: Vec<String>,
+        /// Extra root to enroll. Repeatable. Refused when missing, or when it
+        /// is the home directory or the filesystem root.
+        #[arg(long = "root")]
+        roots: Vec<PathBuf>,
+        /// Resolved path to leave out of the enrolled set. Repeatable.
+        #[arg(long = "exclude-root")]
+        exclude_roots: Vec<PathBuf>,
+        /// Supervisor interval in seconds. Default 60. Minimum 15.
+        #[arg(long, default_value_t = 60)]
+        interval_secs: u64,
+        /// Do not install a supervisor. This build never installs one.
+        #[arg(long)]
+        no_supervisor: bool,
+    },
+    /// Print enrollment policy and the roots it resolves to now.
+    Enrollment,
+    /// Delete enrollment policy. Does not delete vault evidence.
+    Unenroll,
     /// Verify raw/canonical integrity (read-only; exit 0 clean, 2 warnings, 3 integrity fail)
     Verify,
     /// Doctor: health + adapter matrix
@@ -348,7 +387,7 @@ fn default_vault() -> PathBuf {
     PathBuf::from(".trace-vault")
 }
 
-fn print_out(
+pub(crate) fn print_out(
     json: bool,
     ndjson: bool,
     value: &impl serde::Serialize,
@@ -649,7 +688,21 @@ fn run() -> Result<i32> {
             roots,
             provider,
             batch_size,
+            enrolled,
         } => {
+            if enrolled {
+                // The file is the provider set. resolve_sync_roots records an
+                // explicit --root; an enrolled pass must not call it.
+                let home = enroll::current_home()?;
+                return enroll::command_sync_enrolled(
+                    &home,
+                    &root,
+                    &enroll::SyncArgs {
+                        only_roots: roots,
+                        batch_size,
+                    },
+                );
+            }
             let Some(roots) = resolve_sync_roots(&root, roots)? else {
                 eprintln!(
                     "nothing tracked yet; run `trace-vault ingest --root <dir>` once \
@@ -717,6 +770,43 @@ fn run() -> Result<i32> {
                 std::thread::sleep(std::time::Duration::from_secs(interval_secs));
             }
         }
+        Command::Enroll {
+            commit,
+            dry_run,
+            include_bots,
+            providers,
+            roots,
+            exclude_roots,
+            interval_secs,
+            no_supervisor,
+        } => {
+            let home = enroll::current_home()?;
+            let mode = if dry_run || !commit {
+                enroll::EnrollMode::Preview
+            } else {
+                enroll::EnrollMode::Commit { no_supervisor }
+            };
+            enroll::command_enroll(
+                &home,
+                &root,
+                &enroll::EnrollArgs {
+                    mode,
+                    include_bots,
+                    providers,
+                    roots,
+                    exclude_roots,
+                    interval_secs,
+                    batch_size: 64,
+                },
+                json,
+                ndjson,
+            )
+        }
+        Command::Enrollment => {
+            let home = enroll::current_home()?;
+            enroll::command_show(&home, &root, json, ndjson)
+        }
+        Command::Unenroll => enroll::command_unenroll(&root),
         Command::Verify => {
             let v = Vault::open(&root)?;
             let report = v.verify()?;
