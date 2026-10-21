@@ -28,7 +28,9 @@ All notable changes to this project are documented in this file.
   walking a store the user never opted into. `sync --root <dir>` bootstraps.
 - `context-pack --refresh`: ingest the **origin providers'** default stores (plus
   anything already tracked) immediately before building a pack, so handoff is
-  always fresh in one call. Refreshing a `pi` origin touches only `~/.pi`.
+  always fresh in one call. A `pi` origin ingests `~/.pi` when that directory
+  exists, plus roots this vault already tracks. It does not discover an
+  unrelated home.
 - `Vault::known_roots()` and `tv_ingest::provider_roots`.
 - `trace-vault watch`: a foreground polling loop that incrementally re-ingests
   the roots the vault tracks (default every 5s; `--once` for a single pass). It
@@ -53,6 +55,26 @@ All notable changes to this project are documented in this file.
   `docs/contracts/context-pack.v1.schema.json`; see `docs/user/CONTEXT_PACK.md`.
 
 ### Fixed
+- OpenClaw SQLite replay and `subagent_runs` rows record a leading
+  `[trace-vault:handoff …]` marker, the same way the other SQLite adapters do.
+- Backup sqlite, its manifest, copied blobs, export files, and
+  `context-pack --out` are owner-read/write (`0600`; blob directories `0700`).
+- `provider:latest` is the newest ingested session for that provider. It is
+  not the first match inside a global list of 1000 sessions.
+- OpenClaw `subagent_runs` are their own sessions. The run id is the native
+  session id and `parent_session_id` is the parent session.
+- Claude Code and OpenCode no longer advertise `supports_subagents`. Claude
+  Code stores `parentUuid` as an event parent. OpenCode stores `parent_id` as
+  a session parent. SQLite inventory quotes table names taken from
+  `sqlite_master`.
+- Quickstart names the living classes GA and Supported. The support-matrix
+  definition names the frozen GA four (Pi, Claude Code, Grok, OpenCode) and
+  keeps the 2026-10-15 dogfood stamps on Pi and Grok only. `sync` / `watch`
+  help and `context-pack --refresh` help describe tracked roots and origin
+  stores. Shell completions list `sync` and `watch`. The README cheatsheet
+  uses `export --out` and `restore --from` / `--to`. Pi records `parentId` as
+  `parent_event_id`, and a Pi tool result is `message.role` `toolResult`.
+  Claude Code emits tool rows from the adapter.
 - Capability flags now match the rows each adapter emits. Codex does not claim
   branches. Grok does not claim subagents. Hermes does not claim subagents or
   tool pairing. OpenClaw does not claim tool pairing. Hermes still records
@@ -99,8 +121,17 @@ All notable changes to this project are documented in this file.
   `uuid` `serde` feature is dropped too (no serialized type contains a `Uuid`).
 - **StarTrace provider support** (adapter, discovery rules, conformance suite, fixtures,
   and the StarTrace-specific per-session sequence/meta checks in `verify`). Current
-  provider set is Pi, Claude Code, Grok, OpenCode, Codex, Hermes, OpenClaw. Historical
-  release/audit docs that mention StarTrace are left as written.
+  provider set is Pi, Claude Code, Grok, OpenCode, Codex, Hermes, OpenClaw,
+  Goose, Prime, Pi Durable, and dsh. Historical release/audit docs that mention
+  StarTrace are left as written.
+- Unused `Vault::has_active_tombstone` and `Vault::lift_tombstone`. The live
+  tombstone check and the `force_rescan` lift stay. Also unused:
+  `CanonicalEntity::Occurrence` (the occurrences table is still filled from
+  each event), `RunState::{Pending,Canceled}`, `SourceKind::{Directory,Archive,Other}`,
+  `BlobError::{Sqlite,Integrity,Missing}`, and the crate-root re-exports of
+  `encrypt_blob` and `decrypt_blob`. Three tests whose assertions were already
+  made by a stronger test were removed. `crash_boundary_batch_idempotent` stays
+  because the v1 claim matrix names it.
 
 ## [1.0.0] — 2026-08-02
 

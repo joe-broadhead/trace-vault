@@ -163,9 +163,15 @@ pub const HWM_SAMPLE_WINDOW: i64 = 256;
 /// Above this, only the cryptographic set commitment is stored.
 pub const NATIVE_ROWID_LIST_MAX: i64 = 100_000;
 
+/// Double-quote a SQLite identifier. An embedded quote is escaped by doubling
+/// it, so a name taken from `sqlite_master` cannot close the identifier.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 /// Full SHA-256 hex of type-tagged row content (audit re-P0-2: not a 16-char prefix).
 fn hash_sqlite_row(conn: &Connection, table: &str, rowid: i64) -> Option<String> {
-    let sql = format!("SELECT * FROM \"{table}\" WHERE rowid=?1");
+    let sql = format!("SELECT * FROM {} WHERE rowid=?1", quote_ident(table));
     let mut stmt = conn.prepare(&sql).ok()?;
     let col_count = stmt.column_count();
     let row = stmt
@@ -239,7 +245,8 @@ pub fn sqlite_hwm_content_parts(path: &Path, position: &str) -> Result<String, S
         // Integrity: hash **every** native row actually present at or below HWM
         // (audit re-P0-2). Sparse deletes appear as absence; no stride sampling.
         let sql = format!(
-            "SELECT rowid FROM \"{table}\" WHERE rowid >= 1 AND rowid <= ?1 ORDER BY rowid"
+            "SELECT rowid FROM {} WHERE rowid >= 1 AND rowid <= ?1 ORDER BY rowid",
+            quote_ident(table)
         );
         let mut stmt = conn.prepare(&sql)?;
         let rids: Vec<i64> = stmt
@@ -346,17 +353,22 @@ pub fn sqlite_independent_source_inventory(
     for table in &table_names {
         let max_rid: i64 = conn
             .query_row(
-                &format!("SELECT COALESCE(MAX(rowid), 0) FROM \"{table}\""),
+                &format!("SELECT COALESCE(MAX(rowid), 0) FROM {}", quote_ident(table)),
                 [],
                 |r| r.get(0),
             )
             .unwrap_or(0);
         let count: i64 = conn
-            .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {}", quote_ident(table)),
+                [],
+                |r| r.get(0),
+            )
             .unwrap_or(0);
-        let mut stmt = conn.prepare(&format!("SELECT rowid FROM \"{table}\" ORDER BY rowid"))?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT rowid FROM {} ORDER BY rowid",
+            quote_ident(table)
+        ))?;
         let ids: Vec<i64> = stmt
             .query_map([], |r| r.get(0))?
             .filter_map(|x| x.ok())
@@ -537,5 +549,19 @@ mod tests {
         let (f, rs) = split_content_fingerprint(&composed);
         assert_eq!(f, "filefp");
         assert_eq!(rs.as_deref(), Some(s1.as_str()));
+    }
+
+    #[test]
+    fn inventory_quotes_a_table_name_that_contains_a_quote() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("odd.sqlite3");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("CREATE TABLE \"a\"\"b\" (x); INSERT INTO \"a\"\"b\" (x) VALUES (1);")
+                .unwrap();
+        }
+        let inv = sqlite_independent_source_inventory(&path).unwrap();
+        let tables = inv.get("tables").and_then(|t| t.as_object()).unwrap();
+        assert!(tables.contains_key("a\"b"), "{inv}");
     }
 }

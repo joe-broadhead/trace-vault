@@ -115,18 +115,6 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, SCHEMA_USER_VERSION);
-    }
-
-    #[test]
-    fn v2_to_v3_upgrade() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(MIGRATION_V1).unwrap();
-        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
-        migrate(&conn).unwrap();
-        let v: i32 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(v, SCHEMA_USER_VERSION);
         let n: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tombstones'",

@@ -16,9 +16,6 @@ pub struct Installation {
 pub enum SourceKind {
     JsonlFile,
     SqliteDb,
-    Directory,
-    Archive,
-    Other,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,13 +71,11 @@ impl SourceCursor {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
-    Pending,
     Running,
     Completed,
     /// At least one source succeeded and at least one failed without silent skip.
     CompletedWithErrors,
     Failed,
-    Canceled,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

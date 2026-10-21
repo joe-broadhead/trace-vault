@@ -1,7 +1,7 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
-    emit_event, emit_session, event_id, jsonl_base, open_ro, raw_envelope, rowid_coord, session_id,
-    table_exists,
+    apply_handoff_to_emissions, emit_event, emit_session, event_id, jsonl_base, open_ro,
+    raw_envelope, rowid_coord, session_id, table_exists,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use serde_json::{json, Value};
@@ -173,26 +173,30 @@ impl Adapter for OpenClawAdapter {
                     self.parser_version(),
                 );
                 let sid = session_id(&ctx.installation_id, "openclaw", &sess);
-                ems.push(emit_session(
-                    &raw_id,
-                    "openclaw",
-                    &sid,
-                    Some(sess),
-                    None,
-                    json!({"source":"openclaw-sqlite"}),
-                ));
-                ems.push(emit_event(
-                    &raw_id,
-                    &event_id(&sid, &["replay", &seq.to_string()]),
-                    &sid,
-                    Some(seq),
-                    "event",
-                    &ty,
-                    None,
-                    hash,
-                    full,
-                    None,
-                ));
+                let mut batch = vec![
+                    emit_session(
+                        &raw_id,
+                        "openclaw",
+                        &sid,
+                        Some(sess),
+                        None,
+                        json!({"source":"openclaw-sqlite"}),
+                    ),
+                    emit_event(
+                        &raw_id,
+                        &event_id(&sid, &["replay", &seq.to_string()]),
+                        &sid,
+                        Some(seq),
+                        "event",
+                        &ty,
+                        None,
+                        hash,
+                        full,
+                        None,
+                    ),
+                ];
+                apply_handoff_to_emissions(&data, &mut batch);
+                ems.extend(batch);
                 raws.push(env);
             }
         }
@@ -236,31 +240,36 @@ impl Adapter for OpenClawAdapter {
                     fp.clone(),
                     self.parser_version(),
                 );
-                let sid = session_id(
-                    &ctx.installation_id,
-                    "openclaw",
-                    parent.as_deref().unwrap_or(&id),
-                );
-                ems.push(emit_session(
-                    &raw_id,
-                    "openclaw",
-                    &sid,
-                    parent,
-                    None,
-                    json!({"subagent": id, "status": status}),
-                ));
-                ems.push(emit_event(
-                    &raw_id,
-                    &event_id(&sid, &["subagent", &id]),
-                    &sid,
-                    Some(rowid),
-                    "subagent",
-                    "subagent_run",
-                    None,
-                    hash,
-                    payload,
-                    None,
-                ));
+                let sid = session_id(&ctx.installation_id, "openclaw", &id);
+                let parent_sid = parent
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| session_id(&ctx.installation_id, "openclaw", p));
+                let eid = event_id(&sid, &["subagent", &id]);
+                let mut batch = vec![
+                    emit_session(
+                        &raw_id,
+                        "openclaw",
+                        &sid,
+                        Some(id.clone()),
+                        parent_sid,
+                        json!({"subagent": id, "status": status}),
+                    ),
+                    emit_event(
+                        &raw_id,
+                        &eid,
+                        &sid,
+                        Some(rowid),
+                        "subagent",
+                        "subagent_run",
+                        None,
+                        hash,
+                        payload.clone(),
+                        None,
+                    ),
+                ];
+                apply_handoff_to_emissions(&payload, &mut batch);
+                ems.extend(batch);
                 raws.push(env);
             }
         }

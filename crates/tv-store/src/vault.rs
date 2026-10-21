@@ -873,19 +873,6 @@ impl Vault {
                         ],
                     )?;
                 }
-                tv_domain::canonical::CanonicalEntity::Occurrence(o) => {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO occurrences(id, canonical_event_id, raw_record_id, context, is_copied_ancestry)
-                         VALUES (?1,?2,?3,?4,?5)",
-                        params![
-                            o.id,
-                            o.canonical_event_id,
-                            o.raw_record_id,
-                            o.context,
-                            o.is_copied_ancestry as i64
-                        ],
-                    )?;
-                }
             }
             // Auto-occurrence for every event emission (physical observation of identity).
             if let tv_domain::canonical::CanonicalEntity::Event(e) = &em.entity {
@@ -1167,9 +1154,6 @@ fn source_kind_str(k: &tv_domain::source::SourceKind) -> &'static str {
     match k {
         tv_domain::source::SourceKind::JsonlFile => "jsonl_file",
         tv_domain::source::SourceKind::SqliteDb => "sqlite_db",
-        tv_domain::source::SourceKind::Directory => "directory",
-        tv_domain::source::SourceKind::Archive => "archive",
-        tv_domain::source::SourceKind::Other => "other",
     }
 }
 
@@ -1409,5 +1393,30 @@ mod tests {
             .unwrap();
         assert!(body.contains("\"raw_count\":2") || body.contains("\"raw_count\": 2"));
         assert!(body.contains("bbb"));
+    }
+
+    #[test]
+    fn latest_native_session_is_per_provider() {
+        let dir = tempdir().unwrap();
+        let v = Vault::init(dir.path()).unwrap();
+        v.conn().execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        v.conn()
+            .execute_batch(
+                "INSERT INTO sessions (id, provider, native_session_id, started_at, metadata_json, raw_record_id)
+                 VALUES
+                 ('g-old', 'grok', 'g-old', '2020-01-01T00:00:00Z', '{}', 'r1'),
+                 ('p-new', 'pi', 'p-new', '2026-01-01T00:00:00Z', '{}', 'r2'),
+                 ('g-new', 'grok', 'g-new', '2024-01-01T00:00:00Z', '{}', 'r3');",
+            )
+            .unwrap();
+        assert_eq!(
+            v.latest_native_session("grok").unwrap().as_deref(),
+            Some("g-new")
+        );
+        assert_eq!(
+            v.latest_native_session("pi").unwrap().as_deref(),
+            Some("p-new")
+        );
+        assert_eq!(v.latest_native_session("codex").unwrap(), None);
     }
 }

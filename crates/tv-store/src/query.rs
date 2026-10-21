@@ -99,6 +99,33 @@ impl Vault {
         Ok(rows.filter_map(|x| x.ok()).collect())
     }
 
+    /// Newest native session id for one provider, ordered the same way as
+    /// [`Self::list_sessions`]. Not limited to a global window of sessions.
+    pub fn latest_native_session(
+        &self,
+        provider: &str,
+    ) -> Result<Option<String>, crate::vault::StoreError> {
+        let id = self.conn().query_row(
+            "SELECT s.native_session_id
+             FROM sessions s
+             WHERE s.provider = ?1
+               AND s.native_session_id IS NOT NULL
+               AND TRIM(s.native_session_id) != ''
+             ORDER BY COALESCE(
+                 (SELECT MAX(e.occurred_at) FROM events e WHERE e.session_id = s.id),
+                 s.ended_at, s.started_at, s.id
+             ) DESC
+             LIMIT 1",
+            params![provider],
+            |r| r.get::<_, String>(0),
+        );
+        match id {
+            Ok(id) => Ok(Some(id)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub fn get_session(&self, id: &str) -> Result<Option<Value>, crate::vault::StoreError> {
         let row = self
             .conn()

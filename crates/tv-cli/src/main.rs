@@ -71,10 +71,11 @@ enum Command {
         #[arg(long, default_value_t = true)]
         rebuild: bool,
     },
-    /// Incrementally ingest every well-known agent store that exists (no --root
-    /// needed). Idempotent and cheap: cursors mean only new/changed data is read.
+    /// Incrementally re-ingest roots this vault already tracks.
+    /// Cursors mean only new or changed data is read. Pass `--root` to track
+    /// a store this vault has not ingested before.
     Sync {
-        /// Explicit roots; when omitted, the well-known agent-store locations are used.
+        /// Explicit roots. When omitted, only roots already stored on the vault.
         #[arg(long = "root")]
         roots: Vec<PathBuf>,
         #[arg(long)]
@@ -169,8 +170,9 @@ enum Command {
         /// Write to a file instead of stdout
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Incrementally ingest the well-known agent stores (or `--refresh-root`s)
-        /// before building the pack, so the vault is fresh at pack time.
+        /// Ingest the origin providers' default stores, plus roots this vault
+        /// already tracks, before building the pack. With `--refresh-root`,
+        /// only those roots are read.
         #[arg(long, default_value_t = false)]
         refresh: bool,
         /// Root(s) to refresh from; repeatable. Only used with `--refresh`.
@@ -1027,21 +1029,12 @@ fn run() -> Result<i32> {
                 // `provider:latest` resolves the newest ingested session for that
                 // provider (after any `--refresh`), so a caller needn't know the id.
                 let native = if native == "latest" {
-                    v.list_sessions(1000)?
-                        .into_iter()
-                        .find(|s| {
-                            s.provider == provider
-                                && s.native_session_id
-                                    .as_deref()
-                                    .is_some_and(|n| !n.is_empty())
-                        })
-                        .and_then(|s| s.native_session_id)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "no ingested {provider} session to use as 'latest' \
+                    v.latest_native_session(provider)?.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no ingested {provider} session to use as 'latest' \
                                  (run `trace-vault sync --root <dir>` once)"
-                            )
-                        })?
+                        )
+                    })?
                 } else {
                     native.to_string()
                 };
@@ -1076,6 +1069,12 @@ fn run() -> Result<i32> {
             match out {
                 Some(path) => {
                     std::fs::write(&path, rendered.as_bytes())?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ =
+                            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                    }
                     eprintln!("wrote context pack {} -> {}", pack.pack_id, path.display());
                 }
                 None => println!("{rendered}"),

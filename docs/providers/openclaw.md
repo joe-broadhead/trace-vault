@@ -17,4 +17,4 @@ OpenClaw 2026.9.9 (`bcfc888`) was installed on 2026-10-20. `~/.openclaw` held an
 ## Semantics
 Legacy JSONL and current SQLite may coexist — both ingested with distinct source objects; no silent preference that drops either.
 
-`subagent_runs` are emitted as sessions and events. There is no paired tool row.
+`subagent_runs` are emitted as their own sessions and events. The run id is the native session id, and `parent_session_id` is the parent session. There is no paired tool row.

@@ -13,6 +13,6 @@ Default vault: `~/.trace-vault` (override with `--vault` / `TRACE_VAULT_DIR`).
 
 **Not a sole archive.** Keep native provider stores. See `docs/release/V1_SOLE_ARCHIVE_DECISION.md`.
 
-Provider classes (GA vs experimental): `docs/providers/SUPPORT_MATRIX.md`.
+Provider classes (GA vs Supported): `docs/providers/SUPPORT_MATRIX.md`.
 
 Troubleshooting: `trace-vault doctor` and `trace-vault support-bundle --out /tmp/tv-support`.

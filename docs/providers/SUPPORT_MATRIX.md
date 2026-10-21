@@ -1,9 +1,9 @@
 # Provider support matrix (v1.0.0)
 
 Capability rows are hand-curated from the adapter manifests. **GA** is the frozen
-v1.0.0 dogfood class. **Supported** is a production contract against a named
-installed version. It is not that dogfood set. Do not advertise every provider
-as GA.
+v1.0.0 class: Pi, Claude Code, Grok, and OpenCode. **Supported** is a production
+contract against a named installed version. It is not that class. Do not advertise
+every provider as GA.
 
 | Provider | Adapter | Source kinds | Fingerprints | Parser | Class |
 |----------|---------|--------------|--------------|--------|-------|
@@ -27,7 +27,7 @@ as GA.
 
 | Class | Meaning |
 |-------|---------|
-| **GA** | Frozen v1.0.0 class. Fixture conformance plus the private live dogfood recorded for that release: Pi 1.0.2 print JSON and Grok 1.0.52 headless JSON on 2026-10-15. Not re-qualified on 2026-10-20. Suitable for default examples. A later parser bump does not move this stamp. |
+| **GA** | Frozen v1.0.0 class: Pi, Claude Code, Grok, and OpenCode. The 2026-10-15 live dogfood stamps are Pi 1.0.2 print JSON and Grok 1.0.52 headless JSON. Claude Code and OpenCode stay in this class and were not re-qualified on 2026-10-20. Suitable for default examples. A later parser bump does not move this stamp. |
 | **Supported** | Production contract for the named installed version: fixture conformance, a schema check (column and key names only), and the limits in the class column. Not the GA dogfood set. A `--version` line alone is not this check. |
 
 The Experimental provider class is retired. Historical v1.0.0 release notes still

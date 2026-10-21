@@ -32,7 +32,7 @@ live dogfood.
 | `opencode` | `opencode` | GA | Desktop store, plus each harness-relay bot store below | v1 `session` / `message` / `part` / `event` when those tables exist, and v2 `session_v2` / `session_message`. Parts are events. No paired tool row. `parent_id` and `session_v2.parent_id` are the session parent. `fork_session_id` is not. Parser 0.2.1. |
 | `opencode2` | `opencode` | GA | Same as `opencode` | harness-relay still maps this removed selector onto `opencode`. The store family is the same. |
 | `hermes` | `hermes` | Supported | `~/.hermes` | Sessions and messages only. `parent_session_id` is the session parent. REAL clocks become RFC3339 when they are unix seconds or milliseconds. Tool fields stay on the message payload. FTS is never ingested. Parser 0.2.1. |
-| `openclaw` | `openclaw` | Supported | `~/.openclaw` | SQLite and JSONL on the fixture contract. `subagent_runs` are emitted. No paired tool row. No session store was present to check on 2026-10-20. Parser 0.2.0. |
+| `openclaw` | `openclaw` | Supported | `~/.openclaw` | SQLite and JSONL on the fixture contract. A `subagent_runs` row is its own session: the run id is the native id and `parent_session_id` points at the parent. No paired tool row. No session store was present to check on 2026-10-20. Parser 0.2.0. |
 | `prime` | `prime` | Supported | `~/.prime/agent/sessions`, `~/.prime/agent/sessions-archive` | JSONL. The session id is the `session` line, otherwise the file stem. That line is the session metadata. `parentId` is the previous event. Tool status is `message.details.status`. `rlmDepth` is not a child session. Parser 0.2.1. |
 | `goose` | `goose` | Supported | `~/.local/share/goose/sessions` | `sessions` and `messages` only. Tool name is `toolCall.value.name`. Status is `toolResult.status`. Unix-second clocks. Recipe and extension columns are not read. `session_type` stays on the session. A `sub_agent` row has no parent link. Parser 0.2.1. |
 | `pi-durable` | `pi-durable` | Supported | `~/.harness-relay/pi-durable/sessions` when present, plus each bot directory below | Separate from `pi`. Numeric ids. The root native id is the source file stem. A child keeps its decimal id and points at `parent.conversationId`. `owner` is not a subagent. Parser 0.2.1. |
@@ -152,10 +152,10 @@ derivation is not a native flag. See [adapter authoring](ADAPTER_AUTHORING.md).
 | Provider | Branches | Subagents | Tool pairing |
 | --- | --- | --- | --- |
 | `pi` | yes | no | yes |
-| `claude-code` | yes | yes | yes |
+| `claude-code` | yes | no | yes |
 | `codex` | no | no | yes |
 | `grok` | no | no | yes |
-| `opencode` | yes | yes | no |
+| `opencode` | yes | no | no |
 | `hermes` | yes | no | no |
 | `openclaw` | yes | yes | no |
 | `goose` | no | no | yes |

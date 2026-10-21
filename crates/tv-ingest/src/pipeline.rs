@@ -116,7 +116,6 @@ fn fingerprint_continuity(prev: &str, new: &str, kind: &SourceKind, cursor: &Sou
             pos <= new_size
         }
         SourceKind::SqliteDb => true,
-        _ => false,
     }
 }
 
@@ -600,10 +599,6 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                         }
                     }
                 }
-            }
-            _ => {
-                errors.push(format!("unsupported kind {:?}", src.kind));
-                source_error = true;
             }
         }
 

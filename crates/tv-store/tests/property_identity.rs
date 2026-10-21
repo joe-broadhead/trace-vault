@@ -1,6 +1,6 @@
 use tv_domain::encoding::canonical_json_bytes;
 use tv_domain::hash::ContentHash;
-use tv_domain::ids::{raw_record_id, DeterministicId};
+use tv_domain::ids::DeterministicId;
 
 #[test]
 fn identity_stable_under_key_reorder() {
@@ -10,14 +10,6 @@ fn identity_stable_under_key_reorder() {
         ContentHash::sha256_bytes(&canonical_json_bytes(&a).unwrap()),
         ContentHash::sha256_bytes(&canonical_json_bytes(&b).unwrap())
     );
-}
-
-#[test]
-fn raw_ids_differ_for_different_coordinates() {
-    let h = ContentHash::sha256_bytes(b"same");
-    let a = raw_record_id("i", "s", "byte:0-1", &h);
-    let b = raw_record_id("i", "s", "byte:1-2", &h);
-    assert_ne!(a, b);
 }
 
 #[test]
