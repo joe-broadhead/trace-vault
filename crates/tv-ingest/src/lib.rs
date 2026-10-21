@@ -8,7 +8,10 @@ pub mod reproject;
 pub mod sqlite_snap;
 pub mod zstd_jsonl;
 
-pub use config::{provider_roots, IngestConfig};
+pub use config::{
+    machine_roots_in, provider_roots, refresh_roots, IngestConfig, MachineRoot, MachineRoots,
+    MachineRootsOpts, RefusedRoot, RootOrigin, ENROLLABLE_PROVIDERS,
+};
 pub use discover::discover_sources;
 pub use pipeline::{ingest, IngestOutcome};
 pub use reproject::{reproject_compare, ReprojectReport};
