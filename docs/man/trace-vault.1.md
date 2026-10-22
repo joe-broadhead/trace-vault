@@ -20,11 +20,17 @@ Not a sole archive of native provider stores. See `docs/release/V1_SOLE_ARCHIVE_
 ## Enrollment
 
 Installing the binary does nothing until `enroll --commit`. `enroll` without
-`--commit` only previews. `enroll --commit` ingests the resolved roots, then
-writes the policy, and only then may install an optional external oneshot.
-`enroll --commit --no-supervisor` writes the policy without a unit.
-`enrollment` prints the policy. `unenroll` stops a recorded unit and deletes
-the policy file, not the evidence. `sync --enrolled` ingests that set.
+`--commit` only previews. `enroll --commit` writes `enrollment.json` with
+`bootstrap` `in_progress` before the pass, installs the optional external
+oneshot unless `--no-supervisor` is set or the host is Windows, then ingests.
+`bootstrap` becomes `complete` only after that pass exits 0. A killed pass
+leaves the policy so `sync --enrolled` can resume. A file with no `bootstrap`
+field is already complete. `--provider-interval provider=seconds` is optional
+and repeatable (minimum 15). The unit still fires at `--interval-secs`.
+`sync --enrolled` skips a listed provider until its own interval has elapsed.
+That decision uses `enrollment-attempts.json` beside the vault and does not
+open the vault. `enrollment` prints the policy. `unenroll` stops a recorded
+unit and deletes the policy file, not the evidence.
 
 ## See also
 

@@ -11,6 +11,11 @@ permissions:
   contents: read
   actions: write
 
+# A release run is not cancelled. A second dispatch waits for the first.
+concurrency:
+  group: release-candidate-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     strategy:

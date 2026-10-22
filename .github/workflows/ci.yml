@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request replaces the older run. master is the
+# record of that commit, so a push there is not cancelled.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # Action SHAs pinned (immutable). Do not use floating major tags for supply-chain.
 # checkout@v4.2.2, rust-toolchain@v1, rust-cache@v2.7.8, cargo-deny-action@v2
 
