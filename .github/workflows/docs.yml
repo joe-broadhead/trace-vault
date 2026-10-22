@@ -3,11 +3,13 @@ name: docs
 # Builds the MkDocs Material site and publishes it to GitHub Pages (matching
 # `mkdocs.yml`'s `site_url`). `ci.yml` has a `docs` job that runs the same
 # `mkdocs build --strict` gate on every push/PR; this workflow additionally
-# deploys on the default branch and rebuilds (without deploying) on docs PRs.
+# deploys on every non-PR push to master and rebuilds (without deploying)
+# on docs PRs.
 #
-# `public:` fires once if the repository is ever made public, so Pages is
-# populated at go-public instead of waiting for the next docs push. It does
-# not change repository visibility.
+# `public:` deploys once more if the repository is made public. It does not
+# change repository visibility, and it is not what first populates Pages.
+# Private dogfood counts and the ship-track status page are excluded in
+# `mkdocs.yml`.
 on:
   public:
   pull_request:

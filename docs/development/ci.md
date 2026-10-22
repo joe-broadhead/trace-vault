@@ -16,10 +16,12 @@ this), and the workflow requests only `contents: read`.
 | `macos` | macos | test + release build + package/clean-install smoke |
 | `windows` | windows | experimental test + release build (`continue-on-error`) |
 
-The documention is **also** deployed by
+The documentation is **also** deployed by
 [`.github/workflows/docs.yml`](https://github.com/joe-broadhead/trace-vault/blob/master/.github/workflows/docs.yml)
-to GitHub Pages on `master`; the `docs` job above is the required correctness
-check, the workflow is the deployment.
+to GitHub Pages on every push to `master`. A later public visibility change
+deploys once more. Private dogfood counts and the ship-track status page
+are excluded from that site. The `docs` job above is the required
+correctness check, and the workflow is the deployment.
 
 ## Local equivalents
 
