@@ -79,11 +79,32 @@ impl Adapter for PiDurableAdapter {
 
         let mut convs: Vec<Conv> = Vec::new();
         if table_exists(&conn, "conversations") {
-            let mut stmt =
-                conn.prepare("SELECT rowid, record FROM conversations ORDER BY rowid")?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            // The earliest row anchors the file-stem native id. Later batches
+            // do not reread every conversation record.
+            if hw.conversations > 0 {
+                if let Ok((rowid, record)) = conn.query_row(
+                    "SELECT rowid, record FROM conversations ORDER BY rowid LIMIT 1",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                ) {
+                    convs.push(Conv {
+                        rowid,
+                        record_text: record,
+                    });
+                }
+            }
+            let mut stmt = conn.prepare(
+                "SELECT rowid, record FROM conversations WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                rusqlite::params![hw.conversations, remaining.max(1) as i64],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )?;
             for row in rows {
                 let (rowid, record) = row?;
+                if convs.iter().any(|conv| conv.rowid == rowid) {
+                    continue;
+                }
                 convs.push(Conv {
                     rowid,
                     record_text: record,

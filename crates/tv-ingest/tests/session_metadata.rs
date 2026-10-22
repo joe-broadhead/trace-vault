@@ -27,9 +27,10 @@ fn goose_session_metadata_survives_messages() {
         outcome.discoveries
     );
     let session = vault
-        .get_session("goose-sess-1")
+        .get_session("fixture")
         .unwrap()
         .expect("goose session");
+    assert_eq!(session["native_session_id"], "fixture");
     let meta = &session["metadata"];
     assert_eq!(meta["session_type"], "user");
     assert_eq!(meta["name"], "fixture");

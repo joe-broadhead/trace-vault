@@ -10,7 +10,7 @@
 | Support state | **Supported** (sessions/messages tables) |
 
 ## Discovery
-`~/.hermes/state.db` only (not arbitrary Hermes DBs).
+`~/.hermes` when that directory exists. `HERMES_HOME` is also a refresh root when it is a directory and is not the home directory or `/`. A file named `state.db` is hermes. Other Hermes databases whose names are not `state.db` and whose paths do not contain `hermes` are not.
 
 ## Critical policy
 **Never ingest Hermes FTS tables as content.** Adapter queries `sessions` / `messages` only — FTS is a native projection, not a second source of truth.

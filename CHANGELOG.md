@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- dsh message text is read from `data.message.content`.
+- A Goose session stores its name as the native id. A later message does not replace that name with the sqlite id.
+- Pi Durable conversation reads follow the cursor and a row limit. The earliest conversation is still loaded so the file stem stays the root native id.
+- `context-pack --refresh` forces each origin only onto that provider's own stores. Roots the vault already tracks stay unforced. `--refresh-root` stays the whole set and is not forced.
+- `watch --once` exits 2 when the ingest pass records errors. A quiet pass prints those errors on stderr.
+- Shell completions include `enroll`, `enrollment`, and `unenroll`.
+- `sessions` text output includes each session's `source_path`.
 - `export --ndjson-events` redacts event payloads unless `--include-raw` is set, and creates `events.ndjson` owner-only.
 - Search redaction runs before the 8000-byte index cap and treats `secret_key` and hyphenated secret keys as secrets.
 - Discovered walk roots, conventional enroll directories, and harness-relay bot store directories that canonicalize to `$HOME` or `/` are refused, including a dsh `home` of `/`.

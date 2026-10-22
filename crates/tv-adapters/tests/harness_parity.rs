@@ -55,6 +55,25 @@ fn goose_pairs_tool_request_and_response() {
         "{got:?}"
     );
     assert!(got.iter().any(|(s, _)| s == "success"), "{got:?}");
+    let natives: Vec<_> = ems
+        .iter()
+        .filter_map(|emission| match &emission.entity {
+            CanonicalEntity::Session(session) => Some(session.native_session_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        natives
+            .iter()
+            .any(|native| native.as_deref() == Some("fixture")),
+        "{natives:?}"
+    );
+    assert!(
+        natives
+            .iter()
+            .all(|native| native.as_deref() != Some("goose-sess-1")),
+        "{natives:?}"
+    );
 }
 
 #[test]
