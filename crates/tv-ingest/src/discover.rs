@@ -73,29 +73,33 @@ enum DshFile {
     NotDsh,
 }
 
+fn normalized_root(root: &Path) -> String {
+    root.to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn path_under(path_l: &str, root_norm: &str) -> bool {
+    if root_norm.is_empty() {
+        return false;
+    }
+    path_l.starts_with(root_norm)
+        && (path_l.len() == root_norm.len()
+            || path_l.as_bytes().get(root_norm.len()) == Some(&b'/'))
+}
+
 fn dsh_tree(path_l: &str, cfg: &IngestConfig) -> bool {
     if path_l.contains("/.dsh/") || path_l.contains("/providers/dsh/") {
         return true;
     }
-    // A bot `[dsh] home` is not under a directory named `.dsh`. The refresh
-    // root is that home's `sessions` directory.
-    for root in &cfg.roots {
-        let root_l = root
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_ascii_lowercase();
-        let root_norm = root_l.trim_end_matches('/');
-        if !root_norm.ends_with("/sessions") {
-            continue;
-        }
-        if path_l.starts_with(root_norm)
-            && (path_l.len() == root_norm.len()
-                || path_l.as_bytes().get(root_norm.len()) == Some(&b'/'))
-        {
-            return true;
-        }
-    }
-    false
+    // A bot `[dsh] home` is not under a directory named `.dsh`. The caller
+    // names that `sessions` directory in `dsh_roots`. Grok, Prime, and Pi
+    // Durable also end in `/sessions`, so the suffix is not membership.
+    cfg.dsh_roots
+        .iter()
+        .any(|root| path_under(path_l, &normalized_root(root)))
 }
 
 /// Canonical generation: `session.jsonl` is 0, `session.vN.jsonl` is N with no
@@ -522,7 +526,8 @@ mod tests {
         fs::create_dir_all(plain.parent().unwrap()).unwrap();
         fs::write(&plain, b"{}\n").unwrap();
         let cfg = IngestConfig {
-            roots: vec![sessions],
+            roots: vec![sessions.clone()],
+            dsh_roots: vec![sessions],
             ..IngestConfig::default()
         };
         let report = discover_sources(&cfg);
@@ -551,5 +556,56 @@ mod tests {
             r.decision == DiscoveryDecision::Skipped
                 && r.reason.contains("highest session generation")
         }));
+    }
+
+    #[test]
+    fn sessions_suffix_keeps_grok_and_prime() {
+        let home = tempfile::tempdir().unwrap();
+        let grok = home.path().join(".grok/sessions/cwd/sess");
+        fs::create_dir_all(&grok).unwrap();
+        fs::write(grok.join("events.jsonl"), b"{}\n").unwrap();
+        let prime = home.path().join(".prime/agent/sessions");
+        fs::create_dir_all(&prime).unwrap();
+        fs::write(prime.join("sess.jsonl"), b"{}\n").unwrap();
+        let archive = home.path().join(".prime/agent/sessions-archive");
+        fs::create_dir_all(&archive).unwrap();
+        fs::write(archive.join("old.jsonl"), b"{}\n").unwrap();
+
+        let grok_root = home.path().join(".grok/sessions");
+        let grok_report = discover_sources(&IngestConfig {
+            roots: vec![grok_root],
+            ..IngestConfig::default()
+        });
+        let grok_hit = grok_report.results.iter().find(|r| {
+            r.source
+                .as_ref()
+                .is_some_and(|s| s.path.ends_with("events.jsonl"))
+        });
+        let grok_src = grok_hit.and_then(|r| r.source.as_ref()).unwrap();
+        assert_eq!(grok_src.provider, "grok");
+        assert_eq!(grok_hit.unwrap().decision, DiscoveryDecision::Included);
+        assert!(grok_report
+            .results
+            .iter()
+            .all(|r| !r.reason.contains("not a dsh session generation")));
+
+        for (root, name) in [(prime, "sess.jsonl"), (archive, "old.jsonl")] {
+            let report = discover_sources(&IngestConfig {
+                roots: vec![root],
+                ..IngestConfig::default()
+            });
+            let hit = report
+                .results
+                .iter()
+                .find(|r| r.source.as_ref().is_some_and(|s| s.path.ends_with(name)));
+            assert_eq!(
+                hit.and_then(|r| r.source.as_ref())
+                    .map(|s| s.provider.as_str()),
+                Some("prime"),
+                "{name} {:?}",
+                report.results
+            );
+            assert_eq!(hit.unwrap().decision, DiscoveryDecision::Included);
+        }
     }
 }

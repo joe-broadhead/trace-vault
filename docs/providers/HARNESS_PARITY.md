@@ -140,9 +140,11 @@ harness-relay writes Pi Durable sessions under the turn work directory at
 
 `context-pack --refresh` for `dsh` includes `~/.dsh/sessions` when that
 directory exists, and `<home>/sessions` when a bot profile sets `[dsh] home`
-and that directory exists. A walked root whose path ends in `/sessions` is a
-dsh tree even when it is not under a directory named `.dsh`. Only the `[dsh]`
-table is read. Comments are ignored. A leading `~/` expands to the home directory. `~user` is not expanded. This scan does
+and that directory exists. That bot `sessions` directory is a dsh tree because
+the refresh pass is scoped to dsh. A root is not a dsh tree only because its
+path ends in `/sessions`. Grok, Prime, and Pi Durable keep their own
+classifiers. Only the `[dsh]` table is read. Comments are ignored. A leading
+`~/` expands to the home directory. `~user` is not expanded. This scan does
 not use `assistant_root`.
 
 ## Capability flags

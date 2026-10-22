@@ -9,8 +9,8 @@ pub mod sqlite_snap;
 pub mod zstd_jsonl;
 
 pub use config::{
-    machine_roots_in, provider_roots, refresh_roots, IngestConfig, MachineRoot, MachineRoots,
-    MachineRootsOpts, RefusedRoot, RootOrigin, ENROLLABLE_PROVIDERS,
+    bind_dsh_roots, machine_roots_in, provider_roots, refresh_roots, IngestConfig, MachineRoot,
+    MachineRoots, MachineRootsOpts, RefusedRoot, RootOrigin, ENROLLABLE_PROVIDERS,
 };
 pub use discover::discover_sources;
 pub use pipeline::{ingest, IngestOutcome};

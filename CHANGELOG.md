@@ -5,6 +5,7 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Discovery keeps Grok, Prime, and Pi Durable when their store path ends in `/sessions`. A dsh bot home is still a dsh tree on a dsh pass. A pass that skips every file it sees exits 2 and records included, skipped, and rejected counts. A provider directory with no files still exits 0.
 - dsh message text is read from `data.message.content`.
 - A Goose session stores its name as the native id. A later message does not replace that name with the sqlite id.
 - Pi Durable conversation reads follow the cursor and a row limit. The earliest conversation is still loaded so the file stem stays the root native id.
