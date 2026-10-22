@@ -44,6 +44,31 @@ pub struct DiscoverySummary {
     pub provider: Option<String>,
 }
 
+impl IngestOutcome {
+    /// Included, skipped, and rejected discovery rows for this pass.
+    pub fn discovery_counts(&self) -> (u64, u64, u64) {
+        let mut included = 0u64;
+        let mut skipped = 0u64;
+        let mut rejected = 0u64;
+        for row in &self.discoveries {
+            match row.decision.as_str() {
+                "included" => included += 1,
+                "skipped" => skipped += 1,
+                "rejected" => rejected += 1,
+                _ => {}
+            }
+        }
+        (included, skipped, rejected)
+    }
+
+    /// Files were seen and every one was skipped. An empty root is not this:
+    /// a provider with no files still has a clean pass.
+    pub fn sources_all_skipped(&self) -> bool {
+        let (included, skipped, _) = self.discovery_counts();
+        included == 0 && skipped > 0
+    }
+}
+
 /// Decide whether a fingerprint change is pure append/grow (`true` → keep
 /// cursor) or a replacement/rewrite (`false` → reset). Parses both v1
 /// (`size:mtime_s:head`) and v2 (`size:mtime_ns:dev:inode:head:tail`) formats.

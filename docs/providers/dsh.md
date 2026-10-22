@@ -21,7 +21,7 @@ A canonical generation under `/.dsh/` or, for fixtures, `/providers/dsh/`:
 - `session.vN.jsonl` is generation N, where N matches `[1-9][0-9]*` (no leading zero)
 - the same names plus exactly `.jsonl.zstd`
 
-`~/.dsh/storages` is the JSON key-value backend, not the session log. `context-pack --refresh` walks `~/.dsh/sessions` when that directory exists, and `<home>/sessions` for each `[dsh] home` in `~/.harness-relay/bots/*.toml` when that directory exists. A walked root whose path ends in `/sessions` is a dsh tree even when it is not under a directory named `.dsh`. The `[dsh]` table is the only section read. Comments are ignored. Quoted and bare values are accepted. A leading `~/` expands to the home directory. `~user` is not expanded.
+`~/.dsh/storages` is the JSON key-value backend, not the session log. `context-pack --refresh` walks `~/.dsh/sessions` when that directory exists, and `<home>/sessions` for each `[dsh] home` in `~/.harness-relay/bots/*.toml` when that directory exists. That bot `sessions` directory is a dsh tree on a dsh pass: enroll, `sync --enrolled`, `--provider dsh`, or `context-pack --refresh`. A root is not a dsh tree only because its path ends in `/sessions`. Grok, Prime, and Pi Durable use that suffix for their own stores. The `[dsh]` table is the only section read. Comments are ignored. Quoted and bare values are accepted. A leading `~/` expands to the home directory. `~user` is not expanded.
 
 Only the highest generation in a session directory is ingested. Older generations stay on disk and are skipped. A directory that contains both a plain canonical log and a `.jsonl.zstd` canonical log is skipped. `.jsonl.zst` and `.jsonl.gz` are skipped. A skipped file is not a successful ingest.
 

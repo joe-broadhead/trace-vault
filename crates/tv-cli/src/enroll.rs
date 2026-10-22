@@ -12,8 +12,8 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use tv_ingest::{
-    ingest, machine_roots_in, IngestConfig, MachineRoot, MachineRoots, MachineRootsOpts,
-    RefusedRoot, RootOrigin, ENROLLABLE_PROVIDERS,
+    bind_dsh_roots, ingest, machine_roots_in, IngestConfig, MachineRoot, MachineRoots,
+    MachineRootsOpts, RefusedRoot, RootOrigin, ENROLLABLE_PROVIDERS,
 };
 use tv_store::vault::StoreError;
 use tv_store::Vault;
@@ -174,6 +174,10 @@ struct OneRoot {
     inserted: u64,
     previously_seen: u64,
     failed: bool,
+    included: u64,
+    skipped: u64,
+    rejected: u64,
+    error_class: String,
 }
 
 enum OpenForIngest {
@@ -676,7 +680,7 @@ fn run_enrolled_pass(
             never_derived = !vault.has_derivation()?;
             saw_vault = true;
         }
-        let outcome = ingest_one(&mut vault, &root.path, batch_size)?;
+        let outcome = ingest_one(&mut vault, &root, batch_size)?;
         any_inserted |= outcome.inserted > 0;
         any_error |= outcome.failed;
         drop(vault); // releases vault.lock before the next root
@@ -721,14 +725,15 @@ fn open_for_ingest(vault_dir: &Path) -> OpenForIngest {
     }
 }
 
-fn ingest_one(vault: &mut Vault, root: &Path, batch_size: usize) -> Result<OneRoot> {
+fn ingest_one(vault: &mut Vault, root: &MachineRoot, batch_size: usize) -> Result<OneRoot> {
     let mut cfg = IngestConfig {
-        roots: vec![root.to_path_buf()],
+        roots: vec![root.path.clone()],
         batch_size,
         fail_fast: false,
         record_roots: false,
         ..IngestConfig::default()
     };
+    bind_dsh_roots(&mut cfg, Some(root.provider.as_str()));
     let providers = vault.get_config("exclude_providers")?;
     let paths = vault.get_config("exclude_path_substrings")?;
     cfg.merge_exclusions_from_vault(providers.as_deref(), paths.as_deref());
@@ -736,10 +741,24 @@ fn ingest_one(vault: &mut Vault, root: &Path, batch_size: usize) -> Result<OneRo
     for err in &out.errors {
         eprintln!("warn: {err}");
     }
+    let (included, skipped, rejected) = out.discovery_counts();
+    let dropped = out.sources_all_skipped();
+    let failed = !out.errors.is_empty() || dropped;
+    let error_class = if !failed {
+        "none"
+    } else if !out.errors.is_empty() {
+        "ingest"
+    } else {
+        "skipped"
+    };
     Ok(OneRoot {
         inserted: out.stats.inserted,
         previously_seen: out.stats.previously_seen,
-        failed: !out.errors.is_empty(),
+        failed,
+        included,
+        skipped,
+        rejected,
+        error_class: error_class.to_string(),
     })
 }
 
@@ -1519,6 +1538,9 @@ struct LogFields<'a> {
     previously_seen: u64,
     failed: bool,
     error_class: &'a str,
+    included: u64,
+    skipped: u64,
+    rejected: u64,
 }
 
 fn log_root(vault_dir: &Path, root: &MachineRoot, outcome: &OneRoot) {
@@ -1531,7 +1553,10 @@ fn log_root(vault_dir: &Path, root: &MachineRoot, outcome: &OneRoot) {
             inserted: outcome.inserted,
             previously_seen: outcome.previously_seen,
             failed: outcome.failed,
-            error_class: if outcome.failed { "ingest" } else { "none" },
+            error_class: &outcome.error_class,
+            included: outcome.included,
+            skipped: outcome.skipped,
+            rejected: outcome.rejected,
         },
     );
 }
@@ -1547,6 +1572,9 @@ fn log_pass(vault_dir: &Path, event: &str, error_class: &str) {
             previously_seen: 0,
             failed: false,
             error_class,
+            included: 0,
+            skipped: 0,
+            rejected: 0,
         },
     );
 }
@@ -1554,7 +1582,7 @@ fn log_pass(vault_dir: &Path, event: &str, error_class: &str) {
 fn append_supervisor_record(vault_dir: &Path, fields: LogFields<'_>) {
     let ts = tv_domain::time::now_utc().to_rfc3339();
     let line = format!(
-        "{ts} event={} provider={} path={} inserted={} previously_seen={} failed={} error_class={}\n",
+        "{ts} event={} provider={} path={} inserted={} previously_seen={} failed={} error_class={} included={} skipped={} rejected={}\n",
         fields.event,
         one_line(fields.provider),
         one_line(&fields.path.display().to_string()),
@@ -1562,6 +1590,9 @@ fn append_supervisor_record(vault_dir: &Path, fields: LogFields<'_>) {
         fields.previously_seen,
         fields.failed,
         fields.error_class,
+        fields.included,
+        fields.skipped,
+        fields.rejected,
     );
     if let Err(err) = append_supervisor_log(vault_dir, &line) {
         eprintln!("supervisor log: {err:#}");
@@ -2581,6 +2612,7 @@ mod tests {
         assert!(log.contains("event=ingest"), "{log}");
         assert!(log.contains("provider=pi"), "{log}");
         assert!(log.contains("previously_seen="), "{log}");
+        assert!(log.contains("included="), "{log}");
         assert!(log.contains("error_class=none"), "{log}");
         assert!(!log.contains("payload_json"), "{log}");
         assert!(!log.contains("hello fixture"), "{log}");
@@ -2595,6 +2627,130 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    fn provider_policy(providers: &[&str], include_bots: bool) -> Vec<u8> {
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "scope": "desktop",
+            "include_bots": include_bots,
+            "interval_secs": 60,
+            "providers": providers,
+            "explicit_roots": [],
+            "exclude_roots": [],
+            "supervisor": null,
+        }))
+        .unwrap()
+    }
+
+    fn sync_enrolled(home: &Path, vault: &Path) -> (i32, String) {
+        let code = command_sync_enrolled(
+            home,
+            vault,
+            &SyncArgs {
+                only_roots: vec![],
+                batch_size: 64,
+            },
+        )
+        .unwrap();
+        let log = fs::read_to_string(vault.join("supervisor.log")).unwrap_or_default();
+        (code, log)
+    }
+
+    #[test]
+    fn enrolled_grok_sessions_root_ingests_events() {
+        let home = tempfile::tempdir().unwrap();
+        let dest = home.path().join(".grok/sessions/cwd/sess");
+        fs::create_dir_all(&dest).unwrap();
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/providers/grok/events.jsonl");
+        fs::copy(&src, dest.join("events.jsonl")).unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        fs::write(
+            enrollment_path(vault.path()),
+            provider_policy(&["grok"], false),
+        )
+        .unwrap();
+        let (code, log) = sync_enrolled(home.path(), vault.path());
+        assert_eq!(code, 0, "{log}");
+        assert!(log.contains("provider=grok"), "{log}");
+        assert!(log.contains("failed=false"), "{log}");
+        assert!(log.contains("included=1"), "{log}");
+        assert!(!log.contains("inserted=0"), "{log}");
+        assert!(!log.contains("not a dsh session generation"), "{log}");
+        let opened = tv_store::Vault::open(vault.path()).unwrap();
+        let sessions = opened.list_sessions(20).unwrap();
+        assert!(
+            sessions.iter().any(|session| session.provider == "grok"),
+            "{sessions:?}"
+        );
+    }
+
+    #[test]
+    fn enrolled_skipped_only_root_exits_2_and_an_empty_root_exits_0() {
+        let home = tempfile::tempdir().unwrap();
+        let dest = home.path().join(".grok/sessions/cwd/sess");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("events.jsonl.gz"), b"nope").unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        fs::write(
+            enrollment_path(vault.path()),
+            provider_policy(&["grok"], false),
+        )
+        .unwrap();
+        let (code, log) = sync_enrolled(home.path(), vault.path());
+        assert_eq!(code, 2, "{log}");
+        assert!(log.contains("included=0"), "{log}");
+        assert!(log.contains("skipped=1"), "{log}");
+        assert!(log.contains("failed=true"), "{log}");
+        assert!(log.contains("error_class=skipped"), "{log}");
+
+        let empty_home = tempfile::tempdir().unwrap();
+        fs::create_dir_all(empty_home.path().join(".grok/sessions")).unwrap();
+        let empty_vault = tempfile::tempdir().unwrap();
+        fs::write(
+            enrollment_path(empty_vault.path()),
+            provider_policy(&["grok"], false),
+        )
+        .unwrap();
+        let (code, log) = sync_enrolled(empty_home.path(), empty_vault.path());
+        assert_eq!(code, 0, "{log}");
+        assert!(log.contains("included=0"), "{log}");
+        assert!(log.contains("skipped=0"), "{log}");
+        assert!(log.contains("failed=false"), "{log}");
+    }
+
+    #[test]
+    fn enrolled_dsh_bot_home_ingests_sessions() {
+        if std::env::var_os("HARNESS_RELAY_BOTS_DIR").is_some() {
+            // Reading that directory would leave the temp home's profile unseen.
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let dsh_home = home.path().join("var/dsh-home");
+        let log_path = dsh_home.join("sessions/proj/s/session.v3.jsonl");
+        fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/providers/dsh/sess-dsh-1/session.v3.jsonl");
+        fs::copy(&src, &log_path).unwrap();
+        let bots = home.path().join(".harness-relay/bots");
+        fs::create_dir_all(&bots).unwrap();
+        fs::write(
+            bots.join("dsh.toml"),
+            format!("[dsh]\nhome = \"{}\"\n", dsh_home.display()),
+        )
+        .unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        fs::write(
+            enrollment_path(vault.path()),
+            provider_policy(&["dsh"], true),
+        )
+        .unwrap();
+        let (code, log) = sync_enrolled(home.path(), vault.path());
+        assert_eq!(code, 0, "{log}");
+        assert!(log.contains("provider=dsh"), "{log}");
+        assert!(log.contains("failed=false"), "{log}");
+        assert!(!log.contains("inserted=0"), "{log}");
     }
 
     #[test]

@@ -779,6 +779,11 @@ pub struct IngestConfig {
     /// is left alone. Enrolled passes set this. Every other caller leaves it true.
     #[serde(default = "default_record_roots")]
     pub record_roots: bool,
+    /// Session directories that are dsh even though the path has no `.dsh`
+    /// segment. Empty unless this pass was named as dsh. A `/sessions` suffix
+    /// is not membership: grok, prime, and pi-durable use that suffix too.
+    #[serde(default)]
+    pub dsh_roots: Vec<PathBuf>,
 }
 
 impl Default for IngestConfig {
@@ -794,7 +799,28 @@ impl Default for IngestConfig {
             exclude_providers: vec![],
             exclude_path_substrings: vec![],
             record_roots: default_record_roots(),
+            dsh_roots: vec![],
         }
+    }
+}
+
+/// Name the dsh session trees for this pass.
+///
+/// A tree under `/.dsh/` or `/providers/dsh/` is recognized from the path.
+/// A bot `[dsh] home` is `<home>/sessions`, so enroll passes that root's
+/// provider and a pass filtered to `dsh` names every root. A `/sessions`
+/// suffix alone is not a dsh tree.
+pub fn bind_dsh_roots(cfg: &mut IngestConfig, provider: Option<&str>) {
+    if !cfg.dsh_roots.is_empty() {
+        return;
+    }
+    let named = provider.is_some_and(|id| id.eq_ignore_ascii_case("dsh"));
+    let filtered = cfg
+        .providers
+        .as_ref()
+        .is_some_and(|ids| ids.len() == 1 && ids[0].eq_ignore_ascii_case("dsh"));
+    if named || filtered {
+        cfg.dsh_roots = cfg.roots.clone();
     }
 }
 
@@ -1540,8 +1566,10 @@ mod tests {
         let mut value = serde_json::to_value(IngestConfig::default()).expect("config json");
         let obj = value.as_object_mut().expect("config object");
         assert!(obj.remove("record_roots").is_some());
+        assert!(obj.remove("dsh_roots").is_some());
         let cfg: IngestConfig = serde_json::from_value(value).expect("deserialize omitted field");
         assert!(cfg.record_roots);
+        assert!(cfg.dsh_roots.is_empty());
     }
 
     #[test]
@@ -1627,6 +1655,131 @@ mod tests {
             roots.iter().all(|path| path != Path::new("/sessions")),
             "{roots:?}"
         );
+    }
+
+    #[test]
+    fn conventional_roots_include_their_own_provider() {
+        let home = tempfile::tempdir().unwrap();
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/providers");
+        let copies = [
+            ("grok/events.jsonl", ".grok/sessions/cwd/sess/events.jsonl"),
+            (
+                "prime/sess-prime-1.jsonl",
+                ".prime/agent/sessions/sess-prime-1.jsonl",
+            ),
+            (
+                "prime/sess-prime-1.jsonl",
+                ".prime/agent/sessions-archive/old.jsonl",
+            ),
+            ("pi/session.jsonl", ".pi/session.jsonl"),
+            ("claude-code/session.jsonl", ".claude/session.jsonl"),
+            ("codex/rollout.jsonl", ".codex/rollout.jsonl"),
+            ("opencode/opencode.db", ".local/share/opencode/opencode.db"),
+            ("hermes/state.db", ".hermes/state.db"),
+            (
+                "goose/sessions.db",
+                ".local/share/goose/sessions/sessions.db",
+            ),
+            (
+                "pi-durable/hr-fixture.sqlite",
+                ".harness-relay/pi-durable/sessions/hr-fixture.sqlite",
+            ),
+            (
+                "dsh/sess-dsh-1/session.v3.jsonl",
+                ".dsh/sessions/proj/sess/session.v3.jsonl",
+            ),
+            (
+                "openclaw/sessions/sess.jsonl",
+                ".openclaw/sessions/sess.jsonl",
+            ),
+        ];
+        for (src, dest) in copies {
+            let dest = home.path().join(dest);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::copy(fixtures.join(src), dest).unwrap();
+        }
+        let bot_home = home.path().join("var/dsh-home");
+        let bot_log = bot_home.join("sessions/proj/s/session.v3.jsonl");
+        std::fs::create_dir_all(bot_log.parent().unwrap()).unwrap();
+        std::fs::copy(fixtures.join("dsh/sess-dsh-1/session.v3.jsonl"), &bot_log).unwrap();
+        let bots = tempfile::tempdir().unwrap();
+        std::fs::write(
+            bots.path().join("dsh.toml"),
+            format!("[dsh]\nhome = \"{}\"\n", bot_home.display()),
+        )
+        .unwrap();
+        BOTS_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(bots.path().to_path_buf()));
+        let got = machine_roots_in(
+            home.path(),
+            &[],
+            &MachineRootsOpts {
+                include_bots: true,
+                ..MachineRootsOpts::default()
+            },
+        );
+        BOTS_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+
+        let bot_sessions = bot_home.join("sessions");
+        assert!(
+            got.enroll
+                .iter()
+                .any(|root| root.provider == "dsh" && root.path == bot_sessions),
+            "{:?}",
+            got.enroll
+        );
+        for provider in ENROLLABLE_PROVIDERS {
+            assert!(
+                got.enroll.iter().any(|root| root.provider == *provider),
+                "missing {provider}: {:?}",
+                got.enroll
+            );
+        }
+
+        let vault_dir = tempfile::tempdir().unwrap();
+        let mut vault = tv_store::Vault::init(vault_dir.path()).unwrap();
+        for root in &got.enroll {
+            let mut cfg = IngestConfig {
+                roots: vec![root.path.clone()],
+                ..IngestConfig::default()
+            };
+            bind_dsh_roots(&mut cfg, Some(root.provider.as_str()));
+            let report = crate::discover::discover_sources(&cfg);
+            let included: Vec<_> = report
+                .results
+                .iter()
+                .filter(|result| result.decision == tv_domain::source::DiscoveryDecision::Included)
+                .filter_map(|result| result.source.as_ref())
+                .collect();
+            assert!(
+                included
+                    .iter()
+                    .any(|source| source.provider == root.provider),
+                "provider {} root {} {:?}",
+                root.provider,
+                root.path.display(),
+                report.results
+            );
+            if root.provider != "dsh" {
+                assert!(
+                    report
+                        .results
+                        .iter()
+                        .all(|result| !result.reason.contains("not a dsh session generation")),
+                    "{} {:?}",
+                    root.provider,
+                    report.results
+                );
+            }
+            let out = crate::pipeline::ingest(&mut vault, &cfg).unwrap();
+            assert!(out.errors.is_empty(), "{} {:?}", root.provider, out.errors);
+            assert!(
+                out.stats.inserted > 0,
+                "{} inserted {}",
+                root.provider,
+                out.stats.inserted
+            );
+            assert!(!out.sources_all_skipped(), "{}", root.provider);
+        }
     }
 
     fn paths_of(got: &MachineRoots) -> Vec<PathBuf> {

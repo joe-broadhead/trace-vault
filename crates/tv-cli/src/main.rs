@@ -7,7 +7,7 @@ use tv_adapters::registry;
 use tv_domain::context_pack::{
     ContextPack, ContextPackSpec, NativeSessionRef, PackRedaction, TurnTrust,
 };
-use tv_ingest::{discover_sources, ingest, IngestConfig};
+use tv_ingest::{bind_dsh_roots, discover_sources, ingest, IngestConfig};
 use tv_store::Vault;
 
 mod enroll;
@@ -486,11 +486,19 @@ fn run_ingest(
     if !providers.is_empty() {
         cfg.providers = Some(providers);
     }
+    bind_dsh_roots(&mut cfg, None);
     apply_vault_exclusions(&v, &mut cfg);
     if opts.force_rescan {
         let _ = v.purge_expired_tombstones();
     }
     let out = ingest(&mut v, &cfg).map_err(|e| anyhow::anyhow!(e))?;
+    let dropped = out.sources_all_skipped();
+    if dropped {
+        let (included, skipped, rejected) = out.discovery_counts();
+        eprintln!(
+            "event=sources_skipped included={included} skipped={skipped} rejected={rejected}"
+        );
+    }
     let changed = opts.force_rescan || out.stats.inserted > 0;
     let mut derive_stats = None;
     // A refresh (`opts.rebuild_if_changed`) skips the derived rebuild when nothing
@@ -543,7 +551,11 @@ fn run_ingest(
         })?;
     }
     Ok((
-        if out.errors.is_empty() { 0 } else { 2 },
+        if out.errors.is_empty() && !dropped {
+            0
+        } else {
+            2
+        },
         out.stats.inserted,
     ))
 }
@@ -666,6 +678,7 @@ fn run() -> Result<i32> {
             if !provider.is_empty() {
                 cfg.providers = Some(provider);
             }
+            bind_dsh_roots(&mut cfg, None);
             // Optional exclusion policy from vault config when vault exists.
             if let Ok(v) = Vault::open(&root) {
                 apply_vault_exclusions(&v, &mut cfg);
