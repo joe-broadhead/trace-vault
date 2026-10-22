@@ -1,12 +1,15 @@
 //! Opt-in machine enrollment. Policy is `$VAULT/enrollment.json`.
 //!
-//! `--commit` writes that file after a finished pass, then installs a user
-//! launchd or systemd unit unless `--no-supervisor` is set or the host is
-//! Windows. Enrolled passes do not record roots. Unenroll removes the policy,
-//! a recorded unit, and the supervisor logs. It does not remove vault evidence.
+//! `--commit` writes that file with `bootstrap: in_progress` before the pass
+//! and installs a user launchd or systemd unit unless `--no-supervisor` is set
+//! or the host is Windows. `bootstrap` becomes `complete` only after a pass
+//! exits 0. A killed pass leaves the file so `sync --enrolled` can resume.
+//! Enrolled passes do not record roots. Unenroll removes the policy, a
+//! recorded unit, and the supervisor logs. It does not remove vault evidence.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
@@ -37,6 +40,8 @@ pub(crate) struct EnrollArgs {
     pub exclude_roots: Vec<PathBuf>,
     pub interval_secs: u64,
     pub batch_size: usize,
+    /// Repeatable `provider=seconds`. Empty keeps one global interval.
+    pub provider_intervals: Vec<String>,
 }
 
 impl Default for EnrollArgs {
@@ -49,6 +54,7 @@ impl Default for EnrollArgs {
             exclude_roots: Vec::new(),
             interval_secs: 60,
             batch_size: 64,
+            provider_intervals: Vec::new(),
         }
     }
 }
@@ -62,6 +68,7 @@ struct Prepared {
     providers: Vec<String>,
     explicit: Vec<PathBuf>,
     exclude: Vec<PathBuf>,
+    provider_intervals: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -75,10 +82,31 @@ struct EnrollmentFile {
     exclude_roots: Vec<PathBuf>,
     /// Null means no unit is installed. The key is required.
     supervisor: Supervisor,
+    /// Missing on files written before this field means the pass finished.
+    #[serde(default = "bootstrap_complete")]
+    bootstrap: Bootstrap,
+    /// Empty keeps `interval_secs` for every provider. The unit still fires
+    /// at that global interval. A listed provider is skipped until its own
+    /// seconds have elapsed since the last attempt.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    provider_intervals: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_at: Option<String>,
+}
+
+/// `in_progress` is written before the first pass. `complete` is written only
+/// after a pass exits 0. A file that omits the field is complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Bootstrap {
+    InProgress,
+    Complete,
+}
+
+fn bootstrap_complete() -> Bootstrap {
+    Bootstrap::Complete
 }
 
 /// JSON null means no unit. Not `Option` and not `#[serde(default)]`: an
@@ -154,7 +182,7 @@ enum PassStop {
     LockBusy {
         any_error: bool,
     },
-    /// Derived rebuild failed. The enrollment file has not been written.
+    /// Derived rebuild failed. Bootstrap stays `in_progress`.
     RebuildFailed {
         any_error: bool,
     },
@@ -164,6 +192,7 @@ struct PreviewView<'a> {
     vault: &'a Path,
     include_bots: bool,
     interval_secs: u64,
+    provider_intervals: &'a BTreeMap<String, u64>,
     label: String,
     label_provisional: bool,
     vault_will_be_created: bool,
@@ -235,13 +264,10 @@ pub(crate) fn command_enroll(
             );
         }
     }
-    // Create the vault directory before the ingest pass.
+    // The policy exists before the pass. A kill during ingest leaves a file
+    // `sync --enrolled` can resume, and does not wipe cursors on the next
+    // commit of the same roots. Lock-busy already returned above.
     ensure_vault_dir(vault_dir)?;
-    let stop = run_enrolled_pass(vault_dir, &roots.enroll, args.batch_size)?;
-    let (code, write) = commit_status(stop);
-    if !write {
-        return Ok(code);
-    }
     let no_supervisor = match args.mode {
         EnrollMode::Commit { no_supervisor } => no_supervisor,
         EnrollMode::Preview => false,
@@ -249,35 +275,39 @@ pub(crate) fn command_enroll(
     let host = host_supervisor();
     let mut file = new_enrollment(&prepared, args);
     write_enrollment_file(vault_dir, &file)?;
-    if no_supervisor {
-        report_enrollment(json, ndjson, vault_dir, &file)?;
-        return Ok(code);
-    }
-    if host == SupervisorHost::Windows {
-        eprintln!("{}", windows_schedule_note(file.interval_secs));
-        report_enrollment(json, ndjson, vault_dir, &file)?;
-        return Ok(code);
-    }
-    match install_supervisor(&home, vault_dir, &file, host) {
-        Ok(unit) => {
-            file.supervisor = Supervisor(Some(unit.clone()));
-            if let Err(err) = write_enrollment_file(vault_dir, &file) {
-                let _ = release_unit(&unit, false);
-                file.supervisor = Supervisor(None);
-                let _ = write_enrollment_file(vault_dir, &file);
-                eprintln!("supervisor install failed: {err:#}");
-                report_enrollment(json, ndjson, vault_dir, &file)?;
-                return Ok(exit_after_unit_failure(code));
+    let mut unit_failed = false;
+    if !no_supervisor && host != SupervisorHost::Windows {
+        match install_supervisor(&home, vault_dir, &file, host) {
+            Ok(unit) => {
+                file.supervisor = Supervisor(Some(unit.clone()));
+                if let Err(err) = write_enrollment_file(vault_dir, &file) {
+                    let _ = release_unit(&unit, false);
+                    file.supervisor = Supervisor(None);
+                    let _ = write_enrollment_file(vault_dir, &file);
+                    eprintln!("supervisor install failed: {err:#}");
+                    unit_failed = true;
+                }
             }
-            report_enrollment(json, ndjson, vault_dir, &file)?;
-            Ok(code)
-        }
-        Err(err) => {
-            eprintln!("supervisor install failed: {err:#}");
-            report_enrollment(json, ndjson, vault_dir, &file)?;
-            Ok(exit_after_unit_failure(code))
+            Err(err) => {
+                eprintln!("supervisor install failed: {err:#}");
+                unit_failed = true;
+            }
         }
     }
+    let stop = run_enrolled_pass(vault_dir, &roots.enroll, args.batch_size)?;
+    let (code, clean) = commit_status(stop);
+    if clean && !unit_failed {
+        file.bootstrap = Bootstrap::Complete;
+        write_enrollment_file(vault_dir, &file)?;
+    }
+    if host == SupervisorHost::Windows && !no_supervisor {
+        eprintln!("{}", windows_schedule_note(file.interval_secs));
+    }
+    report_enrollment(json, ndjson, vault_dir, &file)?;
+    if unit_failed {
+        return Ok(exit_after_unit_failure(code));
+    }
+    Ok(code)
 }
 
 pub(crate) fn command_show(home: &Path, vault_dir: &Path, json: bool, ndjson: bool) -> Result<i32> {
@@ -300,6 +330,7 @@ pub(crate) fn command_show(home: &Path, vault_dir: &Path, json: bool, ndjson: bo
         providers: file.providers.clone(),
         explicit: file.explicit_roots.clone(),
         exclude: file.exclude_roots.clone(),
+        provider_intervals: file.provider_intervals.clone(),
     };
     let roots = resolve_roots(&home, &prepared, file.include_bots, &policy);
     let (last_run_id, last_run_state) = match &policy {
@@ -321,6 +352,13 @@ pub(crate) fn command_show(home: &Path, vault_dir: &Path, json: bool, ndjson: bo
         println!("scope: {}", file.scope);
         println!("include_bots: {}", file.include_bots);
         println!("interval_secs: {}", file.interval_secs);
+        println!("bootstrap: {}", bootstrap_label(file.bootstrap));
+        if !file.provider_intervals.is_empty() {
+            println!("provider_intervals:");
+            for (provider, secs) in &file.provider_intervals {
+                println!("  {provider} {secs}");
+            }
+        }
         println!("providers: {}", file.providers.join(" "));
         println!("explicit_roots:");
         print_path_list(&file.explicit_roots);
@@ -359,6 +397,7 @@ pub(crate) fn command_show(home: &Path, vault_dir: &Path, json: bool, ndjson: bo
 pub(crate) fn command_unenroll(vault_dir: &Path) -> Result<i32> {
     let path = enrollment_path(vault_dir);
     if !path.exists() {
+        let _ = fs::remove_file(attempts_path(vault_dir));
         remove_supervisor_logs(vault_dir);
         return Ok(0);
     }
@@ -373,6 +412,7 @@ pub(crate) fn command_unenroll(vault_dir: &Path) -> Result<i32> {
         release_unit(unit, true)?;
     }
     fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    let _ = fs::remove_file(attempts_path(vault_dir));
     remove_supervisor_logs(vault_dir);
     Ok(0)
 }
@@ -385,6 +425,13 @@ pub(crate) fn command_sync_enrolled(home: &Path, vault_dir: &Path, args: &SyncAr
         return Ok(0);
     };
     validate_enrollment(&file, &home)?;
+    let limited = providers_to_run(&file, vault_dir)?;
+    if let Some(run) = &limited {
+        if run.is_empty() && file.explicit_roots.is_empty() {
+            eprintln!("event=interval_skip");
+            return Ok(0);
+        }
+    }
     let policy = match read_policy(vault_dir, false)? {
         PolicyRead::Locked => {
             eprintln!("event=lock_busy");
@@ -396,13 +443,28 @@ pub(crate) fn command_sync_enrolled(home: &Path, vault_dir: &Path, args: &SyncAr
         providers: file.providers.clone(),
         explicit: file.explicit_roots.clone(),
         exclude: file.exclude_roots.clone(),
+        provider_intervals: file.provider_intervals.clone(),
     };
     let roots = resolve_roots(&home, &prepared, file.include_bots, &policy);
-    let ordered = if args.only_roots.is_empty() {
+    let mut ordered = if args.only_roots.is_empty() {
         ordered_enroll(&roots.enroll)
     } else {
         narrow_enrolled(&roots.enroll, &args.only_roots)?
     };
+    if let Some(run) = &limited {
+        ordered.retain(|root| match file.provider_intervals.get(&root.provider) {
+            Some(_) => run.contains(&root.provider),
+            None => true,
+        });
+        if ordered.is_empty() {
+            eprintln!("event=interval_skip");
+            return Ok(0);
+        }
+        let mut attempted: Vec<String> = ordered.iter().map(|root| root.provider.clone()).collect();
+        attempted.sort();
+        attempted.dedup();
+        record_attempts(vault_dir, &attempted)?;
+    }
     eprint_paths(&ordered);
     let stop = run_enrolled_pass(vault_dir, &ordered, args.batch_size)?;
     Ok(sync_status(stop))
@@ -424,7 +486,27 @@ fn preflight(args: &EnrollArgs, home: &Path) -> Result<Prepared> {
         providers: canonical_provider_set(&args.providers)?,
         explicit: dedupe_paths(explicit),
         exclude: dedupe_paths(exclude),
+        provider_intervals: checked_intervals(&args.provider_intervals)?,
     })
+}
+
+fn checked_intervals(raw: &[String]) -> Result<BTreeMap<String, u64>> {
+    let mut out = BTreeMap::new();
+    for item in raw {
+        let (name, secs) = item
+            .split_once('=')
+            .with_context(|| format!("--provider-interval must be provider=seconds, got {item}"))?;
+        let secs: u64 = secs
+            .trim()
+            .parse()
+            .with_context(|| format!("--provider-interval seconds are not a number: {item}"))?;
+        if secs < 15 {
+            bail!("--provider-interval must be at least 15");
+        }
+        let id = canonical_one(name)?.to_string();
+        out.insert(id, secs);
+    }
+    Ok(out)
 }
 
 /// Missing paths fail before canonicalize. A symlink, a trailing slash, or
@@ -519,6 +601,14 @@ fn validate_enrollment(file: &EnrollmentFile, home: &Path) -> Result<()> {
     for provider in &file.providers {
         if !ENROLLABLE_PROVIDERS.contains(&provider.as_str()) {
             bail!("enrollment provider `{provider}` is outside the enrollable set");
+        }
+    }
+    for (provider, secs) in &file.provider_intervals {
+        if !ENROLLABLE_PROVIDERS.contains(&provider.as_str()) {
+            bail!("enrollment provider `{provider}` is outside the enrollable set");
+        }
+        if *secs < 15 {
+            bail!("enrollment provider interval for {provider} must be at least 15");
         }
     }
     for root in &file.explicit_roots {
@@ -680,6 +770,11 @@ fn run_enrolled_pass(
             never_derived = !vault.has_derivation()?;
             saw_vault = true;
         }
+        eprintln!(
+            "event=root_start provider={} path={}",
+            root.provider,
+            root.path.display()
+        );
         let outcome = ingest_one(&mut vault, &root, batch_size)?;
         any_inserted |= outcome.inserted > 0;
         any_error |= outcome.failed;
@@ -762,14 +857,15 @@ fn ingest_one(vault: &mut Vault, root: &MachineRoot, batch_size: usize) -> Resul
     })
 }
 
+/// The bool is true only for a clean pass. That is the only time bootstrap
+/// becomes `complete`. A failed pass leaves the file at `in_progress`.
 fn commit_status(stop: PassStop) -> (i32, bool) {
     match stop {
         PassStop::LockBusy { any_error: false } => (1, false),
         PassStop::LockBusy { any_error: true } => (2, false),
-        // Exit 2 whether or not a root already failed. The file stays unwritten.
         PassStop::RebuildFailed { any_error } => (rebuild_failed(any_error), false),
         PassStop::Completed { any_error: false } => (0, true),
-        PassStop::Completed { any_error: true } => (2, true),
+        PassStop::Completed { any_error: true } => (2, false),
     }
 }
 
@@ -784,7 +880,7 @@ fn sync_status(stop: PassStop) -> i32 {
 }
 
 fn rebuild_failed(any_error: bool) -> i32 {
-    // Ingest errors do not change this exit. The file stays unwritten.
+    // Ingest errors do not change this exit. Bootstrap stays in progress.
     eprintln!("event=rebuild_failed any_error={any_error}");
     2
 }
@@ -833,6 +929,8 @@ fn new_enrollment(prepared: &Prepared, args: &EnrollArgs) -> EnrollmentFile {
         exclude_roots: prepared.exclude.clone(),
         // Null until the unit is loaded. A failed install must leave this null.
         supervisor: Supervisor(None),
+        bootstrap: Bootstrap::InProgress,
+        provider_intervals: prepared.provider_intervals.clone(),
         // This process, not a `PATH` lookup. The unit execs the same path.
         binary: std::env::current_exe()
             .ok()
@@ -873,10 +971,12 @@ fn emit_preview(
 ) -> Result<()> {
     let (identity, label_provisional) = supervisor_identity_path(vault_dir)?;
     let suffix = label_suffix(&identity)?;
+    let intervals = checked_intervals(&args.provider_intervals)?;
     let view = PreviewView {
         vault: vault_dir,
         include_bots: args.include_bots,
         interval_secs: args.interval_secs,
+        provider_intervals: &intervals,
         label: unit_label(host_supervisor(), &suffix),
         label_provisional,
         vault_will_be_created,
@@ -939,6 +1039,12 @@ fn preview_human(view: &PreviewView<'_>) -> String {
     let _ = writeln!(out, "supervisor: null");
     let _ = writeln!(out, "label: {}", view.label);
     let _ = writeln!(out, "interval_secs: {}", view.interval_secs);
+    if !view.provider_intervals.is_empty() {
+        out.push_str("provider_intervals:\n");
+        for (provider, secs) in view.provider_intervals {
+            let _ = writeln!(out, "  {provider} {secs}");
+        }
+    }
     if view.label_provisional {
         out.push_str("label is provisional\n");
     }
@@ -955,6 +1061,7 @@ fn preview_value(view: &PreviewView<'_>) -> serde_json::Value {
         "vault": view.vault,
         "include_bots": view.include_bots,
         "interval_secs": view.interval_secs,
+        "provider_intervals": view.provider_intervals,
         "label": view.label,
         "label_provisional": view.label_provisional,
         "enroll": view.roots.enroll.iter().map(root_json).collect::<Vec<_>>(),
@@ -1020,6 +1127,78 @@ fn print_path_list(paths: &[PathBuf]) {
 
 fn enrollment_path(vault_dir: &Path) -> PathBuf {
     vault_dir.join("enrollment.json")
+}
+
+fn attempts_path(vault_dir: &Path) -> PathBuf {
+    vault_dir.join("enrollment-attempts.json")
+}
+
+fn bootstrap_label(state: Bootstrap) -> &'static str {
+    match state {
+        Bootstrap::InProgress => "in_progress",
+        Bootstrap::Complete => "complete",
+    }
+}
+
+/// `None` means every resolved root runs. `Some` is the provider set that is
+/// due. An in-progress bootstrap ignores intervals so a killed pass resumes.
+fn providers_to_run(file: &EnrollmentFile, vault_dir: &Path) -> Result<Option<BTreeSet<String>>> {
+    if file.provider_intervals.is_empty() || file.bootstrap == Bootstrap::InProgress {
+        return Ok(None);
+    }
+    let attempts = load_attempts(&attempts_path(vault_dir))?;
+    let now = tv_domain::time::now_utc().timestamp();
+    let mut run = BTreeSet::new();
+    for provider in &file.providers {
+        if let Some(secs) = file.provider_intervals.get(provider) {
+            let previous = attempts.get(provider).copied().unwrap_or(0);
+            if now.saturating_sub(previous) >= *secs as i64 {
+                run.insert(provider.clone());
+            }
+        } else {
+            run.insert(provider.clone());
+        }
+    }
+    Ok(Some(run))
+}
+
+fn load_attempts(path: &Path) -> Result<BTreeMap<String, i64>> {
+    if !path.is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let text = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_slice(&text)
+        .with_context(|| format!("attempt file is corrupt: {}", path.display()))?;
+    let Some(map) = value.as_object() else {
+        bail!("attempt file is corrupt: {}", path.display());
+    };
+    let mut out = BTreeMap::new();
+    for (provider, stamp) in map {
+        if let Some(secs) = stamp.as_i64() {
+            out.insert(provider.clone(), secs);
+        }
+    }
+    Ok(out)
+}
+
+fn record_attempts(vault_dir: &Path, providers: &[String]) -> Result<()> {
+    if providers.is_empty() {
+        return Ok(());
+    }
+    ensure_vault_dir(vault_dir)?;
+    let path = attempts_path(vault_dir);
+    let mut attempts = load_attempts(&path)?;
+    let now = tv_domain::time::now_utc().timestamp();
+    for provider in providers {
+        attempts.insert(provider.clone(), now);
+    }
+    let mut body = serde_json::to_vec_pretty(&attempts)?;
+    body.push(b'\n');
+    let tmp = vault_dir.join("enrollment-attempts.json.tmp");
+    write_owner_file(&tmp, &body)?;
+    fs::rename(&tmp, &path).with_context(|| format!("rename {}", path.display()))?;
+    set_owner_file(&path);
+    Ok(())
 }
 
 fn ensure_vault_dir(vault_dir: &Path) -> Result<()> {
@@ -1813,10 +1992,12 @@ mod tests {
             refused: vec![],
         };
         let vault = PathBuf::from("/tmp/vault");
+        let intervals = std::collections::BTreeMap::new();
         let view = PreviewView {
             vault: &vault,
             include_bots: false,
             interval_secs: 60,
+            provider_intervals: &intervals,
             label: "com.trace-vault.sync.0123abcd".to_string(),
             label_provisional: false,
             vault_will_be_created: false,
@@ -2049,6 +2230,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(value.get("supervisor").is_some());
         assert!(value["supervisor"].is_null());
+        assert_eq!(value["bootstrap"], "complete");
         assert_eq!(value["version"], 1);
         assert_eq!(value["scope"], "desktop");
         #[cfg(unix)]
@@ -2815,5 +2997,133 @@ mod tests {
         fs::write(&unit, b"x").unwrap();
         assert!(missing_unit("Boot-out failed: 3: No such process", &unit));
         assert!(!missing_unit("permission denied", &unit));
+    }
+
+    #[test]
+    fn failed_pass_leaves_bootstrap_in_progress() {
+        let home = tempfile::tempdir().unwrap();
+        let home_canon = home.path().canonicalize().unwrap();
+        let session = home_canon.join(".dsh/sessions/proj/sess");
+        fs::create_dir_all(&session).unwrap();
+        fs::write(session.join("session.jsonl.zstd"), b"not-a-zstd-frame").unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let code = command_enroll(&home_canon, vault.path(), &commit_args(), false, false).unwrap();
+        assert_eq!(code, 2);
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(enrollment_path(vault.path())).unwrap()).unwrap();
+        assert_eq!(value["bootstrap"], "in_progress");
+        assert!(value["supervisor"].is_null());
+    }
+
+    #[test]
+    fn second_commit_keeps_committed_rows() {
+        let home = tempfile::tempdir().unwrap();
+        copy_pi(home.path());
+        let vault = tempfile::tempdir().unwrap();
+        assert_eq!(
+            command_enroll(home.path(), vault.path(), &commit_args(), false, false).unwrap(),
+            0
+        );
+        let opened = Vault::open(vault.path()).unwrap();
+        let raw: i64 = opened
+            .conn()
+            .query_row("SELECT COUNT(*) FROM raw_records", [], |row| row.get(0))
+            .unwrap();
+        let position: String = opened
+            .conn()
+            .query_row("SELECT position FROM source_cursors", [], |row| row.get(0))
+            .unwrap();
+        drop(opened);
+        assert!(raw > 0);
+        assert_eq!(
+            command_enroll(home.path(), vault.path(), &commit_args(), false, false).unwrap(),
+            0
+        );
+        let opened = Vault::open(vault.path()).unwrap();
+        let again: i64 = opened
+            .conn()
+            .query_row("SELECT COUNT(*) FROM raw_records", [], |row| row.get(0))
+            .unwrap();
+        let position_again: String = opened
+            .conn()
+            .query_row("SELECT position FROM source_cursors", [], |row| row.get(0))
+            .unwrap();
+        drop(opened);
+        assert_eq!(again, raw);
+        assert_eq!(position_again, position);
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(enrollment_path(vault.path())).unwrap()).unwrap();
+        assert_eq!(value["bootstrap"], "complete");
+    }
+
+    #[test]
+    fn missing_bootstrap_field_is_complete() {
+        let vault = tempfile::tempdir().unwrap();
+        let path = enrollment_path(vault.path());
+        fs::write(&path, desktop_policy()).unwrap();
+        let loaded = load_enrollment_file(&path).unwrap().unwrap();
+        assert_eq!(loaded.bootstrap, Bootstrap::Complete);
+        assert!(loaded.provider_intervals.is_empty());
+        let on_disk = fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("bootstrap"), "{on_disk}");
+    }
+
+    #[test]
+    fn provider_interval_skip_does_not_open_the_vault() {
+        let home = tempfile::tempdir().unwrap();
+        copy_pi(home.path());
+        let vault = tempfile::tempdir().unwrap();
+        let policy = serde_json::json!({
+            "version": 1,
+            "scope": "desktop",
+            "include_bots": false,
+            "interval_secs": 60,
+            "providers": ["pi"],
+            "explicit_roots": [],
+            "exclude_roots": [],
+            "supervisor": null,
+            "bootstrap": "complete",
+            "provider_intervals": {"pi": 3600},
+        });
+        fs::write(
+            enrollment_path(vault.path()),
+            serde_json::to_vec_pretty(&policy).unwrap(),
+        )
+        .unwrap();
+        let now = tv_domain::time::now_utc().timestamp();
+        fs::write(attempts_path(vault.path()), format!("{{\"pi\":{now}}}\n")).unwrap();
+        let code = command_sync_enrolled(
+            home.path(),
+            vault.path(),
+            &SyncArgs {
+                only_roots: vec![],
+                batch_size: 64,
+            },
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert!(!vault.path().join("vault.sqlite3").exists());
+        assert!(!vault.path().join("vault.lock").exists());
+    }
+
+    #[test]
+    fn provider_interval_below_minimum_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let notes = home.path().join("notes");
+        fs::create_dir(&notes).unwrap();
+        let err = command_enroll(
+            home.path(),
+            &home.path().join("vault"),
+            &EnrollArgs {
+                mode: EnrollMode::Preview,
+                roots: vec![notes],
+                provider_intervals: vec!["pi=10".to_string()],
+                ..EnrollArgs::default()
+            },
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("at least 15"), "{err}");
     }
 }

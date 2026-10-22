@@ -5,6 +5,9 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- `enroll --commit` writes `enrollment.json` with `bootstrap: in_progress` before the first pass and installs the supervisor first, so a killed pass can resume through `sync --enrolled`. `bootstrap` becomes `complete` only after a pass exits 0. A file that omits the field is complete. A second commit of the same roots continues from the cursors.
+- An unchanged SQLite source is not snapshotted again after a clean pass stored `#sq:1` and the file fingerprint, including the `-wal` sidecar, still matches. A cursor that is not settled, a WAL change, and `--force-rescan` still snapshot. The skip does not open the live database.
+- A committed batch updates the status count cache inside the same transaction. An interrupted pass no longer drops that cache and forces eight `COUNT(*)` scans. `status` also reports each provider's newest cursor time. `TRACE_VAULT_STATUS_EXACT=1` still recounts.
 - Discovery keeps Grok, Prime, and Pi Durable when their store path ends in `/sessions`. A dsh bot home is still a dsh tree on a dsh pass. A pass that skips every file it sees exits 2 and records included, skipped, and rejected counts. A provider directory with no files still exits 0.
 - dsh message text is read from `data.message.content`.
 - A Goose session stores its name as the native id. A later message does not replace that name with the sqlite id.
@@ -22,6 +25,8 @@ All notable changes to this project are documented in this file.
 - `HARNESS_RELAY_BOTS_DIR`, a leading `~/` on `assistant_root`, and `HERMES_HOME` are honored when set. An OpenClaw refresh root keeps the `openclaw` provider even when the path does not contain that word.
 
 ### Added
+- `enroll --provider-interval provider=seconds` (repeatable, minimum 15). The launchd or systemd unit still uses `--interval-secs`. `sync --enrolled` skips a listed provider until its own interval has elapsed, without opening the vault for that skip. An in-progress bootstrap ignores the map so a killed pass still resumes.
+- CI and the release-candidate workflow set a concurrency group. A newer pull request run cancels the older one. A push to `master` and a release-candidate run are not cancelled.
 - `claude` is an alias of `claude-code` at the registry and on
   `context-pack --native-session`. `claude:latest` reads sessions stored as
   `claude-code`. The manifest still has one Claude Code row. `opencode2`

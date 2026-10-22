@@ -130,8 +130,14 @@ enum Command {
         #[arg(long = "exclude-root")]
         exclude_roots: Vec<PathBuf>,
         /// Supervisor interval in seconds. Default 60. Minimum 15.
+        /// This is the launchd or systemd period. It is not per provider.
         #[arg(long, default_value_t = 60)]
         interval_secs: u64,
+        /// Extra interval for one provider, as `provider=seconds`. Repeatable.
+        /// Minimum 15. `sync --enrolled` skips that provider until the interval
+        /// has elapsed. The unit still fires at `--interval-secs`.
+        #[arg(long = "provider-interval")]
+        provider_intervals: Vec<String>,
         /// Do not install a supervisor.
         #[arg(long)]
         no_supervisor: bool,
@@ -667,6 +673,12 @@ fn run() -> Result<i32> {
                         status.last_run_state.as_deref().unwrap_or("")
                     );
                 }
+                if !status.provider_watermarks.is_empty() {
+                    println!("provider_watermarks:");
+                    for (provider, at) in &status.provider_watermarks {
+                        println!("  {provider} {at}");
+                    }
+                }
             })?;
             Ok(0)
         }
@@ -818,6 +830,7 @@ fn run() -> Result<i32> {
             roots,
             exclude_roots,
             interval_secs,
+            provider_intervals,
             no_supervisor,
         } => {
             let home = enroll::current_home()?;
@@ -837,6 +850,7 @@ fn run() -> Result<i32> {
                     exclude_roots,
                     interval_secs,
                     batch_size: 64,
+                    provider_intervals,
                 },
                 json,
                 ndjson,

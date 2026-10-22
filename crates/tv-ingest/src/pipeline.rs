@@ -4,7 +4,7 @@ use crate::jsonl::{file_fingerprint, JsonlReader};
 use crate::sqlite_snap::{
     cleanup_snapshot, compose_content_fingerprint, compose_fp_full, extract_tag,
     hwm_sample_mutated, scavenge_stale_snapshots, snapshot_sqlite, split_content_fingerprint,
-    sqlite_hwm_content_parts, sqlite_observation_manifest,
+    sqlite_hwm_content_parts, sqlite_observation_manifest, sqlite_store_fingerprint,
 };
 use tv_adapters::{registry, AdapterContext, JsonlLine};
 use tv_domain::raw::ParseState;
@@ -152,6 +152,15 @@ fn sqlite_reset_position(cursor: &SourceCursor) -> String {
     }
 }
 
+/// File identity used for append-vs-rewrite. The `|wal:…` suffix is not part
+/// of that decision: a WAL-only change must keep the cursor and still be read.
+fn file_identity(file_part: &str) -> &str {
+    file_part
+        .split_once('|')
+        .map(|(main, _)| main)
+        .unwrap_or(file_part)
+}
+
 pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, String> {
     // Stable install UUID (independent of root set / order).
     let install_uuid = vault.ensure_install_uuid().map_err(|e| e.to_string())?;
@@ -282,9 +291,18 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         let mut jsonl_fp_unchanged = false;
         let mut source_reset = false;
         if matches!(src.kind, SourceKind::JsonlFile | SourceKind::SqliteDb) {
-            match file_fingerprint(&src.path) {
+            let fingerprinted = if matches!(src.kind, SourceKind::SqliteDb) {
+                sqlite_store_fingerprint(&src.path).map_err(|err| err.to_string())
+            } else {
+                file_fingerprint(&src.path).map_err(|err| err.to_string())
+            };
+            match fingerprinted {
                 Ok(file_fp) => {
                     let (prev_file, _) = split_content_fingerprint(&prev_fp_full);
+                    // WAL growth is not a main-file rewrite. Reset only when
+                    // the main identity changed in a non-append way.
+                    let prev_ident = file_identity(prev_file);
+                    let new_ident = file_identity(&file_fp);
                     let mut reset = false;
                     let zstd_cursor = SourceCursor {
                         position: "0".into(),
@@ -298,11 +316,11 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                     } else {
                         &cursor
                     };
-                    if !prev_file.is_empty()
-                        && prev_file != file_fp
+                    if !prev_ident.is_empty()
+                        && prev_ident != new_ident
                         && !fingerprint_continuity(
-                            prev_file,
-                            &file_fp,
+                            prev_ident,
+                            new_ident,
                             &src.kind,
                             continuity_cursor,
                         )
@@ -319,7 +337,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                     // identical fingerprint (size/mtime/dev/ino/head/tail) cannot
                     // hide a consumed-prefix rewrite, and skipping it keeps a
                     // no-op refresh cheap on large histories.
-                    let file_changed = prev_file.is_empty() || prev_file != file_fp;
+                    let file_changed = prev_ident.is_empty() || prev_ident != new_ident;
                     if !reset && matches!(src.kind, SourceKind::JsonlFile) {
                         if let Some(prev_cb) = extract_tag(&prev_fp_full, "cb") {
                             let pos: u64 = cursor.position.parse().unwrap_or(0);
@@ -342,7 +360,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                         }
                     }
                     source_reset = reset;
-                    jsonl_fp_unchanged = !prev_file.is_empty() && prev_file == file_fp;
+                    jsonl_fp_unchanged = !prev_ident.is_empty() && prev_ident == new_ident;
                     if reset {
                         let reset_pos = if matches!(src.kind, SourceKind::SqliteDb) {
                             sqlite_reset_position(&cursor)
@@ -365,6 +383,24 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                     continue;
                 }
             }
+        }
+
+        // Skip the snapshot only after a clean source wrote `#sq:1` and the
+        // stored file part, including the WAL sidecar, still matches. A
+        // composite HWM is not terminal, so the cursor position is not a
+        // "done" signal. A kill mid-batch never writes the tag.
+        let sqlite_settled_skip = matches!(src.kind, SourceKind::SqliteDb)
+            && !cfg.force_rescan
+            && !source_reset
+            && file_fp_opt.as_ref().is_some_and(|file_fp| {
+                let (prev_file, _) = split_content_fingerprint(&prev_fp_full);
+                !prev_file.is_empty()
+                    && prev_file == file_fp
+                    && extract_tag(&prev_fp_full, "sq").as_deref() == Some("1")
+            });
+        if sqlite_settled_skip {
+            sources_processed += 1;
+            continue;
         }
 
         // Snapshot first, then sample HWM content exclusively from the snapshot.
@@ -657,7 +693,12 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 let sk = format!("{}:{}", src.id, src.path.display());
                 let sess =
                     tv_adapters::providers::common::recall_file_session(&sk).unwrap_or_default();
-                let composed = compose_fp_full(&file_fp, &row_parts, &cb, &sess);
+                let mut composed = compose_fp_full(&file_fp, &row_parts, &cb, &sess);
+                // Settled only after this clean source. The tag is absent when
+                // the process dies inside the read loop.
+                if matches!(src.kind, SourceKind::SqliteDb) {
+                    composed.push_str("#sq:1");
+                }
                 if cursor.content_fingerprint.as_deref() != Some(composed.as_str()) {
                     let mut after = cursor.clone();
                     after.content_fingerprint = Some(composed);
@@ -800,4 +841,121 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         discoveries,
         errors,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sqlite_snap::{reset_snapshot_calls, snapshot_calls};
+    use rusqlite::Connection;
+
+    fn events_db(dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join("events.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events (id TEXT, type TEXT, payload TEXT);
+             INSERT INTO events (id, type, payload) VALUES ('1','event','{\"n\":1}');",
+        )
+        .unwrap();
+        drop(conn);
+        path
+    }
+
+    fn ingest_dir(vault: &mut Vault, dir: &std::path::Path, force_rescan: bool) -> IngestOutcome {
+        let cfg = IngestConfig {
+            roots: vec![dir.to_path_buf()],
+            force_rescan,
+            ..IngestConfig::default()
+        };
+        ingest(vault, &cfg).unwrap()
+    }
+
+    fn cursor_fp(vault: &Vault) -> (String, String) {
+        vault
+            .conn()
+            .query_row(
+                "SELECT position, content_fingerprint FROM source_cursors",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn unchanged_sqlite_skips_snapshot_until_wal_or_unset_tag() {
+        let store = tempfile::tempdir().unwrap();
+        let db = events_db(store.path());
+        let vault_dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::init(vault_dir.path()).unwrap();
+        reset_snapshot_calls();
+
+        let first = ingest_dir(&mut vault, store.path(), false);
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert!(first.stats.inserted > 0, "first pass inserted nothing");
+        assert_eq!(first.sources_processed, 1);
+        assert_eq!(snapshot_calls(), 1);
+        let (position, fp) = cursor_fp(&vault);
+        assert!(!position.starts_with("done"), "{position}");
+        assert!(fp.contains("|wal:0"), "{fp}");
+        assert!(fp.contains("#sq:1"), "{fp}");
+
+        let second = ingest_dir(&mut vault, store.path(), false);
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert_eq!(second.stats.inserted, 0);
+        assert_eq!(second.sources_processed, 1);
+        assert_eq!(
+            snapshot_calls(),
+            1,
+            "settled unchanged source opened sqlite"
+        );
+
+        vault
+            .conn()
+            .execute(
+                "UPDATE source_cursors SET content_fingerprint = replace(content_fingerprint, '#sq:1', '')",
+                [],
+            )
+            .unwrap();
+        let partial = ingest_dir(&mut vault, store.path(), false);
+        assert!(partial.errors.is_empty(), "{:?}", partial.errors);
+        assert_eq!(
+            snapshot_calls(),
+            2,
+            "a cursor without the settled tag must re-snapshot"
+        );
+        let (_, restored) = cursor_fp(&vault);
+        assert!(restored.contains("#sq:1"), "{restored}");
+
+        let again = ingest_dir(&mut vault, store.path(), false);
+        assert_eq!(again.stats.inserted, 0);
+        assert_eq!(snapshot_calls(), 2);
+
+        let conn = Connection::open(&db).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute(
+            "INSERT INTO events (id, type, payload) VALUES ('2','event','{\"n\":2}')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let grown = ingest_dir(&mut vault, store.path(), false);
+        assert!(grown.errors.is_empty(), "{:?}", grown.errors);
+        assert!(
+            grown.stats.inserted >= 1,
+            "WAL or checkpoint row was dropped"
+        );
+        assert!(
+            snapshot_calls() > 2,
+            "changed sqlite sidecar or main file was skipped"
+        );
+        let after_grow = snapshot_calls();
+
+        let settled = ingest_dir(&mut vault, store.path(), false);
+        assert_eq!(settled.stats.inserted, 0);
+        assert_eq!(snapshot_calls(), after_grow);
+
+        let forced = ingest_dir(&mut vault, store.path(), true);
+        assert!(forced.errors.is_empty(), "{:?}", forced.errors);
+        assert!(snapshot_calls() > after_grow, "force_rescan must snapshot");
+    }
 }

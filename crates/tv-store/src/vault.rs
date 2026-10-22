@@ -2,6 +2,7 @@ use crate::blob::BlobStore;
 use crate::migrate::{migrate, MigrateError};
 use crate::verify::{self, VerifyReport};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tv_domain::canonical::CanonicalEmission;
@@ -51,6 +52,55 @@ pub struct VaultStatus {
     pub quarantine: i64,
     pub last_run_id: Option<String>,
     pub last_run_state: Option<String>,
+    /// Newest committed cursor time per provider. O(sources), not a table scan.
+    /// Empty when no cursor has been committed. Absent from older JSON.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_watermarks: BTreeMap<String, String>,
+}
+
+/// Add this batch's inserts to the meta count cache. Missing keys are seeded
+/// from zero plus the delta. This does not scan the evidence tables.
+fn meta_i64(tx: &Connection, key: &str) -> Result<Option<i64>, StoreError> {
+    let value: Option<String> = tx
+        .query_row("SELECT value FROM meta WHERE key=?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(value.and_then(|text| text.parse().ok()))
+}
+
+fn put_meta_i64(tx: &Connection, key: &str, value: i64) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+        params![key, value.to_string()],
+    )?;
+    Ok(())
+}
+
+fn add_meta_i64(tx: &Connection, key: &str, delta: i64) -> Result<(), StoreError> {
+    let next = meta_i64(tx, key)?.unwrap_or(0).saturating_add(delta);
+    put_meta_i64(tx, key, next)
+}
+
+fn bump_status_cache(tx: &Connection, inserted: u64, quarantined: u64) -> Result<(), StoreError> {
+    add_meta_i64(tx, "stats.raw_records", inserted as i64)?;
+    add_meta_i64(tx, "stats.quarantine", quarantined as i64)?;
+    for key in [
+        "stats.sources",
+        "stats.installations",
+        "stats.sessions",
+        "stats.events",
+        "stats.blobs",
+    ] {
+        if meta_i64(tx, key)?.is_none() {
+            put_meta_i64(tx, key, 0)?;
+        }
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES ('stats.updated_at', ?1)",
+        params![now_utc().to_rfc3339()],
+    )?;
+    Ok(())
 }
 
 fn acquire_lock(root: &Path) -> Result<fs::File, StoreError> {
@@ -163,6 +213,7 @@ impl Vault {
             quarantine: count("quarantine")?,
             last_run_id: last.as_ref().map(|x| x.0.clone()),
             last_run_state: last.map(|x| x.1),
+            provider_watermarks: self.provider_watermarks()?,
         })
     }
 
@@ -201,7 +252,27 @@ impl Vault {
             quarantine: get("stats.quarantine")?.unwrap_or(0),
             last_run_id: last.as_ref().map(|x| x.0.clone()),
             last_run_state: last.map(|x| x.1),
+            provider_watermarks: self.provider_watermarks()?,
         }))
+    }
+
+    /// Latest `source_cursors.updated_at` per provider. One row per source.
+    fn provider_watermarks(&self) -> Result<BTreeMap<String, String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT o.provider, MAX(c.updated_at)
+             FROM source_cursors c
+             JOIN source_objects o ON o.id = c.source_id
+             GROUP BY o.provider",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (provider, at) = row?;
+            out.insert(provider, at);
+        }
+        Ok(out)
     }
 
     fn write_status_meta_cache(&self, st: &VaultStatus) -> Result<(), StoreError> {
@@ -233,7 +304,10 @@ impl Vault {
         Ok(st)
     }
 
-    /// Drop cached counts so the next `status()` recounts (after batch writes).
+    /// Drop cached counts so the next `status()` recounts.
+    ///
+    /// Not used after a normal batch. Redaction shrinks the graph in ways a
+    /// batch delta cannot express, so that path still recounts once.
     pub(crate) fn invalidate_status_meta_cache(&self) {
         let _ = self
             .conn
@@ -999,9 +1073,10 @@ impl Vault {
             ],
         )?;
 
+        // Keep an O(1) cache inside the same transaction. A kill after commit
+        // still has these keys, so the next status() does not COUNT(*).
+        bump_status_cache(&tx, stats.inserted, stats.quarantined)?;
         tx.commit()?;
-        // Batch writes change entity counts; invalidate so status() is not stale.
-        self.invalidate_status_meta_cache();
 
         // Ensure a minimal observation manifest exists whenever the cursor leaves
         // start (audit re-P0-10). Pipeline replaces with a full native-derived
@@ -1366,8 +1441,22 @@ mod tests {
             .unwrap();
         assert_eq!(s2.previously_seen, 1);
         assert_eq!(s2.inserted, 0);
+        let cached: String = v
+            .conn()
+            .query_row(
+                "SELECT value FROM meta WHERE key='stats.raw_records'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cached, "1", "batch commit must leave the count cache");
         let st = v.status().unwrap();
         assert_eq!(st.raw_records, 1);
+        assert_eq!(
+            st.sources, 0,
+            "a batch delta must not COUNT(*) to fill sources"
+        );
+        assert!(st.provider_watermarks.contains_key("reference"));
     }
 
     #[test]

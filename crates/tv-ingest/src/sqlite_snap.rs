@@ -4,6 +4,12 @@ use std::path::{Path, PathBuf};
 use tv_domain::hash::ContentHash;
 use uuid::Uuid;
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(test)]
+static SNAPSHOT_CALLS: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
     #[error("io: {0}")]
@@ -18,6 +24,8 @@ pub enum SnapshotError {
 /// Callers must [`cleanup_snapshot`] when finished so temporary files do not
 /// accumulate under the vault (audit re-P0 privacy/lifecycle).
 pub fn snapshot_sqlite(source: &Path, dest_dir: &Path) -> Result<PathBuf, SnapshotError> {
+    #[cfg(test)]
+    SNAPSHOT_CALLS.fetch_add(1, Ordering::Relaxed);
     fs::create_dir_all(dest_dir)?;
     let dest = dest_dir.join(format!("snap-{}.sqlite3", Uuid::new_v4()));
 
@@ -79,6 +87,46 @@ fn hwm_key_to_table(key: &str) -> Option<&'static str> {
         // Unknown cursor keys (e.g. non-table markers) map to no physical table.
         _ => None,
     }
+}
+
+/// How many times [`snapshot_sqlite`] has been entered in this process.
+#[cfg(test)]
+pub fn snapshot_calls() -> u64 {
+    SNAPSHOT_CALLS.load(Ordering::Relaxed)
+}
+
+/// Reset the [`snapshot_sqlite`] counter. Tests that share a process must
+/// call this before they assert a count.
+#[cfg(test)]
+pub fn reset_snapshot_calls() {
+    SNAPSHOT_CALLS.store(0, Ordering::Relaxed);
+}
+
+/// Live SQLite identity, including the `-wal` sidecar.
+///
+/// The main-file fingerprint is the JSONL v2 form. `|wal:0` means the sidecar
+/// is absent or empty: opening a WAL database creates a zero-length `-wal`
+/// that holds no frames. A sidecar with bytes is `|wal:{size}:{mtime_ns}`.
+/// Comparing the main file alone would treat WAL-only history as unchanged.
+pub fn sqlite_store_fingerprint(path: &Path) -> Result<String, SnapshotError> {
+    let main = crate::jsonl::file_fingerprint(path)
+        .map_err(|err| SnapshotError::Io(std::io::Error::other(err.to_string())))?;
+    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    let wal_part = match fs::metadata(&wal) {
+        Ok(meta) if meta.len() == 0 => "wal:0".to_string(),
+        Ok(meta) => {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            format!("wal:{}:{mtime_ns}", meta.len())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => "wal:0".to_string(),
+        Err(err) => return Err(err.into()),
+    };
+    Ok(format!("{main}|{wal_part}"))
 }
 
 /// Compose file fingerprint + optional row-content sample for cursor storage.
