@@ -71,8 +71,11 @@ every enrolled harness. `--refresh-root`, when non-empty, stays a short-circuit
 and is the entire set. Ingest stays explicit.
 
 - `context-pack --refresh` ingests the **origin providers'** default stores (plus
-  anything the vault already tracks) immediately before building. A non-empty
-  `--refresh-root` replaces that set. Handing off a
+  anything the vault already tracks) immediately before building. Each origin
+  is forced only onto that provider's own stores, so an absolute OpenClaw
+  `state_dir` stays `openclaw`. Roots the vault already tracks are ingested
+  without forcing a provider. A non-empty `--refresh-root` replaces that set
+  and is not forced. Handing off a
   `pi` origin ingests `~/.pi` when that directory exists, and also every root
   this vault already tracks. It does not discover an unrelated home. An `opencode` origin also includes each
   harness-relay bot OpenCode directory named by `assistant_root` in

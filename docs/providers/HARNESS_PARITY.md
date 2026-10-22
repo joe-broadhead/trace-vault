@@ -31,8 +31,8 @@ live dogfood.
 | `grok` | `grok` | GA | `~/.grok/sessions` | Events and chat history. Paired tools on `call_id` or `tool_call_id`. No subagent link. Usage tick scale is provisional. Parser 0.2.1. |
 | `opencode` | `opencode` | GA | Desktop store, plus each harness-relay bot store below | v1 `session` / `message` / `part` / `event` when those tables exist, and v2 `session_v2` / `session_message`. Parts are events. No paired tool row. `parent_id` and `session_v2.parent_id` are the session parent. `fork_session_id` is not. Parser 0.2.1. |
 | `opencode2` | `opencode` | GA | Same as `opencode` | harness-relay still maps this removed selector onto `opencode`. The store family is the same. |
-| `hermes` | `hermes` | Supported | `~/.hermes` | Sessions and messages only. `parent_session_id` is the session parent. REAL clocks become RFC3339 when they are unix seconds or milliseconds. Tool fields stay on the message payload. FTS is never ingested. Parser 0.2.1. |
-| `openclaw` | `openclaw` | Supported | `~/.openclaw` | SQLite and JSONL on the fixture contract. A `subagent_runs` row is its own session: the run id is the native id and `parent_session_id` points at the parent. No paired tool row. No session store was present to check on 2026-10-20. Parser 0.2.0. |
+| `hermes` | `hermes` | Supported | `~/.hermes`, plus `HERMES_HOME` when that directory is not the home directory or `/` | Sessions and messages only. `parent_session_id` is the session parent. REAL clocks become RFC3339 when they are unix seconds or milliseconds. Tool fields stay on the message payload. FTS is never ingested. Parser 0.2.1. A file named `state.db` is hermes. |
+| `openclaw` | `openclaw` | Supported | `~/.openclaw`, each bot `<assistant_root>/.openclaw`, and an absolute `[openclaw] state_dir` | SQLite and JSONL on the fixture contract. A `subagent_runs` row is its own session: the run id is the native id and `parent_session_id` points at the parent. No paired tool row. No session store was present to check on 2026-10-20. Parser 0.2.0. |
 | `prime` | `prime` | Supported | `~/.prime/agent/sessions`, `~/.prime/agent/sessions-archive` | JSONL. The session id is the `session` line, otherwise the file stem. That line is the session metadata. `parentId` is the previous event. Tool status is `message.details.status`. `rlmDepth` is not a child session. Parser 0.2.1. |
 | `goose` | `goose` | Supported | `~/.local/share/goose/sessions` | `sessions` and `messages` only. Tool name is `toolCall.value.name`. Status is `toolResult.status`. Unix-second clocks. Recipe and extension columns are not read. `session_type` stays on the session. A `sub_agent` row has no parent link. Parser 0.2.1. |
 | `pi-durable` | `pi-durable` | Supported | `~/.harness-relay/pi-durable/sessions` when present, plus each bot directory below | Separate from `pi`. Numeric ids. The root native id is the source file stem. A child keeps its decimal id and points at `parent.conversationId`. `owner` is not a subagent. Parser 0.2.1. |
@@ -142,7 +142,7 @@ harness-relay writes Pi Durable sessions under the turn work directory at
 directory exists, and `<home>/sessions` when a bot profile sets `[dsh] home`
 and that directory exists. A walked root whose path ends in `/sessions` is a
 dsh tree even when it is not under a directory named `.dsh`. Only the `[dsh]`
-table is read. Comments are ignored. A tilde is not expanded. This scan does
+table is read. Comments are ignored. A leading `~/` expands to the home directory. `~user` is not expanded. This scan does
 not use `assistant_root`.
 
 ## Capability flags

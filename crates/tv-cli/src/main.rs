@@ -320,6 +320,27 @@ fn native_session_parts(raw: &str) -> anyhow::Result<(&str, &str)> {
     Ok((tv_adapters::registry::canonical_provider(provider), native))
 }
 
+/// Distinct canonical providers named by `--native-session`.
+///
+/// A selector that does not parse is skipped here. Pack build reports it.
+fn origin_providers(native_sessions: &[String]) -> Vec<String> {
+    let mut origins = Vec::new();
+    for raw in native_sessions {
+        if let Ok((provider, _)) = native_session_parts(raw) {
+            if !origins.iter().any(|have| have == provider) {
+                origins.push(provider.to_string());
+            }
+        }
+    }
+    origins
+}
+
+fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+}
+
 /// Human-readable rendering of a Context Pack (for operator inspection; not a
 /// wire format and not consumed by harness-relay).
 fn render_pack_markdown(pack: &ContextPack) -> String {
@@ -490,6 +511,9 @@ fn run_ingest(
                 out.stats.quarantined,
                 out.stats.failed
             );
+        }
+        for e in &out.errors {
+            eprintln!("warn: {e}");
         }
     } else {
         let payload = serde_json::json!({
@@ -755,7 +779,7 @@ fn run() -> Result<i32> {
                     .collect::<String>()
             );
             loop {
-                let _ = run_ingest(
+                let (code, _) = run_ingest(
                     &root,
                     roots.clone(),
                     provider.clone(),
@@ -768,7 +792,7 @@ fn run() -> Result<i32> {
                     },
                 )?;
                 if once {
-                    return Ok(0);
+                    return Ok(code);
                 }
                 std::thread::sleep(std::time::Duration::from_secs(interval_secs));
             }
@@ -955,8 +979,13 @@ fn run() -> Result<i32> {
             print_out(json, ndjson, &rows, || {
                 for s in &rows {
                     println!(
-                        "{} provider={} events={} turns={} native={:?}",
-                        s.id, s.provider, s.event_count, s.turn_count, s.native_session_id
+                        "{} provider={} events={} turns={} native={:?} source={}",
+                        s.id,
+                        s.provider,
+                        s.event_count,
+                        s.turn_count,
+                        s.native_session_id,
+                        s.source_path.as_deref().unwrap_or("-")
                     );
                 }
             })?;
@@ -1101,44 +1130,72 @@ fn run() -> Result<i32> {
             refresh_roots,
         } => {
             if refresh {
-                let rr = if !refresh_roots.is_empty() {
-                    refresh_roots
+                // Ingest only: a Context Pack reads canonical events, so it
+                // does not need the global derived rebuild (which scans
+                // every event — seconds to minutes on a large vault). Derived
+                // projections are refreshed by `sync`/`watch`/`rebuild`.
+                let quiet = RunIngestOpts {
+                    quiet: true,
+                    ..Default::default()
+                };
+                if !refresh_roots.is_empty() {
+                    // `--refresh-root` is the entire set. The origin provider
+                    // is not forced onto it: the operator named these paths.
+                    let _ = run_ingest(&root, refresh_roots, Vec::new(), 64, quiet)?;
                 } else {
-                    // Refresh only the origin providers' stores (plus whatever
-                    // this vault already tracks) — never an unrelated tree.
-                    let mut origins = Vec::new();
-                    for raw in &native_sessions {
-                        if let Ok((provider, _)) = native_session_parts(raw) {
-                            origins.push(provider);
-                        }
-                    }
                     // Drop the vault before ingest so this pass does not hold
                     // vault.lock across the refresh.
                     let known = {
                         let vv = open_or_init(&root)?;
                         vv.known_roots()?
                     };
-                    // Same HOME/USERPROFILE lookup as `provider_roots`.
-                    match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-                        Some(home) => tv_ingest::refresh_roots(Path::new(&home), &origins, &known),
-                        None => known,
+                    // Force each origin only onto that provider's own stores.
+                    // An absolute OpenClaw `state_dir` does not contain the
+                    // word "openclaw", so a union with an empty provider list
+                    // would classify it as reference. Tracked roots stay
+                    // unforced.
+                    let mut covered = Vec::new();
+                    if let Some(home) = home_dir() {
+                        for provider in origin_providers(&native_sessions) {
+                            let fresh: Vec<PathBuf> =
+                                tv_ingest::refresh_roots(&home, &[provider.as_str()], &[])
+                                    .into_iter()
+                                    .filter(|path| {
+                                        !covered.iter().any(|have: &PathBuf| have == path)
+                                    })
+                                    .collect();
+                            if fresh.is_empty() {
+                                continue;
+                            }
+                            covered.extend(fresh.iter().cloned());
+                            let _ = run_ingest(
+                                &root,
+                                fresh,
+                                vec![provider],
+                                64,
+                                RunIngestOpts {
+                                    quiet: true,
+                                    ..Default::default()
+                                },
+                            )?;
+                        }
                     }
-                };
-                if !rr.is_empty() {
-                    // Ingest only: a Context Pack reads canonical events, so it
-                    // does not need the global derived rebuild (which scans
-                    // every event — seconds to minutes on a large vault). Derived
-                    // projections are refreshed by `sync`/`watch`/`rebuild`.
-                    let _ = run_ingest(
-                        &root,
-                        rr,
-                        Vec::new(),
-                        64,
-                        RunIngestOpts {
-                            quiet: true,
-                            ..Default::default()
-                        },
-                    )?;
+                    let rest: Vec<PathBuf> = known
+                        .into_iter()
+                        .filter(|path| path.exists() && !covered.iter().any(|have| have == path))
+                        .collect();
+                    if !rest.is_empty() {
+                        let _ = run_ingest(
+                            &root,
+                            rest,
+                            Vec::new(),
+                            64,
+                            RunIngestOpts {
+                                quiet: true,
+                                ..Default::default()
+                            },
+                        )?;
+                    }
                 }
             }
             let v = Vault::open(&root)?;

@@ -407,6 +407,7 @@ pub fn extract_event_text(payload: &Value) -> Option<String> {
         payload.get("text"),
         payload.get("content"),
         payload.get("message").and_then(|m| m.get("content")),
+        payload.pointer("/data/message/content"),
         payload.get("payload").and_then(|p| p.get("text")),
         payload.get("payload").and_then(|p| p.get("content")),
     ] {
@@ -594,6 +595,10 @@ mod tests {
         assert_eq!(
             extract_event_text(&json!({"text": "grok"})),
             Some("grok".into())
+        );
+        assert_eq!(
+            extract_event_text(&json!({"data": {"message": {"role": "user", "content": "dsh"}}})),
+            Some("dsh".into())
         );
         assert_eq!(extract_event_text(&json!({"nope": 1})), None);
     }

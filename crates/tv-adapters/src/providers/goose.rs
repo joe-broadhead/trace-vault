@@ -114,11 +114,20 @@ impl Adapter for GooseAdapter {
                     self.parser_version(),
                 );
                 let sid = session_id(&ctx.installation_id, "goose", &id);
+                // harness-relay resumes `goose run --name=<stored>`. The
+                // stream has no session id, so the stored name is the native id.
+                // A later message must not overwrite it with the sqlite id.
+                let native = name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| id.clone());
                 let mut batch = vec![emit_session(
                     &raw_id,
                     "goose",
                     &sid,
-                    Some(id),
+                    Some(native),
                     None,
                     payload.clone(),
                 )];
@@ -190,7 +199,7 @@ impl Adapter for GooseAdapter {
                     let sid = session_id(&ctx.installation_id, "goose", &sess);
                     let eid = event_id(&sid, &["msg", &id.to_string()]);
                     let mut batch = vec![
-                        emit_session(&raw_id, "goose", &sid, Some(sess), None, json!({})),
+                        emit_session(&raw_id, "goose", &sid, None, None, json!({})),
                         emit_event(
                             &raw_id,
                             &eid,
