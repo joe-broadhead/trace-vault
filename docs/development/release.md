@@ -57,7 +57,8 @@ SOAK_CYCLES=10 ./scripts/release-candidate.sh
 
 ## After GO (public)
 
-Once Joseph authorizes go-public, the same tag flow is used. The `docs.yml`
-workflow deploys the MkDocs site when the repository becomes public (its
-`public:` trigger) and the Pages URL becomes live. Until then the site is
-built in CI but not published.
+Once Joseph authorizes go-public, the same tag flow is used. `docs.yml`
+already deploys the MkDocs site on every push to `master`, and the
+`public:` trigger deploys once more if the repository is made public.
+Private dogfood counts are not in that site. The repository stays private
+until that separate go.

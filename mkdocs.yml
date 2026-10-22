@@ -6,6 +6,13 @@ repo_name: joe-broadhead/trace-vault
 edit_uri: edit/master/docs/
 strict: true
 
+# Private dogfood counts and the ship-track status page stay in the
+# repository. They are not part of the published site.
+exclude_docs: |
+  release/DOGFOOD_PRIVATE.md
+  release/STATUS.md
+  release/private-dogfood-report.json
+
 theme:
   name: material
   palette:
@@ -129,13 +136,11 @@ nav:
       - Security: security/SECURITY.md
       - Threat model: security/THREAT_MODEL.md
   - Release:
-      - Status: release/STATUS.md
       - RC gate: release/RC_GATE.md
       - RC gate result: release/RC_GATE_RESULT.md
       - Platform matrix: release/PLATFORM_MATRIX.md
       - Soak: release/SOAK.md
       - Soak progress: release/SOAK_PROGRESS.md
-      - Dogfood: release/DOGFOOD_PRIVATE.md
       - Integrity residuals: release/V1_INTEGRITY_RESIDUALS.md
       - Sole-archive decision: release/V1_SOLE_ARCHIVE_DECISION.md
       - Joseph GO: release/V1_JOSEPH_GO.md

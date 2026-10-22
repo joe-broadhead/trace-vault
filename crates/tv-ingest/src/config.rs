@@ -192,13 +192,14 @@ fn provider_roots_in(home: &Path, provider: &str) -> Vec<PathBuf> {
 fn bot_extra_dirs(home: &Path, assistants: &[PathBuf], provider: &str) -> Vec<PathBuf> {
     match provider_alias(provider) {
         "opencode" => dirs_under(
+            home,
             assistants,
             &[".home/.local/share/opencode", ".local/share/opencode"],
         ),
-        "pi-durable" => dirs_under(assistants, &[".harness-relay/pi-durable/sessions"]),
+        "pi-durable" => dirs_under(home, assistants, &[".harness-relay/pi-durable/sessions"]),
         "dsh" => dsh_session_roots(home),
         "openclaw" => {
-            let mut roots = dirs_under(assistants, &[".openclaw"]);
+            let mut roots = dirs_under(home, assistants, &[".openclaw"]);
             push_new(&mut roots, openclaw_state_dirs(home));
             roots
         }
@@ -364,12 +365,14 @@ fn push_new(roots: &mut Vec<PathBuf>, extra: Vec<PathBuf>) {
 }
 
 /// Existing directories `base/rel` for each assistant root.
-fn dirs_under(bases: &[PathBuf], rels: &[&str]) -> Vec<PathBuf> {
+/// The walk check is against the user home, not the assistant root:
+/// a store that canonicalizes to `$HOME` or `/` is not a root.
+fn dirs_under(home: &Path, bases: &[PathBuf], rels: &[&str]) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for base in bases {
         for rel in rels {
             let candidate = base.join(rel);
-            if accept_walk_root(&candidate, base) && !roots.contains(&candidate) {
+            if accept_walk_root(&candidate, home) && !roots.contains(&candidate) {
                 roots.push(candidate);
             }
         }
@@ -498,8 +501,8 @@ pub struct MachineRoots {
 /// Stat the fixed conventional table under `home`, union `known` paths that
 /// still exist, and refuse excluded roots.
 ///
-/// Stats only. Does not canonicalize. A missing explicit path is
-/// [`MachineRoots::skipped_missing`].
+/// A conventional directory that canonicalizes to `$HOME` or `/` is
+/// refused. A missing explicit path is [`MachineRoots::skipped_missing`].
 pub fn machine_roots_in(home: &Path, known: &[PathBuf], opts: &MachineRootsOpts) -> MachineRoots {
     let mut enroll = Vec::new();
     let mut skipped_missing = Vec::new();
@@ -524,6 +527,16 @@ pub fn machine_roots_in(home: &Path, known: &[PathBuf], opts: &MachineRootsOpts)
                     path,
                     origin: RootOrigin::Conventional,
                     class,
+                });
+                continue;
+            }
+            if !accept_walk_root(&path, home) {
+                refused.push(RefusedRoot {
+                    provider: (*provider).to_string(),
+                    class,
+                    origin: RootOrigin::Conventional,
+                    path,
+                    reason: "walk_root",
                 });
                 continue;
             }
@@ -1560,6 +1573,47 @@ mod tests {
         let roots = provider_roots_in(home.path(), "opencode");
         BOTS_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
         assert!(roots.contains(&store), "{roots:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_conventional_symlink_to_home_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let link = home.path().join(".claude");
+        std::os::unix::fs::symlink(home.path(), &link).unwrap();
+        let got = machine_roots_in(home.path(), &[], &MachineRootsOpts::default());
+        assert!(got.enroll.iter().all(|root| root.path != link));
+        assert!(
+            got.refused
+                .iter()
+                .any(|root| root.path == link && root.reason == "walk_root"),
+            "{:?}",
+            got.refused
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bot_store_symlink_to_home_is_not_walked() {
+        let home = tempfile::tempdir().unwrap();
+        let bots = tempfile::tempdir().unwrap();
+        let assistant = home.path().join("work/bot");
+        std::fs::create_dir_all(&assistant).unwrap();
+        std::os::unix::fs::symlink(home.path(), assistant.join(".openclaw")).unwrap();
+        std::fs::write(
+            bots.path().join("bot.toml"),
+            "assistant_root = \"~/work/bot\"\n",
+        )
+        .unwrap();
+        BOTS_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(bots.path().to_path_buf()));
+        let roots = provider_roots_in(home.path(), "openclaw");
+        BOTS_DIR_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+        assert!(
+            roots
+                .iter()
+                .all(|path| path != &assistant.join(".openclaw")),
+            "{roots:?}"
+        );
     }
 
     #[test]

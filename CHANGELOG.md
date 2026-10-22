@@ -7,7 +7,8 @@ All notable changes to this project are documented in this file.
 ### Fixed
 - `export --ndjson-events` redacts event payloads unless `--include-raw` is set, and creates `events.ndjson` owner-only.
 - Search redaction runs before the 8000-byte index cap and treats `secret_key` and hyphenated secret keys as secrets.
-- Discovered walk roots that canonicalize to `$HOME` or `/` are refused, including a dsh `home` of `/`.
+- Discovered walk roots, conventional enroll directories, and harness-relay bot store directories that canonicalize to `$HOME` or `/` are refused, including a dsh `home` of `/`.
+- The published MkDocs site omits private dogfood counts and the ship-track status page. `docs.yml` already deploys that site on every push to `master`.
 - A blob delete whose path cannot be canonicalized is not unlinked.
 - OpenClaw JSONL messages keep the session id established earlier in the same file.
 - `HARNESS_RELAY_BOTS_DIR`, a leading `~/` on `assistant_root`, and `HERMES_HOME` are honored when set. An OpenClaw refresh root keeps the `openclaw` provider even when the path does not contain that word.
