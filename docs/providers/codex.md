@@ -7,7 +7,7 @@
 | Fingerprint | `codex-rollout-v1` |
 | Parser | `0.2.2` |
 | Fixture | `fixtures/providers/codex/rollout.jsonl` |
-| Support state | **Supported** (fixture ingest + normalize) |
+| Class | **Supported** (shallow session model) |
 
 ## Discovery
 `~/.codex/sessions/**/*.jsonl` and `~/.codex/archived_sessions/**/*.jsonl`.
@@ -22,4 +22,4 @@ that contains `codex`.
 - The user's prompt is a `user` message item or a `user_message` event. Injected
   `<user_instructions>`, `<environment_context>`, `<INSTRUCTIONS>`, and
   `# AGENTS.md instructions` messages are not, so they never carry a handoff marker.
-- Schema check on 2026-10-20 against codex-cli 0.162.1. `--version` still printed 0.162.1 on 2026-10-21. This is not the GA dogfood set.
+- Schema-checked against codex-cli 0.162.1.

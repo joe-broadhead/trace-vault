@@ -17,7 +17,7 @@ contract, sketch the shape.
 
 ## Scope check
 
-`docs/VISION.md` defines the product; `docs/architecture/CLAIM_MATRIX.md`
+`docs/concepts/vision.md` defines the product; `docs/concepts/claim-matrix.md`
 records what is actually claimed. trace-vault is the read-only evidence plane —
 it is deliberately **not** an agent harness, a model runtime, a RAG/vector
 store, a native replay UI, or a hosted service, and it never mutates a native

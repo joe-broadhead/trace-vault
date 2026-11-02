@@ -84,4 +84,4 @@ states exactly what is encrypted and what stays plaintext.
 ## Verifying releases
 
 Release archives are signed in CI with Sigstore cosign. See
-[verifying a download](https://github.com/joe-broadhead/trace-vault/blob/master/docs/development/release.md#verifying-a-download).
+[verifying a download](https://github.com/joe-broadhead/trace-vault/blob/master/docs/getting-started/install.md#verifying-a-download).

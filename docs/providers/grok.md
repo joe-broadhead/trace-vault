@@ -7,7 +7,7 @@
 | Fingerprints | `grok-events-v1`, `grok-chat-history-v1` |
 | Parser | `0.2.1` |
 | Fixture | `fixtures/providers/grok/events.jsonl` |
-| Support state | **tested** (local sessions and exported cloud traces) |
+| Class | **GA** (usage tick scale provisional) |
 
 ## Discovery
 
@@ -19,7 +19,7 @@ Paths are matched below the walk root, never as an absolute path. See
 ## Notes
 Local session files are primary. Exported cloud traces may differ in schema; every parseable line is ingested with the `complete` state (the Grok adapter never emits `partial`).
 
-The capability manifest does not claim subagents. Tool call and result rows pair on `call_id` or `tool_call_id`. Grok 1.0.50 events use `tool_started` / `tool_completed` and chat history uses `assistant.tool_calls`. The committed fixture still uses `type: tool_call` plus `call_id`. `updates.jsonl` parent ids are not linked. `session_search.sqlite` is not read. The GA dogfood cell remains Grok 1.0.52 on 2026-10-15. The binary checked on 2026-10-20, and still reported on 2026-10-21, is 1.0.50 (`c58f321264ba`).
+The capability manifest does not claim subagents. Tool call and result rows pair on `call_id` or `tool_call_id`. Grok 1.0.50 events use `tool_started` / `tool_completed` and chat history uses `assistant.tool_calls`. The committed fixture still uses `type: tool_call` plus `call_id`. `updates.jsonl` parent ids are not linked. `session_search.sqlite` is not read. Schema-checked against Grok 1.0.50.
 
 ## Usage / costs
 - Session identity: nested `params.sessionId` / `_meta.sessionId`, then session directory name, then `src:<source.id>` (never global `default`).

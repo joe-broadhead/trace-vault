@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/joe-broadhead/trace-vault/contracts/context-pack.v1.schema.json",
+  "$id": "https://joe-broadhead.github.io/trace-vault/contracts/context-pack.v1.schema.json",
   "title": "trace-vault Context Pack v1",
   "description": "A bounded, deterministic, provenance-exact projection of a session's canonical evidence, consumed by harness-relay to seed a new native session segment during a cross-harness handoff. This is the only contract between trace-vault and harness-relay; the two repos share no crate, database, or daemon. Versioning: within pack_version 1 a producer may add optional properties and new values of turn.role, turn.trust and elision.kind; nothing else changes without a new pack_version major. Objects are therefore open (no additionalProperties: false). Consumers MUST ignore unknown properties, MUST treat an unknown trust value as untrusted_tool_output and an unknown elision kind as opaque, and MUST verify pack_id and integrity over the raw JSON, unknown properties included. Rendering rules for consumers are in docs/contracts/context-pack.md.",
   "type": "object",
@@ -29,7 +29,7 @@
         "string",
         "null"
       ],
-      "description": "Harness-independent logical session id supplied by the caller (harness-relay). Null when the vault was not told one."
+      "description": "Harness-independent logical session id supplied by the caller (harness-relay). Absent (or null) when the vault was not told one."
     },
     "generated_at": {
       "type": "string",
@@ -330,6 +330,7 @@
           }
         },
         "open_todos": {
+          "description": "Reserved. Always empty in pack_version 1.",
           "type": "array",
           "items": {
             "type": "string"

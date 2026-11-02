@@ -1,18 +1,14 @@
-# VISION.md — trace-vault
+# Vision
 
-**Binding product vision** · Owner: Joseph Broadhead  
-**Canonical issue:** [joe-broadhead/trace-vault#1](https://github.com/joe-broadhead/trace-vault/issues/1)  
-**Visibility:** repository remains **private** until Joseph manually publishes  
-**Glossary:** [`docs/GLOSSARY.md`](GLOSSARY.md) · **Claims:** [`docs/architecture/CLAIM_MATRIX.md`](architecture/CLAIM_MATRIX.md)
-
-This file is kept in lockstep with issue #1. Prefer editing both together; the issue is the durable discussion surface, this file is the in-repo contract for agents and contributors.
+The product vision and its boundaries. Terms: [Glossary](glossary.md).
+What is claimed today, and the tests behind it: [Claim matrix](claim-matrix.md).
+What is not: [Limitations](limitations.md).
 
 ---
 
-
 > **The local evidence plane for agent work.**
 
-`trace-vault` gives operators one private, lossless, provenance-exact place to keep what agents actually did—across every harness—without becoming the source of truth for any native tool and without shipping traces to the cloud.
+`trace-vault` gives operators one private, provenance-exact place to keep what agents actually did—across every harness—without becoming the source of truth for any native tool and without shipping traces to the cloud.
 
 Agents **do** the work.  
 Native tools **own** their live sessions.  
@@ -24,11 +20,11 @@ Native tools **own** their live sessions.
 
 This document defines the durable product vision and decision boundaries for `trace-vault`.
 
-It is intentionally more stable than the implementation roadmap, Linear epics, or the current beta release status. It describes what the project is trying to become, what value it must uniquely provide, and which attractive adjacent problems it must decline.
+It is intentionally more stable than the implementation roadmap or the current release status. It describes what the project is trying to become, what value it must uniquely provide, and which attractive adjacent problems it must decline.
 
 Architecture, adapters, milestones, and individual operations may evolve. The principles and product boundary in this document should change only through an explicit project-level decision.
 
-Repository visibility, public packaging, and sole-archive claims are **policy gates**, not automatic consequences of green CI.
+Releases and sole-archive claims are **policy decisions**, not automatic consequences of green CI.
 
 ---
 
@@ -67,7 +63,7 @@ At one extreme, people grepping log directories and pasting into docs. At the ot
 
 The missing primitive is a narrow one:
 
-> **A private, read-only collector that seals agent traces with exact provenance, reconstructs execution lineage, and never silently loses or double-counts evidence.**
+> **A private, read-only collector that seals agent traces with exact provenance, reconstructs execution lineage, and is designed never to silently lose or double-count evidence.**
 
 That is the problem `trace-vault` exists to solve.
 
@@ -107,8 +103,8 @@ It combines five responsibilities that must work as one coherent system:
 1. **Discovery & safe capture**  
    Find provider stores under authorized roots; open SQLite via snapshots; stream JSONL with byte cursors; never write back to native files.
 
-2. **Lossless raw sealing**  
-   Every observation becomes an immutable raw record (or an explicit quarantine / exclusion / failure with reason), with content hashes, coordinates, and optional content-addressed blobs.
+2. **Exact raw sealing**  
+   Every observation becomes an append-only raw record (or an explicit quarantine / exclusion / failure with reason), with content hashes, coordinates, and optional content-addressed blobs.
 
 3. **Canonical reconstruction**  
    Normalize heterogeneous providers into sessions, events, tool executions, and occurrences—preserving native identity where it exists, inventing none without accounting.
@@ -157,7 +153,7 @@ Operators run multiple agents. The vault’s value is **cross-tool continuity**:
 
 Native stores remain authoritative for live work. The vault never “corrects” them in place.
 
-But the vault is not naive: it seals what it saw, when it saw it, with coordinates and hashes, so later mutation of a live SQLite or rewrite of a JSONL mid-file is **detectable** rather than silently absorbed.
+But the vault is not naive: it seals what it saw, when it saw it, with coordinates and hashes. A SQLite row the provider later updates in place is recorded as a new observation of the same coordinate, and unchanged rows are not re-read. A JSONL file rewritten mid-file is **detected** rather than silently absorbed.
 
 ### 6.3 Zero silent drops
 
@@ -188,7 +184,7 @@ Search is redacted by design. Support bundles exclude raw payloads. Deletion is 
 
 ### 6.7 Trust is operational, not rhetorical
 
-`verify`, backup, restore, crash-safe cursors, and soak/dogfood gates exist because evidence systems fail in boring ways: partial commits, lock races, disk full, schema drift, half-open tools.
+`verify`, backup, restore, crash-safe cursors, and crash, restore and fixture drills exist because evidence systems fail in boring ways: partial commits, lock races, disk full, schema drift, half-open tools.
 
 The product promise is only as strong as those surfaces.
 
@@ -214,13 +210,13 @@ Concepts such as “company”, “project”, “ticket”, or “customer” a
 
 1. **Native stores remain authoritative** — collection is read-only; never mutate provider files or DBs.  
 2. **Zero silent drops** — every observed record is accounted.  
-3. **Lossless raw provenance** — raw evidence + coordinates + content hashes are immutable once sealed.  
+3. **Exact raw provenance** — raw evidence + coordinates + content hashes are append-only; only audited operator actions (delete, retention, force-rescan, re-encryption) change them.  
 4. **Deterministic rebuild** — derived projections can be reconstructed from raw/canonical.  
 5. **Copied history is not double-counted as unique executions.**  
 6. **Privacy by default** — private FS modes; redacted search; no telemetry; support bundles exclude raw.  
 7. **Fail closed** — encryption without key, path escape, verify hard failures, restore adopt gates.  
-8. **Publication is human-only** — no automation may make the repo public or publish packages without Joseph.  
-9. **Claims require evidence** — RC language tracks the claim matrix; alpha does not pretend to be sole archive until gates say so.
+8. **Publication is human-only** — no automation changes repository visibility or publishes a release; a maintainer does.  
+9. **Claims require evidence** — every documented claim maps to tests in the claim matrix, and a pre-release says that it is one.
 
 ---
 
@@ -256,7 +252,7 @@ These belong inside the product because they are necessary for trustworthy evide
 - backup / restore with integrity gates  
 - rebuild derived  
 - provenance delete + tombstones + blob outbox  
-- optional blob encryption  
+- optional encryption of oversized records  
 - support bundle redaction  
 
 ### 9.6 Operator interface
@@ -319,8 +315,8 @@ Performance work (batch sizes, sampling caps, status caches, incremental verify)
 - crash-safe cursor advancement  
 - property / differential / fault-injection tests for integrity boundaries  
 - fixture-backed provider conformance  
-- CI hard gates (tests, clippy, deny, dogfood qualify, backup/restore drills)  
-- honest status language: alpha is alpha; sole archive requires soak + human gates  
+- CI hard gates (tests, clippy, deny, fixture qualification, backup/restore drills)  
+- honest status language: a pre-release is a pre-release, and nothing is called a sole archive without a long live soak and an explicit maintainer decision  
 
 Documentation must not invent product surfaces that do not exist.
 
@@ -332,7 +328,7 @@ Documentation must not invent product surfaces that do not exist.
 |--------|------------------------------|
 | Agent harness | Produces native traces; never replaced |
 | Vector / RAG product | May consume **exports**; must not own raw sealing |
-| Note / wiki tools (e.g. mdkeeper) | Orthogonal write planes for human knowledge |
+| Note / wiki tools | Orthogonal write planes for human knowledge |
 | SIEM / observability | Different domain (ops telemetry vs agent work evidence) |
 
 `trace-vault` may later expose MCP or SDK read surfaces. Those are **access adapters**, not a license to become an agent runtime.
@@ -357,7 +353,7 @@ Usage extraction is operationally useful and must be labeled when provisional.
 macOS and Linux are primary; Windows may be experimental until proven.
 
 ### Silent sole-archive marketing
-Until soak, integrity, and human publication gates close, do not claim irreplaceable live histories should live only in the vault.
+Until a long live soak and an explicit maintainer decision say otherwise, do not claim irreplaceable live histories should live only in the vault.
 
 ---
 
@@ -392,7 +388,7 @@ If a feature fails this test, it should live in another project or compose exter
 - backup → restore → verify is a routine drill, not a prayer  
 - a multi-GB vault remains operable without lying about integrity  
 - provider adapters fail visibly on schema drift  
-- CI and dogfood gates block false release claims  
+- CI gates and the claim matrix block false claims  
 - users trust it enough to keep sensitive agent work in a **local** vault—and still know when **not** to treat it as sole archive  
 
 ---
