@@ -1,6 +1,8 @@
+use rusqlite::backup::StepResult;
 use rusqlite::Connection;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tv_domain::hash::ContentHash;
 use uuid::Uuid;
 
@@ -16,7 +18,16 @@ pub enum SnapshotError {
     Io(#[from] std::io::Error),
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error(
+        "{path}: the provider held a write lock for {secs}s, so no consistent snapshot was taken; nothing was ingested from it, and the next pass retries"
+    )]
+    Busy { path: String, secs: u64 },
+    #[error("{0}")]
+    Cursor(String),
 }
+
+/// Longest a snapshot waits for a provider's write lock to clear.
+pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Create a WAL-consistent read-only snapshot using SQLite online backup API.
 /// Source is opened read-only; snapshot is a separate file under `dest_dir`.
@@ -24,24 +35,64 @@ pub enum SnapshotError {
 /// Callers must [`cleanup_snapshot`] when finished so temporary files do not
 /// accumulate under the vault (audit re-P0 privacy/lifecycle).
 pub fn snapshot_sqlite(source: &Path, dest_dir: &Path) -> Result<PathBuf, SnapshotError> {
+    snapshot_sqlite_within(source, dest_dir, SNAPSHOT_TIMEOUT)
+}
+
+/// [`snapshot_sqlite`] with an explicit wall-clock limit.
+///
+/// The backup copies every page in one step, inside one read transaction. A
+/// stepwise backup restarts whenever another connection writes between steps,
+/// so under a busy writer it could loop forever. A single step cannot restart.
+/// It can only find the source locked, which is retried until `timeout`.
+pub fn snapshot_sqlite_within(
+    source: &Path,
+    dest_dir: &Path,
+    timeout: Duration,
+) -> Result<PathBuf, SnapshotError> {
     #[cfg(test)]
     SNAPSHOT_CALLS.fetch_add(1, Ordering::Relaxed);
     fs::create_dir_all(dest_dir)?;
     let dest = dest_dir.join(format!("snap-{}.sqlite3", Uuid::new_v4()));
+    let copied = copy_in_one_step(source, &dest, timeout);
+    if copied.is_err() {
+        cleanup_snapshot(&dest);
+    }
+    copied.map(|()| dest)
+}
 
+fn copy_in_one_step(source: &Path, dest: &Path, timeout: Duration) -> Result<(), SnapshotError> {
     // Open source URI read-only
     let uri = tv_domain::encoding::sqlite_file_uri(source);
     let src = Connection::open_with_flags(
         &uri,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
     )?;
-    let mut dst = Connection::open(&dest)?;
-    {
-        let backup = rusqlite::backup::Backup::new(&src, &mut dst)?;
-        backup.run_to_completion(100, std::time::Duration::from_millis(1), None)?;
+    // The loop below owns the waiting, so the deadline holds. rusqlite's
+    // default 5 s busy handler would block inside each step.
+    src.busy_timeout(Duration::ZERO)?;
+    let mut dst = Connection::open(dest)?;
+    let backup = rusqlite::backup::Backup::new(&src, &mut dst)?;
+    let deadline = Instant::now() + timeout;
+    let mut pause = Duration::from_millis(5);
+    loop {
+        // -1 copies every remaining page, WAL frames included.
+        let step = backup.step(-1)?;
+        if step == StepResult::Done {
+            return Ok(());
+        }
+        // Busy or Locked: the provider holds a lock. Anything else means a
+        // step stopped short, and the next one resumes.
+        if Instant::now() >= deadline {
+            return Err(SnapshotError::Busy {
+                path: source.display().to_string(),
+                secs: timeout.as_secs(),
+            });
+        }
+        if matches!(step, StepResult::Busy | StepResult::Locked) {
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(200));
+        }
     }
-    // Ensure WAL state is folded into the snapshot file via backup API.
-    Ok(dest)
 }
 
 /// Remove a temporary snapshot and SQLite sidecars (`-wal`/`-shm`).
@@ -567,6 +618,58 @@ mod tests {
             !snap.exists(),
             "snapshot file must be removed after cleanup"
         );
+    }
+
+    #[test]
+    fn snapshot_under_an_exclusive_writer_times_out_cleanly() {
+        let dir = tempdir().unwrap();
+        let src_path = dir.path().join("busy.sqlite3");
+        let snaps = dir.path().join("snaps");
+        let writer = Connection::open(&src_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=DELETE;
+                 CREATE TABLE t(x); INSERT INTO t VALUES (1);
+                 BEGIN EXCLUSIVE; INSERT INTO t VALUES (2);",
+            )
+            .unwrap();
+        let err = snapshot_sqlite_within(&src_path, &snaps, Duration::from_millis(50))
+            .expect_err("an exclusive lock must not be copied");
+        assert!(matches!(err, SnapshotError::Busy { .. }), "{err}");
+        assert!(err.to_string().contains("next pass retries"), "{err}");
+        let left: Vec<_> = fs::read_dir(&snaps).unwrap().collect();
+        assert!(left.is_empty(), "a failed snapshot left {left:?}");
+
+        writer.execute_batch("COMMIT;").unwrap();
+        let snap = snapshot_sqlite_within(&src_path, &snaps, Duration::from_millis(50)).unwrap();
+        let n: i64 = Connection::open(&snap)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
+        cleanup_snapshot(&snap);
+    }
+
+    #[test]
+    fn snapshot_completes_while_a_wal_writer_is_mid_transaction() {
+        let dir = tempdir().unwrap();
+        let src_path = dir.path().join("wal.sqlite3");
+        let writer = Connection::open(&src_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE t(x); INSERT INTO t VALUES (1);
+                 BEGIN IMMEDIATE; INSERT INTO t VALUES (2);",
+            )
+            .unwrap();
+        let snap = snapshot_sqlite_within(&src_path, dir.path(), Duration::from_secs(5)).unwrap();
+        let n: i64 = Connection::open(&snap)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "an uncommitted row must not reach the snapshot");
+        writer.execute_batch("COMMIT;").unwrap();
+        cleanup_snapshot(&snap);
     }
 
     #[test]
