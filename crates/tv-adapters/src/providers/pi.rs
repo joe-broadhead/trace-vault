@@ -53,7 +53,7 @@ impl Adapter for PiAdapter {
                     .unwrap_or("unknown")
                     .to_string();
                 let native_id = v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string());
-                // Stateful file session context (audit re-P1): prefer explicit
+                // Stateful file session context: prefer explicit
                 // sessionId / session-row id, else last session established in
                 // this file, else path folder, else source-scoped fallback.
                 let sk = file_session_key(ctx);

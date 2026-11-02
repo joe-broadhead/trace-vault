@@ -3182,7 +3182,7 @@ mod tests {
         value["bootstrap"].clone()
     }
 
-    /// L1: a resumed bootstrap completes on the first clean `sync --enrolled`
+    /// A resumed bootstrap completes on the first clean `sync --enrolled`
     /// over every root. A narrowed pass does not complete it.
     #[test]
     fn clean_sync_enrolled_completes_a_resumed_bootstrap() {
@@ -3222,7 +3222,7 @@ mod tests {
         assert_eq!(bootstrap_on_disk(vault.path()), "in_progress");
     }
 
-    /// TV-13: a bot store is read by its own provider even when its path names
+    /// A bot store is read by its own provider even when its path names
     /// no provider. An OpenClaw `state_dir` is any absolute directory.
     #[test]
     fn enrolled_bot_state_dir_is_read_as_its_provider() {

@@ -56,8 +56,8 @@ impl Adapter for HermesAdapter {
         limit: usize,
     ) -> Result<(Vec<RawRecordEnvelope>, Vec<CanonicalEmission>, SourceCursor), AdapterError> {
         let conn = open_ro(&ctx.read_path)?;
-        // Composite HWM — always revisit sessions AND messages (audit: one-way
-        // messages:N cursor made new empty sessions invisible forever).
+        // Composite HWM: always revisit sessions AND messages. A cursor over
+        // messages alone would never see a new session that has no messages.
         let mut hw = parse_hw(cursor);
         let fp = self.schema_fingerprint(ctx).ok();
         let mut raws = Vec::new();
@@ -87,7 +87,8 @@ impl Adapter for HermesAdapter {
                 let (rowid, id, parent, model, started, ended, title, cwd, mc, tc) = row?;
                 hw.sessions = rowid;
                 remaining = remaining.saturating_sub(1);
-                // Full native row projection including rowid (audit re-P0 lossless).
+                // Full native row projection including rowid, so the raw record
+                // keeps every native column.
                 let times = (started.clone(), ended.clone());
                 let payload = json!({
                     "rowid": rowid,

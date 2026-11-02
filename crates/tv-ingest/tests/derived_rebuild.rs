@@ -109,7 +109,7 @@ fn stale_search_index_is_reported_not_failed() {
     // upgrade or an old backup can still verify (and restore) before rebuild.
     v.conn()
         .execute(
-            "UPDATE derivation_runs SET version='m3-derive-0.3.1-tombstone-turns'",
+            "UPDATE derivation_runs SET version='derive-0.3.1-tombstone-turns'",
             [],
         )
         .unwrap();

@@ -102,7 +102,8 @@ impl Vault {
         if blobs_src.exists() {
             copy_dir(&blobs_src, &blobs_copy)?;
         }
-        // Checksummed manifest, hashed by streaming (audit re-P0-15, L6).
+        // Checksummed manifest, so restore can refuse a damaged copy. Files are
+        // hashed by streaming, never read whole into memory.
         let (sqlite_sha256, sqlite_bytes) = sha256_file(&dest)?;
         let mut blob_files = Vec::new();
         if blobs_copy.is_dir() {
@@ -433,8 +434,9 @@ impl Vault {
     }
 
     pub fn gc(&self, dry_run: bool) -> Result<GcReport, StoreError> {
-        // Audit re-P0-5: never LIKE-scan or delete files before outbox commit.
-        // Liveness from parsed RawPayload::Blob refs; file removal via confined outbox.
+        // Liveness comes from parsed RawPayload::Blob refs, never a LIKE scan,
+        // which could match a hash inside unrelated text. Files are removed only
+        // through the confined outbox, after its rows commit.
         let live = Self::live_blob_hashes(self.conn())?;
         let candidates: Vec<(String, Option<String>)> = {
             let mut stmt = self.conn().prepare("SELECT hash_hex, path FROM blobs")?;

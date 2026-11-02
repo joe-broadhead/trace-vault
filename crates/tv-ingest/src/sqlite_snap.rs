@@ -33,8 +33,8 @@ pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Create a WAL-consistent read-only snapshot using SQLite online backup API.
 /// Source is opened read-only; snapshot is a separate file under `dest_dir`.
 ///
-/// Callers must [`cleanup_snapshot`] when finished so temporary files do not
-/// accumulate under the vault (audit re-P0 privacy/lifecycle).
+/// Callers must [`cleanup_snapshot`] when finished: a snapshot is a plaintext
+/// copy of the agent's database, and must not accumulate under the vault.
 pub fn snapshot_sqlite(source: &Path, dest_dir: &Path) -> Result<PathBuf, SnapshotError> {
     snapshot_sqlite_within(source, dest_dir, SNAPSHOT_TIMEOUT)
 }
@@ -323,8 +323,9 @@ pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Independent native snapshot inventory (audit re-P0-1).
-/// Enumerates **all** user tables — not only adapter cursor keys.
+/// Native snapshot inventory, independent of the adapter: enumerates **all**
+/// user tables, not only adapter cursor keys, so `verify` can account for rows
+/// an adapter never read.
 fn sqlite_independent_source_inventory(path: &Path) -> Result<serde_json::Value, SnapshotError> {
     let uri = tv_domain::encoding::sqlite_file_uri(path);
     let conn = Connection::open_with_flags(
@@ -391,7 +392,8 @@ fn sqlite_independent_source_inventory(path: &Path) -> Result<serde_json::Value,
 }
 
 /// Build a structured observation manifest for a SQLite snapshot + cursor.
-/// Inventory is independent of the adapter cursor (audit re-P0-1).
+/// The inventory is taken independently of the adapter cursor, so a cursor
+/// bug cannot vouch for itself.
 pub fn sqlite_observation_manifest(
     path: &Path,
     position: &str,

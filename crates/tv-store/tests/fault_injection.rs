@@ -574,7 +574,7 @@ fn sequential_commits_verify_clean_with_exact_counts() {
     v.upsert_source(&src).unwrap();
     let run = v.begin_run("{}").unwrap();
     // Continuous batch chain: each cursor_before equals previous cursor_after
-    // (audit re-P0-1: discontinuous chains must fail verify).
+    // (a discontinuous chain fails verify).
     let mut before = SourceCursor::start();
     for i in 0..5 {
         let bytes = format!(r#"{{"type":"m","id":"{i}"}}"#);

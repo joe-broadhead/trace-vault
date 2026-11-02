@@ -32,7 +32,8 @@ impl Vault {
         include_raw: bool,
     ) -> Result<ExportManifest, crate::vault::StoreError> {
         fs::create_dir_all(dest_dir)?;
-        // Deterministic export id from vault content counts + contract (audit re-P2-3).
+        // Deterministic export id from vault content counts + contract, so two
+        // exports of the same vault state get the same id.
         let raw_n: i64 = self
             .conn()
             .query_row("SELECT COUNT(*) FROM raw_records", [], |r| r.get(0))?;
@@ -130,7 +131,7 @@ impl Vault {
                         "native_type": r.get::<_, String>(4)?,
                         "parse_state": r.get::<_, String>(5)?,
                         // Include sealed payload envelope (inline hex or blob ref) so
-                        // include_raw is actual evidence, not metadata-only (audit re-P2-3).
+                        // include_raw is actual evidence, not metadata only.
                         "payload": r.get::<_, String>(6)?,
                     }))
                 })?

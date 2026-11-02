@@ -32,8 +32,8 @@ fn grok_user_text(v: &Value) -> Option<&str> {
 
 /// Resolve native session id for a Grok JSONL line.
 /// Live events often put the id under `params.sessionId` / `params._meta.sessionId`
-/// rather than top-level `session_id`. Falling back to `"default"` collapsed every
-/// session on an installation into one cumulative usage row (audit P0-5).
+/// rather than top-level `session_id`. Falling back to `"default"` would collapse
+/// every session on an installation into one cumulative usage row.
 fn grok_native_session_id(v: &serde_json::Value, ctx: &AdapterContext) -> String {
     for path in [
         "/session_id",
@@ -117,7 +117,7 @@ impl Adapter for GrokAdapter {
                     .and_then(|x| x.as_str())
                     .unwrap_or("unknown")
                     .to_string();
-                // Never collapse all files onto synthetic "default" (audit P0-5).
+                // Never collapse all files onto a synthetic "default" session.
                 // Prefer explicit ids, then session dir name under ~/.grok/sessions/.
                 let sess = grok_native_session_id(v, ctx);
                 let sid = session_id(&ctx.installation_id, provider, &sess);

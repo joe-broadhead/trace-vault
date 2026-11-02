@@ -155,7 +155,8 @@ impl Adapter for OpenClawAdapter {
         let conn = open_ro(&ctx.read_path)?;
         let fp = self.schema_fingerprint(ctx).ok();
         // Composite HWM: always visit BOTH acp_replay_events and subagent_runs
-        // when present (audit: if/else if dropped subagents when acp exists).
+        // when present. Reading only the first table that exists would never
+        // ingest subagent runs from a store that also has replay events.
         let mut hw = parse_openclaw_hw(cursor);
         let mut raws = Vec::new();
         let mut ems = Vec::new();
@@ -188,7 +189,8 @@ impl Adapter for OpenClawAdapter {
                 hw.acp = rowid;
                 remaining = remaining.saturating_sub(1);
                 let data: Value = serde_json::from_str(&payload).unwrap_or(json!({"raw": payload}));
-                // Full native row projection including rowid (audit re-P0-13).
+                // Full native row projection including rowid: `verify` checks
+                // that SQLite raws keep every native column.
                 let full = json!({
                     "rowid": rowid,
                     "session_id": sess,
@@ -350,7 +352,8 @@ struct OpenClawHw {
 
 impl OpenClawHw {
     /// Persist keys that match raw coordinate table prefixes (`acp_replay:rowid:N`).
-    /// Legacy `acp` is still accepted on read (audit re-P1 OpenClaw HWM naming).
+    /// Cursors written by older versions used the key `acp`; it is still
+    /// accepted on read.
     fn to_position(&self) -> String {
         json!({"acp_replay": self.acp, "subagent": self.subagent}).to_string()
     }

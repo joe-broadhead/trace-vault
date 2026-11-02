@@ -402,7 +402,8 @@ impl Vault {
         )?;
         // When a session has `_session_aggregate`, count ONLY that row for the
         // session — never also sum model-null cumulative rows from the same
-        // session (audit re-P0-6: mixed Grok payload forms inflate totals).
+        // session: Grok reports usage in both forms, and summing both would
+        // count it twice.
         let filter = if has_agg > 0 {
             "WHERE model='_session_aggregate' OR (
                (model IS NULL OR model != '_session_aggregate')
@@ -442,7 +443,7 @@ impl Vault {
                 "native_cost_usd": r.get::<_, Option<f64>>(6)?,
                 "estimated_cost_usd": r.get::<_, Option<f64>>(7)?,
                 "prefers_session_aggregate": has_agg > 0,
-                // Pricing honesty (audit re-P0 usage authority).
+                // Costs are estimates, never billing data; say so in the output.
                 "estimated_cost_is_approximate": true,
                 "native_cost_confidence": if provisional_native > 0 {
                     "mixed_provisional"

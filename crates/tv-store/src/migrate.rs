@@ -16,8 +16,8 @@ pub enum MigrateError {
 }
 
 pub fn migrate(conn: &Connection) -> Result<(), MigrateError> {
-    // Read user_version BEFORE any mutating pragma (audit re-P1-8).
-    // journal_mode=WAL can create sidecars and rewrite the header.
+    // Read user_version BEFORE any mutating pragma: journal_mode=WAL can
+    // create sidecars and rewrite the header of a vault this build must refuse.
     let user_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if user_version > SCHEMA_USER_VERSION {
         return Err(MigrateError::NewerSchema {

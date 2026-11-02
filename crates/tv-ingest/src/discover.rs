@@ -572,7 +572,7 @@ fn classify_file(
 
     // Source identity is installation + provider + kind + *portable* path so the
     // same home-relative source is stable across machines/renames of the absolute
-    // root (audit re-P0: path/placeholder-derived identity).
+    // root.
     let portable = path_portable(path);
     let sid = source_id(&installation.id, provider, &portable, &format!("{kind:?}")).into_string();
 
@@ -828,8 +828,8 @@ mod tests {
         fs::write(path, b"{}\n").unwrap();
     }
 
-    /// TV-13: the path below the root decides, not the absolute path. A Grok
-    /// or Pi store under a directory named for Claude keeps its provider.
+    /// The path below the root decides, not the absolute path. A Grok or Pi
+    /// store under a directory named for Claude keeps its provider.
     #[test]
     fn a_store_under_a_claude_named_directory_keeps_its_provider() {
         let home = tempfile::tempdir().unwrap();

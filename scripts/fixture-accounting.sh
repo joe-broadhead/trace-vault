@@ -40,7 +40,7 @@ for p in sorted(root.rglob("*.sqlite*")):
             try: counts[t]=c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
             except Exception: pass
         c.close()
-        # Table-by-table inventory (audit exact reconciliation).
+        # Table-by-table inventory, reconciled exactly against the vault.
         # Count rows adapters typically ingest (not sqlite internal).
         ingestible = 0
         for _t, n in counts.items():

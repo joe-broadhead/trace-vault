@@ -620,8 +620,9 @@ impl Vault {
             )?;
         }
 
-        // Blob deletion outbox (audit re-P0-4): never remove files before SQLite
-        // commit. Mark pending_delete, commit, then remove and finalize.
+        // Blob deletion outbox: never remove files before the SQLite commit, so a
+        // rolled-back delete cannot lose a blob. Mark pending_delete, commit,
+        // then remove and finalize.
         let now = now_utc().to_rfc3339();
         for (hex, rel, _size) in &orphan_blobs {
             tx.execute(
@@ -978,7 +979,8 @@ impl Vault {
         fs::create_dir_all(dest)?;
         let status = self.status()?;
         let verify = self.verify()?;
-        // Redact secret-looking config keys/values (audit re-P0 support-bundle privacy).
+        // Redact secret-looking config keys/values: a support bundle is meant to
+        // be shared.
         let cfg_raw = self.list_config()?;
         let cfg: Vec<(String, String)> = cfg_raw
             .into_iter()
@@ -1244,8 +1246,8 @@ mod tests {
             .join(&hash.hex)
     }
 
-    /// TV-7: a crash between the blob write and the commit used to leave a
-    /// truncated file that every later ingest trusted.
+    /// A crash between the blob write and the commit can leave a truncated
+    /// file; a later ingest must not trust it.
     #[test]
     fn truncated_blob_is_detected_and_repaired_on_reingest() {
         let mut fx = Fixture::new();
@@ -1300,7 +1302,7 @@ mod tests {
         assert!(blob_path(&fx, &a.hash).exists());
     }
 
-    /// L1: an outbox entry left by an interrupted deletion must not remove a
+    /// An outbox entry left by an interrupted deletion must not remove a
     /// blob that a raw record references again.
     #[test]
     fn outbox_drain_keeps_a_blob_that_is_referenced_again() {
@@ -1324,7 +1326,7 @@ mod tests {
         assert!(fx.v.verify().unwrap().ok);
     }
 
-    /// L5: an excluded record that kept its payload still owns its blob, and
+    /// An excluded record that kept its payload still owns its blob, and
     /// verify still checks it.
     #[test]
     fn excluded_referrer_keeps_its_blob_and_is_verified() {

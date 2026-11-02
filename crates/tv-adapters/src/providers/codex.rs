@@ -48,8 +48,9 @@ fn codex_user_text(v: &Value) -> Option<&str> {
 }
 
 /// Resolve native session for a Codex rollout line.
-/// Uses stateful file session context after session_meta (audit re-P1 / re-P0-8).
-/// Never treat ordinary event/message `payload.id` as a session id.
+/// Uses the session established by the file's `session_meta` line for the
+/// lines after it. Never treat ordinary event/message `payload.id` as a
+/// session id: that would split one rollout into a session per message.
 fn codex_native_session(
     v: &serde_json::Value,
     payload: &serde_json::Value,
@@ -157,8 +158,9 @@ impl Adapter for CodexAdapter {
                     .and_then(|x| x.as_str())
                     .unwrap_or("")
                     .to_string();
-                // Never collapse all rollout rows onto installation-wide "default"
-                // (audit P1). Prefer native session ids, then parent dir, then source.
+                // Never collapse all rollout rows onto an installation-wide
+                // "default" session, which would merge unrelated rollouts.
+                // Prefer native session ids, then parent dir, then source.
                 let sess = codex_native_session(v, &payload, outer.as_str(), ctx);
                 let sid = session_id(&ctx.installation_id, provider, &sess);
                 let mut emissions = vec![emit_session(
