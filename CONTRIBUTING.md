@@ -18,7 +18,6 @@
 - Claim matrix: `docs/architecture/CLAIM_MATRIX.md`
 - Soak: `./scripts/soak.sh`
 - Dogfood: `./scripts/dogfood-qualify.sh`
-- Sign: `./scripts/sign-release.sh`
 
 ## Adding a provider
 See [`docs/providers/ADAPTER_AUTHORING.md`](https://github.com/joe-broadhead/trace-vault/blob/master/docs/providers/ADAPTER_AUTHORING.md).

@@ -1,12 +1,33 @@
 #!/usr/bin/env bash
-# Ensure VERSION, the workspace Cargo.toml, every crate manifest, and CHANGELOG agree.
+# Ensure VERSION, the workspace Cargo.toml, every crate manifest, Cargo.lock,
+# CHANGELOG and (optionally) a release tag agree.
+#
+# Usage: version_check.sh [--tag vX.Y.Z[-alpha|beta|rc.N]]
+#
+# VERSION is SemVer: X.Y.Z for a release, X.Y.Z-alpha.N / -beta.N / -rc.N for a
+# pre-release. A tag must be exactly "v" + VERSION, so `trace-vault --version`,
+# the archive names and the tag always name the same version.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+tag=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --tag)
+      tag="${2:?--tag needs a value, e.g. --tag v1.2.3-beta.1}"
+      shift 2
+      ;;
+    *)
+      echo "usage: version_check.sh [--tag vX.Y.Z[-alpha|beta|rc.N]]" >&2
+      exit 64
+      ;;
+  esac
+done
+
 version="$(tr -d '[:space:]' < VERSION)"
-if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "VERSION must be semver x.y.z (got: ${version})"
+if ! [[ "${version}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$ ]]; then
+  echo "VERSION must be X.Y.Z or X.Y.Z-alpha.N, -beta.N or -rc.N (got: ${version})"
   exit 1
 fi
 
@@ -29,8 +50,27 @@ while IFS= read -r manifest; do
 done < <(find crates -maxdepth 2 -name Cargo.toml | sort)
 [ "${fail}" -eq 0 ] || exit 1
 
-if ! grep -qE "^## \[${version}\]" CHANGELOG.md; then
+# Workspace crates are the Cargo.lock packages without a `source` line.
+lock_mismatch="$(awk -v want="${version}" '
+  /^\[\[package\]\]/ { if (name != "" && src == 0 && ver != want) print name " " ver; name = ""; ver = ""; src = 0; next }
+  /^name = "/ { split($0, a, "\""); name = a[2] }
+  /^version = "/ { split($0, a, "\""); ver = a[2] }
+  /^source = "/ { src = 1 }
+  END { if (name != "" && src == 0 && ver != want) print name " " ver }
+' Cargo.lock)"
+if [ -n "${lock_mismatch}" ]; then
+  echo "Cargo.lock workspace crates are not at ${version} (run \`cargo update --workspace\`):"
+  echo "${lock_mismatch}"
+  exit 1
+fi
+
+if ! grep -qE "^## \[${version//./\\.}\]" CHANGELOG.md; then
   echo "CHANGELOG.md missing ## [${version}] entry"
+  exit 1
+fi
+
+if [ -n "${tag}" ] && [ "${tag}" != "v${version}" ]; then
+  echo "tag ${tag} does not match VERSION ${version} (expected v${version})"
   exit 1
 fi
 

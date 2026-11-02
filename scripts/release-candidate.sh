@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# Build a private release-candidate artifact set.
-# NEVER changes GitHub repository visibility.
+# Build a release archive for this host: gates, release binary, smoke, fixture
+# soak, SBOM, provenance and checksums. Every step is fatal.
+#
+# This script signs nothing. Release signing is keyless Sigstore cosign in
+# .github/workflows/release.yml, so only CI can produce a signature.
+# NEVER changes GitHub repository settings or visibility.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)"/\1/')"
+"$ROOT/scripts/version_check.sh"
+VERSION="$(tr -d '[:space:]' < VERSION)"
 DIST="$ROOT/dist/trace-vault-${VERSION}"
 TARGET_TRIPLE="${TARGET_TRIPLE:-$(rustc -vV | awk '/host:/{print $2}')}"
 STAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -14,8 +19,8 @@ GIT_DESC="$(git describe --always --dirty 2>/dev/null || echo "$GIT_SHA")"
 
 echo "==> release-candidate ${VERSION} (${GIT_DESC}) for ${TARGET_TRIPLE}"
 rm -rf "$DIST"
-mkdir -p "$DIST/bin" "$DIST/docs" "$DIST/licenses" "$DIST/sbom" \
-  "$DIST/share/completions" "$DIST/share/man"
+mkdir -p "$DIST/bin" "$DIST/docs/contracts" "$DIST/licenses" "$DIST/sbom" \
+  "$DIST/share/completions"
 
 echo "==> tests"
 cargo test --workspace --locked
@@ -27,18 +32,14 @@ cargo build --locked --release -p tv-cli
 BIN="$ROOT/target/release/trace-vault"
 test -x "$BIN"
 cp "$BIN" "$DIST/bin/trace-vault"
-cp README.md CHANGELOG.md LICENSE-APACHE LICENSE-MIT SUPPORT.md GOVERNANCE.md \
-  CODE_OF_CONDUCT.md CONTRIBUTING.md THIRD_PARTY_NOTICES.md SECURITY.md \
-  "$DIST/docs/" 2>/dev/null || true
+# An explicit file list: nothing under docs/ ships unless it is named here.
+# scripts/clean-install-smoke.sh fails on any file outside this set.
+cp README.md CHANGELOG.md SECURITY.md SUPPORT.md "$DIST/docs/"
+cp docs/contracts/context-pack.v1.schema.json "$DIST/docs/contracts/"
 cp LICENSE-APACHE LICENSE-MIT "$DIST/licenses/"
-if [[ -x "$ROOT/scripts/generate-third-party-notices.sh" ]]; then
-  "$ROOT/scripts/generate-third-party-notices.sh" "$DIST/licenses/THIRD_PARTY_NOTICES.md" || true
-fi
-cp -R docs/security docs/providers docs/runbooks docs/adr docs/architecture \
-  docs/concepts docs/user docs/VISION.md docs/GLOSSARY.md \
-  "$DIST/docs/" 2>/dev/null || true
-cp "$ROOT"/crates/tv-cli/completions/* "$DIST/share/completions/" 2>/dev/null || true
-cp "$ROOT/docs/man/trace-vault.1.md" "$DIST/share/man/" 2>/dev/null || true
+"$ROOT/scripts/generate-third-party-notices.sh" "$DIST/licenses/THIRD_PARTY_NOTICES.md"
+cp crates/tv-cli/completions/trace-vault.bash crates/tv-cli/completions/trace-vault.zsh \
+  crates/tv-cli/completions/trace-vault.fish "$DIST/share/completions/"
 
 echo "==> smoke"
 SMOKE="$(mktemp -d)"
@@ -49,9 +50,10 @@ SMOKE="$(mktemp -d)"
 rm -rf "$SMOKE"
 
 echo "==> accelerated soak (fixture)"
+# The report stays beside the archive, not inside it.
 SOAK_CYCLES="${SOAK_CYCLES:-15}" TRACE_VAULT_BIN="$DIST/bin/trace-vault" \
-  SOAK_REPORT="$DIST/docs/soak-report.json" \
-  "$ROOT/scripts/soak.sh" || echo "warn: soak non-fatal for RC packaging"
+  SOAK_REPORT="$ROOT/dist/soak-report-${TARGET_TRIPLE}.json" \
+  "$ROOT/scripts/soak.sh"
 
 echo "==> SBOM (cargo-metadata SPDX-lite JSON)"
 python3 "$ROOT/scripts/generate-sbom.py" > "$DIST/sbom/sbom.spdx.json"
@@ -67,9 +69,7 @@ cat > "$DIST/PROVENANCE.json" <<JSON
   "target_triple": "${TARGET_TRIPLE}",
   "rustc": "$(rustc -vV | tr '\n' ' ')",
   "cargo": "$(cargo -V)",
-  "visibility_note": "Private RC artifact. Repository visibility must not be changed by this script.",
-  "binary": "bin/trace-vault",
-  "signature": "openssl-sha256-detached (.sig beside artifacts)"
+  "binary": "bin/trace-vault"
 }
 JSON
 
@@ -77,14 +77,15 @@ echo "==> checksums"
 (
   cd "$DIST"
   if command -v shasum >/dev/null; then
-    find . -type f ! -name 'SHA256SUMS' ! -name '*.sig' -print0 | sort -z | xargs -0 shasum -a 256 > SHA256SUMS
+    find . -type f ! -name 'SHA256SUMS' -print0 | sort -z | xargs -0 shasum -a 256 > SHA256SUMS
   else
-    find . -type f ! -name 'SHA256SUMS' ! -name '*.sig' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+    find . -type f ! -name 'SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
   fi
 )
 
 ARCHIVE="$ROOT/dist/trace-vault-${VERSION}-${TARGET_TRIPLE}.tar.gz"
-tar -C "$ROOT/dist" -czf "$ARCHIVE" "trace-vault-${VERSION}"
+# COPYFILE_DISABLE stops macOS tar adding ._* extended-attribute files.
+COPYFILE_DISABLE=1 tar -C "$ROOT/dist" -czf "$ARCHIVE" "trace-vault-${VERSION}"
 (
   cd "$ROOT/dist"
   if command -v shasum >/dev/null; then
@@ -94,12 +95,7 @@ tar -C "$ROOT/dist" -czf "$ARCHIVE" "trace-vault-${VERSION}"
   fi
 )
 
-echo "==> sign (openssl detached; private RC; keys in .signing/ gitignored)"
-chmod +x "$ROOT/scripts/sign-release.sh" "$ROOT/scripts/soak.sh" \
-  "$ROOT/scripts/dogfood-qualify.sh" "$ROOT/scripts/clean-install-smoke.sh" 2>/dev/null || true
-"$ROOT/scripts/sign-release.sh" "$ROOT/dist" || echo "warn: signing skipped/failed"
-
-echo "==> done"
+echo "==> done (unsigned; the release workflow signs with cosign)"
 echo "artifacts: $DIST"
 echo "archive:   $ARCHIVE"
 cat "$ARCHIVE.sha256"
