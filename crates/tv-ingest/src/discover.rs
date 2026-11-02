@@ -106,12 +106,9 @@ fn dsh_tree(path_l: &str, cfg: &IngestConfig) -> bool {
 /// leading zero. `.jsonl.zstd` is the same name plus the zstd suffix. `.zst`
 /// is not a dsh name.
 fn dsh_generation(name: &str) -> Option<(u32, bool)> {
-    let (base, zstd) = if let Some(base) = name.strip_suffix(".jsonl.zstd") {
-        (base, true)
-    } else if let Some(base) = name.strip_suffix(".jsonl") {
-        (base, false)
-    } else {
-        return None;
+    let (base, zstd) = match name.strip_suffix(".jsonl.zstd") {
+        Some(base) => (base, true),
+        None => (name.strip_suffix(".jsonl")?, false),
     };
     if base == "session" {
         return Some((0, zstd));
