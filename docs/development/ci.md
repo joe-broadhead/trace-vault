@@ -44,7 +44,7 @@ ingest the repository fixtures into a fresh temporary vault.
 | `check_deps.sh` | `tv-domain`, `tv-store` and `tv-adapters` do not depend on the crates layered above them |
 | `test-release-tooling.sh` | self-test for `version_check.sh`, `release-notes.sh` and the archive file list |
 | `generate-sbom.py` | SPDX-lite SBOM from `cargo metadata` |
-| `generate-third-party-notices.sh` | `THIRD_PARTY_NOTICES.md` from `cargo metadata` |
+| `generate-third-party-notices.sh` | `THIRD_PARTY_NOTICES.md` from `cargo metadata`; `--with-texts` adds each crate's licence files |
 | `soak.sh` | many incremental ingest/verify/rebuild cycles over the fixtures |
 | `regression-jsonl-rewrite.sh` | a mid-file JSONL rewrite is quarantined, not double counted |
 | `dogfood-qualify.sh` | init → ingest → backup → re-ingest → restore → soak, with a JSON report |

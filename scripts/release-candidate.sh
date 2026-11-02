@@ -37,7 +37,8 @@ cp "$BIN" "$DIST/bin/trace-vault"
 cp README.md CHANGELOG.md SECURITY.md SUPPORT.md "$DIST/docs/"
 cp docs/contracts/context-pack.v1.schema.json "$DIST/docs/contracts/"
 cp LICENSE-APACHE LICENSE-MIT "$DIST/licenses/"
-"$ROOT/scripts/generate-third-party-notices.sh" "$DIST/licenses/THIRD_PARTY_NOTICES.md"
+"$ROOT/scripts/generate-third-party-notices.sh" "$DIST/licenses/THIRD_PARTY_NOTICES.md" \
+  --target "$TARGET_TRIPLE" --with-texts
 cp crates/tv-cli/completions/trace-vault.bash crates/tv-cli/completions/trace-vault.zsh \
   crates/tv-cli/completions/trace-vault.fish "$DIST/share/completions/"
 

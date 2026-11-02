@@ -1,6 +1,6 @@
 # Third-party notices
 
-Generated from `cargo metadata` on 2026-09-18.
+Generated from `cargo metadata` on 2026-11-02.
 
 This project depends on the following crates (direct and transitive).
 License strings are as reported by each package on crates.io / Cargo.toml.
@@ -19,7 +19,7 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **anyhow** 1.0.104 — MIT OR Apache-2.0
 - **arrayvec** 0.7.8 — MIT OR Apache-2.0
 - **autocfg** 1.5.1 — Apache-2.0 OR MIT
-- **base64** 0.22.1 — MIT OR Apache-2.0
+- **base64** 0.23.1 — MIT OR Apache-2.0
 - **bitflags** 2.13.1 — MIT OR Apache-2.0
 - **blake3** 1.8.7 — CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception
 - **block-buffer** 0.12.1 — MIT OR Apache-2.0
@@ -43,8 +43,8 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **crypto-common** 0.2.2 — MIT OR Apache-2.0
 - **ctr** 0.9.2 — MIT OR Apache-2.0
 - **digest** 0.11.3 — MIT OR Apache-2.0
-- **directories** 5.0.1 — MIT OR Apache-2.0
-- **dirs-sys** 0.4.1 — MIT OR Apache-2.0
+- **directories** 6.0.0 — MIT OR Apache-2.0
+- **dirs-sys** 0.5.0 — MIT OR Apache-2.0
 - **errno** 0.3.14 — MIT OR Apache-2.0
 - **fallible-iterator** 0.3.0 — MIT/Apache-2.0
 - **fallible-streaming-iterator** 0.1.9 — MIT/Apache-2.0
@@ -89,10 +89,10 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **proc-macro2** 1.0.107 — MIT OR Apache-2.0
 - **quote** 1.0.47 — MIT OR Apache-2.0
 - **r-efi** 6.0.0 — MIT OR Apache-2.0 OR LGPL-2.1-or-later
-- **rand** 0.10.2 — MIT OR Apache-2.0
-- **rand_core** 0.6.4 — MIT OR Apache-2.0
+- **rand** 0.10.3 — MIT OR Apache-2.0
 - **rand_core** 0.10.1 — MIT OR Apache-2.0
-- **redox_users** 0.4.6 — MIT
+- **rand_core** 0.6.4 — MIT OR Apache-2.0
+- **redox_users** 0.5.3 — MIT
 - **regex** 1.13.1 — MIT OR Apache-2.0
 - **regex-automata** 0.4.16 — MIT OR Apache-2.0
 - **regex-syntax** 0.8.11 — MIT OR Apache-2.0
@@ -104,7 +104,7 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **serde** 1.0.229 — MIT OR Apache-2.0
 - **serde_core** 1.0.229 — MIT OR Apache-2.0
 - **serde_derive** 1.0.229 — MIT OR Apache-2.0
-- **serde_json** 1.0.151 — MIT OR Apache-2.0
+- **serde_json** 1.0.154 — MIT OR Apache-2.0
 - **sha2** 0.11.0 — MIT OR Apache-2.0
 - **shlex** 2.0.1 — MIT OR Apache-2.0
 - **slab** 0.4.12 — MIT
@@ -115,10 +115,8 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **syn** 2.0.119 — MIT OR Apache-2.0
 - **syn** 3.0.3 — MIT OR Apache-2.0
 - **tempfile** 3.27.0 — MIT OR Apache-2.0
-- **thiserror** 1.0.69 — MIT OR Apache-2.0
-- **thiserror** 2.0.20 — MIT OR Apache-2.0
-- **thiserror-impl** 1.0.69 — MIT OR Apache-2.0
-- **thiserror-impl** 2.0.20 — MIT OR Apache-2.0
+- **thiserror** 2.0.21 — MIT OR Apache-2.0
+- **thiserror-impl** 2.0.21 — MIT OR Apache-2.0
 - **tv-adapters** 1.0.0 — Apache-2.0 OR MIT
 - **tv-cli** 1.0.0 — Apache-2.0 OR MIT
 - **tv-domain** 1.0.0 — Apache-2.0 OR MIT
@@ -147,17 +145,8 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **windows-link** 0.2.1 — MIT OR Apache-2.0
 - **windows-result** 0.4.1 — MIT OR Apache-2.0
 - **windows-strings** 0.5.1 — MIT OR Apache-2.0
-- **windows-sys** 0.48.0 — MIT OR Apache-2.0
 - **windows-sys** 0.61.2 — MIT OR Apache-2.0
-- **windows-targets** 0.48.5 — MIT OR Apache-2.0
-- **windows_aarch64_gnullvm** 0.48.5 — MIT OR Apache-2.0
-- **windows_aarch64_msvc** 0.48.5 — MIT OR Apache-2.0
-- **windows_i686_gnu** 0.48.5 — MIT OR Apache-2.0
-- **windows_i686_msvc** 0.48.5 — MIT OR Apache-2.0
-- **windows_x86_64_gnu** 0.48.5 — MIT OR Apache-2.0
-- **windows_x86_64_gnullvm** 0.48.5 — MIT OR Apache-2.0
-- **windows_x86_64_msvc** 0.48.5 — MIT OR Apache-2.0
 - **zmij** 1.0.23 — MIT
-- **zstd** 0.14.0 — BSD-3-Clause
-- **zstd-safe** 8.0.0 — BSD-3-Clause
-- **zstd-sys** 2.1.0+zstd.1.5.7 — BSD-3-Clause
+- **zstd** 0.14.3 — BSD-3-Clause
+- **zstd-safe** 8.2.0 — BSD-3-Clause
+- **zstd-sys** 2.1.2+zstd.1.5.7 — BSD-3-Clause

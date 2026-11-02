@@ -75,8 +75,9 @@ Each archive, `trace-vault-<version>-<target>.tar.gz`, holds one
 - `bin/trace-vault` — the release binary
 - `docs/` — `README.md`, `CHANGELOG.md`, `SECURITY.md`, `SUPPORT.md`, and
   `contracts/context-pack.v1.schema.json`
-- `licenses/` — `LICENSE-APACHE`, `LICENSE-MIT`, and `THIRD_PARTY_NOTICES.md`
-  generated from `Cargo.lock` at build time
+- `licenses/` — `LICENSE-APACHE`, `LICENSE-MIT`, and `THIRD_PARTY_NOTICES.md`,
+  generated at build time for that target: every dependency, with the licence
+  and notice files each crate ships
 - `sbom/sbom.spdx.json` — SPDX-lite SBOM
 - `share/completions/` — bash, zsh and fish completions
 - `PROVENANCE.json` — version, git SHA, toolchain, target triple, build time
