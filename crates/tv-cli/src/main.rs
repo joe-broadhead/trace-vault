@@ -235,12 +235,17 @@ enum Command {
         #[arg(long)]
         ndjson_events: bool,
     },
-    /// Backup vault database
+    /// Backup vault database and blobs. The encryption key is not copied
+    /// unless --include-key is given; back it up separately.
     Backup {
         #[arg(long)]
         out: PathBuf,
+        /// Copy the encryption key into the backup (keys-<id>/master.key)
+        #[arg(long)]
+        include_key: bool,
     },
-    /// Restore backup into a new vault directory
+    /// Restore a backup into a vault directory. An existing directory is moved
+    /// aside and kept, never deleted.
     Restore {
         #[arg(long)]
         from: PathBuf,
@@ -1341,17 +1346,21 @@ fn run() -> Result<i32> {
             }
             Ok(0)
         }
-        Command::Backup { out } => {
+        Command::Backup { out, include_key } => {
             let v = Vault::open(&root)?;
-            let rep = v.backup_to(&out)?;
+            let rep = v.backup_to(&out, tv_store::ops::BackupOptions { include_key })?;
             print_out(json, ndjson, &rep, || {
                 println!(
-                    "backup {} bytes={} -> {}",
+                    "backup {} bytes={} key_included={} -> {}",
                     rep.backup_id,
                     rep.bytes,
+                    rep.key_included,
                     rep.path.display()
                 );
             })?;
+            for w in &rep.warnings {
+                eprintln!("warning: {w}");
+            }
             Ok(0)
         }
         Command::Restore { from, to } => {
@@ -1364,7 +1373,7 @@ fn run() -> Result<i32> {
                 Vault::init(&root)?
             };
             // Adapter reproject compare against sealed raw before adopt (audit re-P0-3).
-            let path = helper.restore_from_with_reproject(&from, &to, |staged| {
+            let rep = helper.restore_from_with_reproject(&from, &to, |staged| {
                 let rep = tv_ingest::reproject_compare(staged)
                     .map_err(tv_store::vault::StoreError::Invalid)?;
                 if !rep.ok {
@@ -1375,14 +1384,15 @@ fn run() -> Result<i32> {
                 }
                 Ok(())
             })?;
-            print_out(
-                json,
-                ndjson,
-                &serde_json::json!({"restored_to": path}),
-                || {
-                    println!("restored vault to {}", path.display());
-                },
-            )?;
+            print_out(json, ndjson, &rep, || {
+                println!("restored vault to {}", rep.restored_to.display());
+                if let Some(from) = &rep.key_copied_from {
+                    println!("encryption key copied from {from}");
+                }
+            })?;
+            for w in &rep.warnings {
+                eprintln!("warning: {w}");
+            }
             Ok(0)
         }
         Command::Gc { dry_run } => {

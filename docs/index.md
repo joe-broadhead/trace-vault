@@ -73,7 +73,7 @@ use to continue work in a different harness. See
 ## Security
 
 - Private defaults; no network, no telemetry
-- Optional AES-256-GCM blob encryption (`trace-vault encrypt-key`)
+- Optional AES-256-GCM encryption of oversized records, with the key outside the vault (`trace-vault encrypt-key`)
 - Redacted FTS; support bundles exclude raw payloads
 - Provenance tombstones (`delete --raw-record-id`)
 

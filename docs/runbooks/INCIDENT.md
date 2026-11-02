@@ -32,9 +32,10 @@ All playbooks assume **native sources are never modified**. Collect redacted sup
 
 ## IR-5 — Encryption key loss
 
-1. Unencrypted inline rows remain readable.
-2. Encrypted blobs are unrecoverable without key backup.
+1. Records at or below the inline threshold remain readable.
+2. Encrypted (oversized) records — raw bytes, event payloads, tool output — are unrecoverable without the key backup. Re-ingest them from the native stores if those still exist.
 3. Document key escrow outside the vault (password manager). No key recovery backdoor.
+4. Never point `TRACE_VAULT_KEY_FILE` at a new key to "unlock" the vault: a key that does not match the pinned fingerprint is refused.
 
 ## IR-6 — Compromised dependency / release artifact
 

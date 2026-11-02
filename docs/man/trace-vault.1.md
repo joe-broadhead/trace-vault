@@ -17,6 +17,24 @@ cheatsheet for exit codes.
 
 Not a sole archive of native provider stores. See `docs/release/V1_SOLE_ARCHIVE_DECISION.md`.
 
+## Encryption, backup, restore
+
+- `encrypt-key [--key-file PATH | --keychain [--keychain-service S] [--keychain-account A]]`
+  enables encryption of oversized records. Without a flag the key is
+  `keys/master.key` inside the vault. `--status` shows the source, fingerprint,
+  and leftover plaintext (exit 3 when the key is missing or does not match).
+  `--reencrypt [--dry-run]` encrypts data written before encryption was enabled.
+- `TRACE_VAULT_KEY_FILE` — load the key from this file instead of the
+  configured source. It must match the vault's pinned key fingerprint.
+- `backup --out DIR [--include-key]` — the key is copied only with
+  `--include-key`; otherwise a warning reminds you to back it up separately.
+- `restore --from FILE --to DIR` — an existing `DIR` is moved aside and kept,
+  never deleted. Restoring onto the vault running the restore is refused.
+- `config --set index_sealed_payloads --value true` — index the redacted text
+  of encrypted records in search (off by default).
+
+See docs/adr/0012-encryption-at-rest.md.
+
 ## Enrollment
 
 Installing the binary does nothing until `enroll --commit`. `enroll` without

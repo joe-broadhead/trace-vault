@@ -427,37 +427,46 @@ fn tombstone_blocks_tool_resurrection_on_reingest() {
 #[test]
 fn backup_restore_roundtrip() {
     let dir = tempdir().unwrap();
-    let bak = tempdir().unwrap();
+    let bak_parent = tempdir().unwrap();
+    // A fresh destination is created owner-only.
+    let bak = bak_parent.path().join("backups");
     let restored = tempdir().unwrap();
     let v = Vault::init(dir.path()).unwrap();
     v.set_config("theme", "dark").unwrap();
     let blobs = dir.path().join("blobs").join("ab");
     fs::create_dir_all(&blobs).unwrap();
     fs::write(blobs.join("abblobhash"), b"blob-bytes").unwrap();
-    let rep = v.backup_to(bak.path()).unwrap();
+    let rep = v.backup_to(&bak, Default::default()).unwrap();
     assert!(rep.path.exists());
+    assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    let man = bak.join(format!("vault-backup-{}.manifest.json", rep.backup_id));
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&man).unwrap()).unwrap();
+    assert_eq!(manifest["blob_file_count"], 1);
+    assert_eq!(manifest["encryption_key_included"], false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&bak), 0o700);
         assert_eq!(mode(&rep.path), 0o600);
-        let man = bak
-            .path()
-            .join(format!("vault-backup-{}.manifest.json", rep.backup_id));
         assert_eq!(mode(&man), 0o600);
         let blob = bak
-            .path()
             .join(format!("blobs-{}", rep.backup_id))
             .join("ab")
             .join("abblobhash");
         assert_eq!(mode(&blob), 0o600);
     }
     assert!(
-        bak.path().join(format!("blobs-{}", rep.backup_id)).exists(),
+        bak.join(format!("blobs-{}", rep.backup_id)).exists(),
         "backup must copy blobs sibling"
     );
-    let path = v.restore_from(&rep.path, restored.path()).unwrap();
-    let v2 = Vault::open(&path).unwrap();
+    // An existing empty directory is simply replaced.
+    let restored_rep = v
+        .restore_from_with_reproject(&rep.path, restored.path(), |_| Ok(()))
+        .unwrap();
+    assert_eq!(restored_rep.replaced_tree, None);
+    let v2 = Vault::open(&restored_rep.restored_to).unwrap();
     assert_eq!(v2.get_config("theme").unwrap().as_deref(), Some("dark"));
     assert!(
         restored

@@ -16,9 +16,13 @@ trace-vault support-bundle --out /tmp/tv-support
 
 ## Encryption
 ```sh
-trace-vault encrypt-key
-export TRACE_VAULT_KEY_FILE=~/.trace-vault/keys/master.key
+# Key outside the vault (or --keychain on macOS; no flag = keys/master.key in the vault)
+trace-vault encrypt-key --key-file ~/Keys/trace-vault.key
+trace-vault encrypt-key --status       # source, fingerprint, leftover plaintext
+trace-vault encrypt-key --reencrypt    # encrypt data written before encryption was enabled
 ```
+Back the key up separately: `backup` copies it only with `--include-key`. See
+[Privacy](PRIVACY.md#encryption-boundary) for what is and is not encrypted.
 
 ## Delete one observation
 ```sh
@@ -39,8 +43,10 @@ trace-vault restore --from ~/Backups/trace-vault/vault-backup-....sqlite3 --to /
 - Qualification: `./scripts/fault-kill-harness.sh`
 
 ## Restore
-- `restore` stages into a temp dir, runs `verify`, then renames into place
+- `restore` stages into a temp dir, runs a full-integrity `verify`, rebuilds and reprojects, then renames into place
 - Corrupt backups fail without adopting the destination
+- An existing destination is moved aside and kept (`<name>.pre-restore-<id>`), never deleted
+- See [Disaster recovery](DISASTER_RECOVERY.md) for keys and encrypted vaults
 
 ## Soak (manual)
 Run ingest on a timer for multi-day; watch `status` for raw/session growth and verify weekly.
