@@ -14,6 +14,8 @@ version = "1.0.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0 OR MIT"
+repository = "https://github.com/joe-broadhead/trace-vault"
+homepage = "https://joe-broadhead.github.io/trace-vault/"
 publish = false
 
 [workspace.dependencies]
