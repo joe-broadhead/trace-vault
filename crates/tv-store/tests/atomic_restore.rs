@@ -102,7 +102,7 @@ fn open_tool_half_is_incompleteness_not_verify_or_restore_failure() {
         generation: 1,
         content_fingerprint: Some(hash.hex.clone()),
     };
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src_obj.id,
         0,
@@ -111,6 +111,7 @@ fn open_tool_half_is_incompleteness_not_verify_or_restore_failure() {
         std::slice::from_ref(&rec),
         &[],
         1024,
+        false,
     )
     .unwrap();
     // Production pipeline always writes an observation manifest; unit tests must too
@@ -230,7 +231,7 @@ fn dangling_tool_refs_fail_verify_and_block_restore() {
         parse_reason: None,
         native_json: None,
     };
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src_obj.id,
         0,
@@ -243,6 +244,7 @@ fn dangling_tool_refs_fail_verify_and_block_restore() {
         std::slice::from_ref(&rec),
         &[],
         1024,
+        false,
     )
     .unwrap();
     let raw_id: String = v

@@ -65,7 +65,7 @@ A `justfile` provides the same targets; `make ci` runs the core gate.
 ## Development rules
 
 - Keep provider behavior behind the `Adapter` trait (`crates/tv-adapters/src/sdk.rs`).
-  Adapters emit envelopes + emissions; only `Vault::commit_batch` writes tables.
+  Adapters emit envelopes + emissions; only `Vault::commit_batch_with_opts` writes tables.
 - A new schema change is a **new migration** appended to `MIGRATION_V*`; never edit a
   shipped one. Opening a newer `user_version` fails closed.
 - Derived tables are disposable: wipe + rebuild must reproduce them from raw/canonical.

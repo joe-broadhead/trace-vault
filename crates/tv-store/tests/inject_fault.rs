@@ -72,7 +72,7 @@ fn inject_commit_fail_leaves_cursor_unmoved() {
     let rec = one_rec(&inst.id, &src.id, &run, 1);
 
     // First commit succeeds
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src.id,
         0,
@@ -81,6 +81,7 @@ fn inject_commit_fail_leaves_cursor_unmoved() {
         std::slice::from_ref(&rec),
         &[],
         1024,
+        false,
     )
     .unwrap();
     assert_eq!(v.get_cursor(&src.id).unwrap().position, "100");
@@ -93,7 +94,7 @@ fn inject_commit_fail_leaves_cursor_unmoved() {
         content_fingerprint: None,
     };
     let rec2 = one_rec(&inst.id, &src.id, &run, 2);
-    let err = v.commit_batch(
+    let err = v.commit_batch_with_opts(
         &run,
         &src.id,
         1,
@@ -102,6 +103,7 @@ fn inject_commit_fail_leaves_cursor_unmoved() {
         std::slice::from_ref(&rec2),
         &[],
         1024,
+        false,
     );
     std::env::remove_var("TRACE_VAULT_INJECT_COMMIT_FAIL");
     assert!(err.is_err());
@@ -121,7 +123,7 @@ fn inject_fail_after_batch_index() {
     let run = v.begin_run("{}").unwrap();
     std::env::set_var("TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER", "1");
     let rec = one_rec(&inst.id, &src.id, &run, 1);
-    let r0 = v.commit_batch(
+    let r0 = v.commit_batch_with_opts(
         &run,
         &src.id,
         0,
@@ -134,10 +136,11 @@ fn inject_fail_after_batch_index() {
         std::slice::from_ref(&rec),
         &[],
         1024,
+        false,
     );
     assert!(r0.is_ok());
     let rec2 = one_rec(&inst.id, &src.id, &run, 2);
-    let r1 = v.commit_batch(
+    let r1 = v.commit_batch_with_opts(
         &run,
         &src.id,
         1,
@@ -154,6 +157,7 @@ fn inject_fail_after_batch_index() {
         std::slice::from_ref(&rec2),
         &[],
         1024,
+        false,
     );
     std::env::remove_var("TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER");
     assert!(r1.is_err());

@@ -56,7 +56,7 @@ fn failed_batch_does_not_persist_advanced_cursor() {
         parse_reason: None,
         native_json: None,
     };
-    let err = v.commit_batch(
+    let err = v.commit_batch_with_opts(
         &run,
         "missing_source",
         0,
@@ -65,6 +65,7 @@ fn failed_batch_does_not_persist_advanced_cursor() {
         std::slice::from_ref(&rec),
         &[],
         1024,
+        false,
     );
     assert!(err.is_err(), "expected commit to fail");
     // Cursor for the real source must still be at start (never wrote after).
@@ -122,7 +123,7 @@ fn successful_then_failed_preserves_last_good_cursor() {
         generation: 1,
         content_fingerprint: None,
     };
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src.id,
         0,
@@ -131,6 +132,7 @@ fn successful_then_failed_preserves_last_good_cursor() {
         std::slice::from_ref(&rec),
         &[],
         1024,
+        false,
     )
     .unwrap();
     assert_eq!(v.get_cursor(&src.id).unwrap().position, "20");
@@ -162,7 +164,7 @@ fn successful_then_failed_preserves_last_good_cursor() {
         generation: 1,
         content_fingerprint: None,
     };
-    let _ = v.commit_batch(
+    let _ = v.commit_batch_with_opts(
         &run,
         "nope",
         1,
@@ -171,6 +173,7 @@ fn successful_then_failed_preserves_last_good_cursor() {
         std::slice::from_ref(&rec2),
         &[],
         1024,
+        false,
     );
     // Good source cursor stays at last successful commit.
     assert_eq!(v.get_cursor(&src.id).unwrap().position, "20");

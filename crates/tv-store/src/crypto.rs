@@ -416,8 +416,9 @@ impl Vault {
 
         // 2. SQLite copies of blob-promoted records.
         let index_sealed = self.index_sealed_payloads()?;
+        // Zero the pages freed by replacing plaintext with stubs.
+        self.conn().execute_batch("PRAGMA secure_delete = ON;")?;
         let tx = self.conn().unchecked_transaction()?;
-        tx.execute_batch("PRAGMA secure_delete = ON;")?;
         for (raw_id, content_hash, payload_json) in unsealed {
             let raw_text = match serde_json::from_str::<RawPayload>(&payload_json) {
                 Ok(RawPayload::Blob { hash, .. }) => {
@@ -493,9 +494,9 @@ impl Vault {
         Ok(rep)
     }
 
-    /// Sealed copy of the stored tool metadata, reusing `existing` when it
-    /// already holds the same plaintext (AES-GCM nonces are random, so a fresh
-    /// seal would rewrite an unchanged row on every pass).
+    /// A ciphertext stub for `plaintext`, reusing `existing_sealed` when it
+    /// already opens to the same text: AES-GCM nonces are random, so a fresh
+    /// seal would rewrite an unchanged row on every re-observation.
     pub(crate) fn reuse_or_seal(
         &self,
         key: &VaultKey,
@@ -641,6 +642,36 @@ mod tests {
                 )
                 .unwrap();
         assert_eq!(docs, 1, "opt-in indexes the redacted text");
+        assert!(fx.v.verify().unwrap().ok);
+    }
+
+    /// Deletion by provenance still finds sealed tool rows through the clear
+    /// provenance ids, and removes the encrypted blob.
+    #[test]
+    fn delete_by_provenance_removes_sealed_rows_and_blob() {
+        let mut fx = Fixture::new();
+        let (_keydir, source) = external_key_source();
+        fx.v.enable_encryption(source).unwrap();
+        let line = fx.line(&big_line(MARKER), Some(&tool_meta(MARKER)));
+        fx.commit(&[&line], THRESHOLD, false).unwrap();
+        let plan = fx.v.delete_by_provenance(&line.raw_id, false).unwrap();
+        assert_eq!(plan["tools_affected"], 1);
+        assert_eq!(plan["deletion_state"], "completed", "{plan}");
+        let count = |sql: &str| -> i64 { fx.v.conn().query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM tool_executions"), 0);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM events WHERE payload_sealed=1"),
+            0
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM blobs"), 0);
+        assert!(!fx
+            .dir
+            .path()
+            .join("blobs")
+            .join(&line.hash.hex[..2])
+            .join(&line.hash.hex)
+            .exists());
+        fx.v.rebuild_derived().unwrap();
         assert!(fx.v.verify().unwrap().ok);
     }
 

@@ -18,4 +18,4 @@ tv-store     tv-adapters
 ```
 
 CLI must not contain business logic beyond argument parsing and presentation.
-Adapters cannot open stores outside shared snapshot/reader services or write arbitrary tables — they only emit envelopes + emissions consumed by `Vault::commit_batch`.
+Adapters cannot open stores outside shared snapshot/reader services or write arbitrary tables — they only emit envelopes + emissions consumed by `Vault::commit_batch_with_opts`.

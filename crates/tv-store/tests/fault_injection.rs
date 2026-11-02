@@ -61,7 +61,7 @@ fn crash_boundary_batch_idempotent() {
         content_fingerprint: Some(hash.hex.clone()),
     };
     let s1 = v
-        .commit_batch(
+        .commit_batch_with_opts(
             &run,
             &src.id,
             0,
@@ -70,11 +70,12 @@ fn crash_boundary_batch_idempotent() {
             std::slice::from_ref(&rec),
             &[],
             1024,
+            false,
         )
         .unwrap();
     assert_eq!(s1.inserted, 1);
     let s2 = v
-        .commit_batch(
+        .commit_batch_with_opts(
             &run,
             &src.id,
             1,
@@ -83,6 +84,7 @@ fn crash_boundary_batch_idempotent() {
             std::slice::from_ref(&rec),
             &[],
             1024,
+            false,
         )
         .unwrap();
     assert_eq!(s2.previously_seen, 1);
@@ -135,7 +137,7 @@ fn delete_by_provenance_redacts_and_blocks_search_resurrection() {
         generation: 1,
         content_fingerprint: None,
     };
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src.id,
         0,
@@ -144,6 +146,7 @@ fn delete_by_provenance_redacts_and_blocks_search_resurrection() {
         std::slice::from_ref(&rec),
         &[],
         1024,
+        false,
     )
     .unwrap();
     let raw_id: String = v
@@ -239,7 +242,7 @@ fn delete_by_provenance_tombstones() {
         generation: 1,
         content_fingerprint: None,
     };
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src.id,
         0,
@@ -248,6 +251,7 @@ fn delete_by_provenance_tombstones() {
         std::slice::from_ref(&rec),
         &[],
         1024,
+        false,
     )
     .unwrap();
     let raw_id: String = v
@@ -364,7 +368,7 @@ fn tombstone_blocks_tool_resurrection_on_reingest() {
         generation: 1,
         content_fingerprint: None,
     };
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src.id,
         0,
@@ -373,6 +377,7 @@ fn tombstone_blocks_tool_resurrection_on_reingest() {
         std::slice::from_ref(&rec),
         &[sess_em.clone(), evt_em.clone(), tool_em.clone()],
         1024,
+        false,
     )
     .unwrap();
     let tools_before: i64 = v
@@ -387,7 +392,7 @@ fn tombstone_blocks_tool_resurrection_on_reingest() {
         .unwrap();
     assert_eq!(tools_after_del, 0);
     // Re-commit same raw+emissions — must not resurrect tools.
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src.id,
         1,
@@ -396,6 +401,7 @@ fn tombstone_blocks_tool_resurrection_on_reingest() {
         std::slice::from_ref(&rec),
         &[sess_em, evt_em, tool_em],
         1024,
+        false,
     )
     .unwrap();
     let tools_after_re: i64 = v
@@ -604,7 +610,7 @@ fn post_commit_interrupt_leaves_consistent_counts() {
             generation: 1,
             content_fingerprint: None,
         };
-        v.commit_batch(
+        v.commit_batch_with_opts(
             &run,
             &src.id,
             i as u32,
@@ -613,6 +619,7 @@ fn post_commit_interrupt_leaves_consistent_counts() {
             std::slice::from_ref(&rec),
             &[],
             1024,
+            false,
         )
         .unwrap();
         before = after;

@@ -518,9 +518,10 @@ impl Vault {
         Ok(())
     }
 
-    /// Commit one batch atomically: raw records + optional emissions + cursor.
+    /// Test shorthand for [`Self::commit_batch_with_opts`] without force-rescan.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn commit_batch(
+    pub(crate) fn commit_batch(
         &mut self,
         run_id: &str,
         source_id: &str,
@@ -544,6 +545,9 @@ impl Vault {
         )
     }
 
+    /// Commit one batch atomically: raw records + optional emissions + cursor.
+    /// The only writer of evidence tables.
+    ///
     /// `force_rescan`: lift tombstones for re-observed raw ids (explicit privacy override).
     #[allow(clippy::too_many_arguments)]
     pub fn commit_batch_with_opts(

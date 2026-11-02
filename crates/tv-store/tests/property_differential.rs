@@ -64,7 +64,7 @@ fn insert_n(v: &mut Vault, n: usize, prefix: &str, batch_size: usize) {
             generation: 1,
             content_fingerprint: None,
         };
-        v.commit_batch(
+        v.commit_batch_with_opts(
             &run,
             &src.id,
             batch_index,
@@ -73,6 +73,7 @@ fn insert_n(v: &mut Vault, n: usize, prefix: &str, batch_size: usize) {
             &records,
             &[],
             1024,
+            false,
         )
         .unwrap();
         before = after;

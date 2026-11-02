@@ -322,7 +322,9 @@ impl ContextPack {
         Ok(())
     }
 
-    /// Verify both `pack_id` and `integrity.hex`.
+    /// Verify both `pack_id` and `integrity.hex`. The hash is unkeyed, so this
+    /// detects corruption and accidental edits; it does not prove a pack was
+    /// not altered and re-sealed.
     pub fn verify_integrity(&self) -> bool {
         match (self.expected_pack_id(), self.expected_integrity_hex()) {
             (Ok(id), Ok(hex)) => id == self.pack_id && hex == self.integrity.hex,
@@ -554,8 +556,10 @@ mod tests {
         assert!(b.verify_integrity());
     }
 
+    /// Integrity is an unkeyed SHA-256: it detects corruption and accidental
+    /// edits, nothing more.
     #[test]
-    fn tamper_fails_verification() {
+    fn unsealed_edit_fails_verification() {
         let mut a = ContextPack::new_empty("2026-01-01T00:00:00Z");
         a.seal().unwrap();
         a.turns.push(PackTurn {
@@ -567,6 +571,24 @@ mod tests {
             truncated: None,
         });
         assert!(!a.verify_integrity());
+    }
+
+    /// Anyone can re-seal an edited pack: `verify_integrity` is corruption
+    /// detection, not tamper evidence.
+    #[test]
+    fn resealed_edit_passes_unkeyed_integrity() {
+        let mut a = ContextPack::new_empty("2026-01-01T00:00:00Z");
+        a.seal().unwrap();
+        a.turns.push(PackTurn {
+            role: TurnRole::User,
+            text: "injected".into(),
+            at: None,
+            source_event_id: None,
+            trust: TurnTrust::User,
+            truncated: None,
+        });
+        a.seal().unwrap();
+        assert!(a.verify_integrity());
     }
 
     #[test]
