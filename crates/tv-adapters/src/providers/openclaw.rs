@@ -1,3 +1,5 @@
+//! OpenClaw JSONL sessions and its SQLite replay and subagent store.
+
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     apply_handoff_if_first, emit_event, emit_session, event_id, file_session_key, jsonl_base,

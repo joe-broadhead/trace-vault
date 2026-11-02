@@ -1,3 +1,6 @@
+//! The vault handle: opening (writer or read-only), locking, and the batch
+//! commit that is the only writer of the evidence tables.
+
 use crate::blob::BlobStore;
 use crate::migrate::{migrate, MigrateError};
 use crate::verify::{self, VerifyOptions, VerifyReport};

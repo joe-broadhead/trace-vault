@@ -1,3 +1,5 @@
+//! The clock the vault reads: current UTC time.
+
 use chrono::{DateTime, Utc};
 
 /// Current UTC timestamp. The single time primitive in the domain: the

@@ -1,3 +1,5 @@
+//! The registered adapters, looked up by provider id.
+
 use crate::providers::{
     ClaudeCodeAdapter, CodexAdapter, DshAdapter, GooseAdapter, GrokAdapter, HermesAdapter,
     OpenClawAdapter, OpenCodeAdapter, PiAdapter, PiDurableAdapter, PrimeAdapter,
@@ -40,11 +42,14 @@ pub fn canonical_provider(name: &str) -> &str {
     }
 }
 
+/// The adapter for a provider id or one of its aliases (`claude`,
+/// `opencode2`).
 pub fn get(name: &str) -> Option<&'static dyn Adapter> {
     let reg = REGISTRY.get_or_init(build);
     reg.get(canonical_provider(name)).map(|b| b.as_ref())
 }
 
+/// Every registered adapter's capability manifest.
 pub fn list_manifests() -> Vec<crate::capability::CapabilityManifest> {
     let reg = REGISTRY.get_or_init(build);
     let mut names: Vec<_> = reg.keys().cloned().collect();

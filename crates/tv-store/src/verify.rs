@@ -121,6 +121,7 @@ pub struct VerifyReport {
     pub notes: Vec<String>,
 }
 
+/// Check the vault's integrity without changing it. See [`Vault::verify_with`].
 pub fn verify(vault: &Vault, opts: VerifyOptions) -> Result<VerifyReport, String> {
     let conn = vault.conn();
     let root: &Path = &vault.root;

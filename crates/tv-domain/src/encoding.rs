@@ -1,3 +1,6 @@
+//! Canonical JSON encoding (sorted keys, no insignificant whitespace) used for
+//! every content hash and deterministic id, and SQLite file URIs.
+
 use crate::error::{DomainError, DomainResult};
 use serde::Serialize;
 use serde_json::{Map, Value};

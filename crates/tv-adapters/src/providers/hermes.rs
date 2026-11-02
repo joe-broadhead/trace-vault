@@ -1,3 +1,5 @@
+//! Hermes SQLite state database.
+
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     apply_handoff_if_first, emit_event, emit_session, event_id, not_jsonl, open_ro, raw_envelope,

@@ -1,9 +1,9 @@
 //! Deterministic Context Pack construction from sealed canonical evidence.
 //!
 //! See `tv_domain::context_pack` for the wire contract and
-//! `docs/contracts/context-pack.v1.schema.json` for the frozen schema. This
+//! `docs/contracts/context-pack.v1.schema.json` for the schema (additive within v1). This
 //! module is read-only: it never mutates canonical or raw tables. Event
-//! payloads are read only through [`Vault::pack_session_events`].
+//! payloads are read only through `Vault::pack_session_events`.
 //!
 //! Composition:
 //! 1. Resolve selectors to origin segments; a selector that resolves to

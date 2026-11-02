@@ -1,3 +1,6 @@
+//! Read-only snapshots of a provider's SQLite database, so ingest never reads
+//! the live file, and the inventory that `verify` checks against.
+
 use rusqlite::backup::StepResult;
 use rusqlite::Connection;
 use std::fs;

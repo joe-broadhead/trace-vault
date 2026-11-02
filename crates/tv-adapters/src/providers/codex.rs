@@ -1,3 +1,5 @@
+//! Codex rollout JSONL files (`~/.codex/sessions`).
+
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     emit_event, emit_session, emit_tool, event_id, file_session_key, jsonl_base,

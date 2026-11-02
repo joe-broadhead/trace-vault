@@ -393,7 +393,7 @@ enum Command {
         /// Directory to write the backup to
         #[arg(long, value_name = "DIR")]
         out: PathBuf,
-        /// Copy the encryption key into the backup (keys-<id>/master.key)
+        /// Copy the encryption key into the backup (`keys-<id>/master.key`)
         #[arg(long)]
         include_key: bool,
     },

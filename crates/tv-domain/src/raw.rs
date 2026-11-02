@@ -1,3 +1,5 @@
+//! Raw records: the exact native bytes, their hash and where they came from.
+
 use crate::hash::ContentHash;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

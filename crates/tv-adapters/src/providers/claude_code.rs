@@ -1,3 +1,6 @@
+//! Claude Code JSONL sessions (`~/.claude/projects`), including subagent
+//! (sidechain) sessions.
+
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     emit_event, emit_session, emit_tool, event_id, jsonl_base, message_leading_text, session_id,

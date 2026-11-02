@@ -1,3 +1,5 @@
+//! One module per supported provider, plus the helpers they share.
+
 pub mod claude_code;
 pub mod codex;
 pub mod common;

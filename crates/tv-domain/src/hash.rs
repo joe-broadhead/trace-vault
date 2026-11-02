@@ -1,3 +1,5 @@
+//! Content hashes: the algorithm and hex digest stored with every raw record.
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

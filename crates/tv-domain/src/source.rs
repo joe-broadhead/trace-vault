@@ -1,3 +1,6 @@
+//! Installations, source objects and cursors: what was read, from where, and
+//! how far.
+
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 

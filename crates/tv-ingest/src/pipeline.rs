@@ -1,3 +1,6 @@
+//! The ingest pass: discover, read each source from its cursor, and commit
+//! batches with their cursors.
+
 use crate::config::IngestConfig;
 use crate::discover::{discover_sources, WALK_ROOT_REFUSED};
 use crate::jsonl::{file_fingerprint, JsonlItem, JsonlReader};
@@ -239,6 +242,12 @@ fn boundary_covers(cb: &str, pos: u64) -> bool {
         == Some(pos)
 }
 
+/// Run one ingest pass over `cfg.roots` into `vault`, which must be a writer.
+///
+/// Each source is read from its cursor and committed in batches, each atomic
+/// with its cursor. A failing source is reported in
+/// [`IngestOutcome::errors`] and the others still run (unless
+/// `cfg.fail_fast`). The derived projections are not rebuilt here.
 pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, String> {
     ingest_within(vault, cfg, MAX_BATCHES_PER_PASS)
 }

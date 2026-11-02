@@ -467,7 +467,7 @@ fn parse_jsonl_value(line: &JsonlLine) -> Result<Value, String> {
 
 /// Normalize one JSONL line. `user_text` returns the text a user-authored
 /// message line starts with, and `None` for every other line; it decides where
-/// a handoff marker counts (see [`apply_jsonl_handoff`]).
+/// a handoff marker counts (see `apply_jsonl_handoff`).
 pub fn jsonl_base(
     ctx: &AdapterContext,
     line: &JsonlLine,

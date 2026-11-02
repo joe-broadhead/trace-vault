@@ -1,3 +1,6 @@
+//! Discovery: walk roots, classify each file by provider, and decide whether
+//! it is ingested, skipped or rejected.
+
 use crate::config::{walk_root_refusal, IngestConfig};
 use std::path::Path;
 use tv_adapters::registry;
@@ -30,6 +33,7 @@ impl DiscoveryReport {
     }
 }
 
+/// True when a discovery `reason` marks a file no provider claims.
 pub fn is_unrecognized(reason: &str) -> bool {
     reason.starts_with(UNRECOGNIZED)
 }
@@ -62,6 +66,9 @@ fn pruned(entry: &DirEntry) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case("opencode"))
 }
 
+/// Walk `cfg.roots` and decide, for every file, whether it is ingested and by
+/// which provider, or why it is skipped or rejected. Reads no file contents
+/// beyond what classification needs, and writes nothing.
 pub fn discover_sources(cfg: &IngestConfig) -> DiscoveryReport {
     let installation = make_installation(cfg.roots.clone());
     let mut results = Vec::new();

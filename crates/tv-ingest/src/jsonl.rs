@@ -1,3 +1,6 @@
+//! Append-only JSONL reading from a byte cursor, and file fingerprints that
+//! tell an append from a rewrite.
+
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::File;

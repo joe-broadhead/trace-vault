@@ -1,3 +1,6 @@
+//! Generic reference adapters for `.jsonl` and SQLite files no provider
+//! claims. Used only with `--include-unrecognized`, and by conformance tests.
+
 use crate::capability::CapabilityManifest;
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use serde_json::{json, Value};
