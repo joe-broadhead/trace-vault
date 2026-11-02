@@ -3,9 +3,13 @@
 //! `--commit` writes that file with `bootstrap: in_progress` before the pass
 //! and installs a user launchd or systemd unit unless `--no-supervisor` is set
 //! or the host is Windows. `bootstrap` becomes `complete` only after a pass
-//! exits 0. A killed pass leaves the file so `sync --enrolled` can resume.
-//! Enrolled passes do not record roots. Unenroll removes the policy, a
-//! recorded unit, and the supervisor logs. It does not remove vault evidence.
+//! over every enrolled root exits 0, from `enroll --commit` or from a resumed
+//! `sync --enrolled`. A killed pass leaves the file so `sync --enrolled` can
+//! resume. Enrolled passes do not record roots, and each root is read only
+//! by its own provider's adapter. The unit sets no log paths: the job's
+//! output is discarded (launchd) or kept by the user journal (systemd), and
+//! `supervisor.log` is the record. Unenroll removes the policy, a recorded
+//! unit, and `supervisor.log{,.1}`. It does not remove vault evidence.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -15,8 +19,8 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use tv_ingest::{
-    bind_dsh_roots, ingest, machine_roots_in, IngestConfig, MachineRoot, MachineRoots,
-    MachineRootsOpts, RefusedRoot, RootOrigin, ENROLLABLE_PROVIDERS,
+    bind_dsh_roots, ingest, machine_roots_in, walk_root_refusal, IngestConfig, MachineRoot,
+    MachineRoots, MachineRootsOpts, RefusedRoot, RootOrigin, ENROLLABLE_PROVIDERS,
 };
 use tv_store::vault::StoreError;
 use tv_store::Vault;
@@ -467,7 +471,24 @@ pub(crate) fn command_sync_enrolled(home: &Path, vault_dir: &Path, args: &SyncAr
     }
     eprint_paths(&ordered);
     let stop = run_enrolled_pass(vault_dir, &ordered, args.batch_size)?;
+    // A resumed bootstrap completes on the first clean pass over every
+    // enrolled root. A `--root` pass covers only part of the set.
+    let clean = matches!(stop, PassStop::Completed { any_error: false });
+    if clean && file.bootstrap == Bootstrap::InProgress && args.only_roots.is_empty() {
+        complete_bootstrap(vault_dir, &file)?;
+    }
     Ok(sync_status(stop))
+}
+
+/// Mark `loaded` complete unless the policy changed on disk during the pass.
+/// A concurrent `enroll --commit` or `unenroll` wins.
+fn complete_bootstrap(vault_dir: &Path, loaded: &EnrollmentFile) -> Result<()> {
+    if load_enrollment_file(&enrollment_path(vault_dir))?.as_ref() != Some(loaded) {
+        return Ok(());
+    }
+    let mut file = loaded.clone();
+    file.bootstrap = Bootstrap::Complete;
+    write_enrollment_file(vault_dir, &file)
 }
 
 fn preflight(args: &EnrollArgs, home: &Path) -> Result<Prepared> {
@@ -510,7 +531,7 @@ fn checked_intervals(raw: &[String]) -> Result<BTreeMap<String, u64>> {
 }
 
 /// Missing paths fail before canonicalize. A symlink, a trailing slash, or
-/// `..` that lands on the home directory or `/` is the same refusal.
+/// `..` that lands on a refused directory is the same refusal.
 fn accepted_explicit_root(path: &Path, home: &Path) -> Result<PathBuf> {
     if !path.exists() {
         bail!("--root does not exist: {}", path.display());
@@ -521,23 +542,28 @@ fn accepted_explicit_root(path: &Path, home: &Path) -> Result<PathBuf> {
     let canon = path
         .canonicalize()
         .with_context(|| format!("canonicalize {}", path.display()))?;
-    if let Ok(home) = home.canonicalize() {
-        if canon == home {
-            bail!(
-                "--root is the home directory and is refused: {}",
-                path.display()
-            );
-        }
-    }
-    if let Ok(fs_root) = Path::new("/").canonicalize() {
-        if canon == fs_root {
-            bail!(
-                "--root is the filesystem root and is refused: {}",
-                path.display()
-            );
-        }
+    if let Some(why) = root_refusal(&canon, home) {
+        bail!(
+            "--root is refused because {why}: {}; enroll a store directory below it",
+            path.display()
+        );
     }
     Ok(canon)
+}
+
+/// Why a canonical path cannot be an enrolled root: home, `/`, a directory
+/// that contains home, or a mount point.
+fn root_refusal(canon: &Path, home: &Path) -> Option<&'static str> {
+    if home.canonicalize().is_ok_and(|home| canon == home) {
+        return Some("it is the home directory");
+    }
+    if Path::new("/")
+        .canonicalize()
+        .is_ok_and(|fs_root| canon == fs_root)
+    {
+        return Some("it is the filesystem root");
+    }
+    walk_root_refusal(canon, Some(home))
 }
 
 fn accepted_exclude_root(path: &Path) -> Result<PathBuf> {
@@ -612,34 +638,21 @@ fn validate_enrollment(file: &EnrollmentFile, home: &Path) -> Result<()> {
         }
     }
     for root in &file.explicit_roots {
-        if root_is_home_or_fs(root, home)? {
+        if !root.exists() {
+            continue;
+        }
+        let canon = root
+            .canonicalize()
+            .with_context(|| format!("canonicalize {}", root.display()))?;
+        if let Some(why) = root_refusal(&canon, home) {
             bail!(
-                "enrollment explicit root is the home directory or filesystem root and is refused: {}",
+                "enrollment explicit root is refused because {why}: {}; \
+                 re-run `trace-vault enroll --commit` with a store directory below it",
                 root.display()
             );
         }
     }
     Ok(())
-}
-
-fn root_is_home_or_fs(path: &Path, home: &Path) -> Result<bool> {
-    if !path.exists() {
-        return Ok(false);
-    }
-    let canon = path
-        .canonicalize()
-        .with_context(|| format!("canonicalize {}", path.display()))?;
-    if let Ok(home) = home.canonicalize() {
-        if canon == home {
-            return Ok(true);
-        }
-    }
-    if let Ok(fs_root) = Path::new("/").canonicalize() {
-        if canon == fs_root {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn resolve_roots(
@@ -828,6 +841,11 @@ fn ingest_one(vault: &mut Vault, root: &MachineRoot, batch_size: usize) -> Resul
         record_roots: false,
         ..IngestConfig::default()
     };
+    // A conventional or bot root is that provider's store, whatever its path
+    // looks like. Operator roots (`tracked`, `explicit`) are classified.
+    if ENROLLABLE_PROVIDERS.contains(&root.provider.as_str()) {
+        cfg.providers = Some(vec![root.provider.clone()]);
+    }
     bind_dsh_roots(&mut cfg, Some(root.provider.as_str()));
     let providers = vault.get_config("exclude_providers")?;
     let paths = vault.get_config("exclude_path_substrings")?;
@@ -1809,7 +1827,7 @@ fn append_supervisor_log(vault_dir: &Path, line: &str) -> Result<()> {
 }
 
 fn remove_supervisor_logs(vault_dir: &Path) {
-    for name in ["supervisor.log", "supervisor.log.1", "supervisor.stdio.log"] {
+    for name in ["supervisor.log", "supervisor.log.1"] {
         let _ = fs::remove_file(vault_dir.join(name));
     }
 }
@@ -1961,7 +1979,7 @@ mod tests {
     }
 
     fn copy_pi(home: &Path) -> PathBuf {
-        let dest_dir = home.join(".pi");
+        let dest_dir = home.join(".pi/agent/sessions");
         fs::create_dir_all(&dest_dir).unwrap();
         let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/providers/pi/session.jsonl");
@@ -2261,7 +2279,6 @@ mod tests {
         assert!(vault.path().join("blobs").exists());
         assert!(!vault.path().join("supervisor.log").exists());
         assert!(!vault.path().join("supervisor.log.1").exists());
-        assert!(!vault.path().join("supervisor.stdio.log").exists());
         assert_eq!(command_unenroll(vault.path()).unwrap(), 0);
 
         let vault = tempfile::tempdir().unwrap();
@@ -2968,7 +2985,6 @@ mod tests {
         .unwrap();
         fs::write(vault.path().join("supervisor.log"), b"old\n").unwrap();
         fs::write(vault.path().join("supervisor.log.1"), b"older\n").unwrap();
-        fs::write(vault.path().join("supervisor.stdio.log"), b"stdio\n").unwrap();
         let sqlite = fs::read(vault.path().join("vault.sqlite3")).unwrap();
         let _guard = install_seam(seam_ok(SupervisorHost::Launchd, None));
         assert_eq!(command_unenroll(vault.path()).unwrap(), 0);
@@ -2976,7 +2992,6 @@ mod tests {
         assert!(!plist.exists());
         assert!(!vault.path().join("supervisor.log").exists());
         assert!(!vault.path().join("supervisor.log.1").exists());
-        assert!(!vault.path().join("supervisor.stdio.log").exists());
         assert_eq!(
             fs::read(vault.path().join("vault.sqlite3")).unwrap(),
             sqlite
@@ -3125,5 +3140,121 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("at least 15"), "{err}");
+    }
+
+    fn in_progress_policy(providers: &[&str]) -> Vec<u8> {
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&provider_policy(providers, false)).unwrap();
+        value["bootstrap"] = serde_json::json!("in_progress");
+        serde_json::to_vec_pretty(&value).unwrap()
+    }
+
+    fn bootstrap_on_disk(vault: &Path) -> serde_json::Value {
+        let value: serde_json::Value =
+            serde_json::from_slice(&fs::read(enrollment_path(vault)).unwrap()).unwrap();
+        value["bootstrap"].clone()
+    }
+
+    /// L1: a resumed bootstrap completes on the first clean `sync --enrolled`
+    /// over every root. A narrowed pass does not complete it.
+    #[test]
+    fn clean_sync_enrolled_completes_a_resumed_bootstrap() {
+        let home = tempfile::tempdir().unwrap();
+        let pi = copy_pi(home.path());
+        let vault = tempfile::tempdir().unwrap();
+        fs::write(enrollment_path(vault.path()), in_progress_policy(&["pi"])).unwrap();
+
+        let code = command_sync_enrolled(
+            home.path(),
+            vault.path(),
+            &SyncArgs {
+                only_roots: vec![pi],
+                batch_size: 64,
+            },
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(bootstrap_on_disk(vault.path()), "in_progress");
+
+        let (code, log) = sync_enrolled(home.path(), vault.path());
+        assert_eq!(code, 0, "{log}");
+        assert_eq!(bootstrap_on_disk(vault.path()), "complete");
+    }
+
+    #[test]
+    fn failed_sync_enrolled_leaves_bootstrap_in_progress() {
+        let home = tempfile::tempdir().unwrap();
+        let session = home.path().join(".dsh/sessions/proj/sess");
+        fs::create_dir_all(&session).unwrap();
+        fs::write(session.join("session.jsonl.zstd"), b"not-a-zstd-frame").unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        fs::write(enrollment_path(vault.path()), in_progress_policy(&["dsh"])).unwrap();
+        let (code, log) = sync_enrolled(home.path(), vault.path());
+        assert_eq!(code, 2, "{log}");
+        assert_eq!(bootstrap_on_disk(vault.path()), "in_progress");
+    }
+
+    /// TV-13: a bot store is read by its own provider even when its path names
+    /// no provider. An OpenClaw `state_dir` is any absolute directory.
+    #[test]
+    fn enrolled_bot_state_dir_is_read_as_its_provider() {
+        if std::env::var_os("HARNESS_RELAY_BOTS_DIR").is_some() {
+            // Reading that directory would leave the temp home's profile unseen.
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let state = home.path().join("var/data/state");
+        fs::create_dir_all(&state).unwrap();
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/providers/openclaw/openclaw.sqlite");
+        fs::copy(&src, state.join("store.sqlite")).unwrap();
+        let bots = home.path().join(".harness-relay/bots");
+        fs::create_dir_all(&bots).unwrap();
+        fs::write(
+            bots.join("claw.toml"),
+            format!("[openclaw]\nstate_dir = \"{}\"\n", state.display()),
+        )
+        .unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        fs::write(
+            enrollment_path(vault.path()),
+            provider_policy(&["openclaw"], true),
+        )
+        .unwrap();
+        let (code, log) = sync_enrolled(home.path(), vault.path());
+        assert_eq!(code, 0, "{log}");
+        let opened = Vault::open(vault.path()).unwrap();
+        let providers: Vec<String> = opened
+            .conn()
+            .prepare("SELECT DISTINCT provider FROM source_objects")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(providers, vec!["openclaw".to_string()]);
+    }
+
+    #[test]
+    fn a_root_that_contains_home_is_refused() {
+        let parent = tempfile::tempdir().unwrap();
+        let home = parent.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let err = command_enroll(
+            &home,
+            &home.join("vault"),
+            &EnrollArgs {
+                mode: EnrollMode::Preview,
+                roots: vec![parent.path().to_path_buf()],
+                ..EnrollArgs::default()
+            },
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("contains the home directory"),
+            "{err}"
+        );
     }
 }

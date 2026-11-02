@@ -1,5 +1,5 @@
 use crate::config::IngestConfig;
-use crate::discover::discover_sources;
+use crate::discover::{discover_sources, WALK_ROOT_REFUSED};
 use crate::jsonl::{file_fingerprint, JsonlItem, JsonlReader};
 use crate::sqlite_snap::{
     cleanup_snapshot, compose_content_fingerprint, compose_fp_full, extract_tag,
@@ -34,6 +34,9 @@ pub struct IngestOutcome {
     pub stats: IngestStats,
     pub sources_processed: usize,
     pub discoveries: Vec<DiscoverySummary>,
+    /// Files skipped because no provider claims them. They are ingested only
+    /// with `include_unrecognized`.
+    pub unrecognized: u64,
     pub errors: Vec<String>,
 }
 
@@ -245,6 +248,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
     };
     upserted.map_err(|e| e.to_string())?;
 
+    let unrecognized = report.unrecognized();
     let mut discoveries = Vec::new();
     for r in &report.results {
         discoveries.push(DiscoverySummary {
@@ -259,7 +263,13 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         .begin_run(&serde_json::to_string(cfg).unwrap())
         .map_err(|e| e.to_string())?;
     let mut total = IngestStats::default();
-    let mut errors = Vec::new();
+    // A refused walk root read nothing; say so instead of reporting a clean pass.
+    let mut errors: Vec<String> = report
+        .results
+        .iter()
+        .filter(|r| r.reason.starts_with(WALK_ROOT_REFUSED))
+        .map(|r| r.reason.clone())
+        .collect();
     let mut sources_processed = 0usize;
     let mut sources_failed = 0usize;
 
@@ -286,19 +296,12 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             }
         }
 
-        let adapter = match registry::get(&src.provider) {
-            Some(a) => a,
-            None => {
-                if matches!(src.kind, SourceKind::JsonlFile) {
-                    registry::get("reference").unwrap()
-                } else if matches!(src.kind, SourceKind::SqliteDb) {
-                    registry::get("reference-sqlite").unwrap()
-                } else {
-                    errors.push(format!("no adapter for provider {}", src.provider));
-                    sources_failed += 1;
-                    continue;
-                }
-            }
+        // Discovery names a registered provider, or `reference` only when
+        // unrecognized files were opted in.
+        let Some(adapter) = registry::get(&src.provider) else {
+            errors.push(format!("no adapter for provider {}", src.provider));
+            sources_failed += 1;
+            continue;
         };
 
         // Always load last *committed* cursor from the vault. Never advance past
@@ -1000,6 +1003,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         stats: total,
         sources_processed,
         discoveries,
+        unrecognized,
         errors,
     })
 }
@@ -1026,6 +1030,8 @@ mod tests {
         let cfg = IngestConfig {
             roots: vec![dir.to_path_buf()],
             force_rescan,
+            // `events.sqlite` belongs to no provider.
+            include_unrecognized: true,
             ..IngestConfig::default()
         };
         ingest(vault, &cfg).unwrap()
@@ -1422,5 +1428,22 @@ mod tests {
             decoded,
             "unchanged log decoded"
         );
+    }
+
+    /// A refused walk root reads nothing and says why.
+    #[test]
+    fn a_refused_walk_root_is_an_error_not_a_clean_pass() {
+        let vault_dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::init(vault_dir.path()).unwrap();
+        let out = ingest_dir(&mut vault, std::path::Path::new("/"), false);
+        assert_eq!(out.sources_processed, 0);
+        assert!(
+            out.errors
+                .iter()
+                .any(|e| e.starts_with(WALK_ROOT_REFUSED) && e.contains("such as")),
+            "{:?}",
+            out.errors
+        );
+        assert_eq!(run_state(&vault, &out.run_id), "failed");
     }
 }

@@ -1,22 +1,72 @@
-use crate::config::IngestConfig;
+use crate::config::{home_dir, walk_root_refusal, IngestConfig};
 use std::path::Path;
+use tv_adapters::registry;
 use tv_domain::ids::source_id;
 use tv_domain::source::{
     make_installation, path_portable, DiscoveryDecision, DiscoveryResult, Installation, SourceKind,
     SourceObject,
 };
 use tv_store::{confine_path, is_hostile_path};
-use walkdir::WalkDir;
+use walkdir::{DirEntry, WalkDir};
+
+/// Reason prefix for a file no provider claims. See [`is_unrecognized`].
+pub const UNRECOGNIZED: &str = "unrecognized";
+
+/// Reason prefix for a root that discovery refuses to walk.
+pub const WALK_ROOT_REFUSED: &str = "walk root refused";
 
 pub struct DiscoveryReport {
     pub installation: Installation,
     pub results: Vec<DiscoveryResult>,
 }
 
+impl DiscoveryReport {
+    /// Files skipped because no provider claims them.
+    pub fn unrecognized(&self) -> u64 {
+        self.results
+            .iter()
+            .filter(|r| is_unrecognized(&r.reason))
+            .count() as u64
+    }
+}
+
+pub fn is_unrecognized(reason: &str) -> bool {
+    reason.starts_with(UNRECOGNIZED)
+}
+
+/// Directories that never hold agent traces and can be very large. OpenCode's
+/// `snapshot/` (git object stores) is pruned only inside an `opencode` store.
+const PRUNED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    ".cache",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".tox",
+];
+
+fn pruned(entry: &DirEntry) -> bool {
+    if entry.depth() == 0 || !entry.file_type().is_dir() {
+        return false;
+    }
+    let name = entry.file_name().to_string_lossy();
+    if PRUNED_DIRS.iter().any(|dir| name.eq_ignore_ascii_case(dir)) {
+        return true;
+    }
+    name == "snapshot"
+        && entry
+            .path()
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|p| p.eq_ignore_ascii_case("opencode"))
+}
+
 pub fn discover_sources(cfg: &IngestConfig) -> DiscoveryReport {
     let installation = make_installation(cfg.roots.clone());
     let mut results = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
+    let home = home_dir();
 
     for root in &cfg.roots {
         if !root.exists() {
@@ -27,8 +77,26 @@ pub fn discover_sources(cfg: &IngestConfig) -> DiscoveryReport {
             });
             continue;
         }
+        if let Some(why) = walk_root_refusal(root, home.as_deref()) {
+            results.push(DiscoveryResult {
+                source: None,
+                decision: DiscoveryDecision::Rejected,
+                reason: format!(
+                    "{WALK_ROOT_REFUSED}: {} ({why}); pass a provider's session \
+                     directory such as ~/.claude/projects instead",
+                    root.display()
+                ),
+            });
+            continue;
+        }
+        let root_marker = store_marker(root);
         // Depth 16 covers Claude project/subagent trees and Pi session folders.
-        for entry in WalkDir::new(root).follow_links(false).max_depth(16) {
+        let walk = WalkDir::new(root)
+            .follow_links(false)
+            .max_depth(16)
+            .into_iter()
+            .filter_entry(|entry| !pruned(entry));
+        for entry in walk {
             let Ok(entry) = entry else { continue };
             let path = entry.path();
             if !path.is_file() {
@@ -55,7 +123,8 @@ pub fn discover_sources(cfg: &IngestConfig) -> DiscoveryReport {
             if !seen_paths.insert(path.to_path_buf()) {
                 continue;
             }
-            if let Some(r) = classify_file(&installation, path, cfg) {
+            let rel = path.strip_prefix(root).unwrap_or(path);
+            if let Some(r) = classify_file(&installation, path, rel, root_marker, cfg) {
                 results.push(r);
             }
         }
@@ -71,6 +140,63 @@ enum DshFile {
     Include { zstd: bool },
     Skip(String),
     NotDsh,
+}
+
+/// Store directories whose names identify a provider. The innermost match in
+/// a path wins, so a Grok store under `~/code/claude-tools` is Grok.
+/// `providers/<id>` is the layout of the committed fixtures.
+const STORE_MARKERS: &[(&[&str], &str)] = &[
+    (&[".harness-relay", "pi-durable"], "pi-durable"),
+    (&[".local", "share", "opencode"], "opencode"),
+    (&[".local", "share", "goose"], "goose"),
+    (&[".claude"], "claude-code"),
+    (&[".codex"], "codex"),
+    (&[".grok"], "grok"),
+    (&[".pi"], "pi"),
+    (&[".prime"], "prime"),
+    (&[".openclaw"], "openclaw"),
+    (&[".hermes"], "hermes"),
+    (&[".dsh"], "dsh"),
+    (&["providers", "pi"], "pi"),
+    (&["providers", "claude-code"], "claude-code"),
+    (&["providers", "codex"], "codex"),
+    (&["providers", "grok"], "grok"),
+    (&["providers", "opencode"], "opencode"),
+    (&["providers", "hermes"], "hermes"),
+    (&["providers", "openclaw"], "openclaw"),
+    (&["providers", "goose"], "goose"),
+    (&["providers", "prime"], "prime"),
+    (&["providers", "pi-durable"], "pi-durable"),
+    (&["providers", "dsh"], "dsh"),
+];
+
+/// Provider of the innermost store directory in `dir`, if any.
+fn store_marker(dir: &Path) -> Option<&'static str> {
+    let parts: Vec<String> = dir
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    (1..=parts.len()).rev().find_map(|end| {
+        STORE_MARKERS.iter().find_map(|(marker, provider)| {
+            let marker_len = marker.len();
+            (end >= marker_len && parts[end - marker_len..end] == **marker).then_some(*provider)
+        })
+    })
+}
+
+/// `provider` has an adapter that reads `kind`.
+fn reads_kind(provider: &str, kind: &SourceKind) -> bool {
+    let wanted = match kind {
+        SourceKind::JsonlFile => "jsonl_file",
+        SourceKind::SqliteDb => "sqlite_db",
+    };
+    registry::get(provider).is_some_and(|adapter| {
+        adapter
+            .capabilities()
+            .source_kinds
+            .iter()
+            .any(|k| k == wanted)
+    })
 }
 
 fn normalized_root(root: &Path) -> String {
@@ -90,8 +216,10 @@ fn path_under(path_l: &str, root_norm: &str) -> bool {
             || path_l.as_bytes().get(root_norm.len()) == Some(&b'/'))
 }
 
-fn dsh_tree(path_l: &str, cfg: &IngestConfig) -> bool {
-    if path_l.contains("/.dsh/") || path_l.contains("/providers/dsh/") {
+/// `rel_l` is the file's path below its root, as `/a/b/file`. The root's own
+/// store marker is `root_marker`.
+fn dsh_tree(path_l: &str, rel_l: &str, root_marker: Option<&str>, cfg: &IngestConfig) -> bool {
+    if root_marker == Some("dsh") || rel_l.contains("/.dsh/") || rel_l.contains("/providers/dsh/") {
         return true;
     }
     // A bot `[dsh] home` is not under a directory named `.dsh`. The caller
@@ -124,8 +252,15 @@ fn dsh_generation(name: &str) -> Option<(u32, bool)> {
     Some((version, zstd))
 }
 
-fn dsh_file(path: &Path, name: &str, path_l: &str, cfg: &IngestConfig) -> DshFile {
-    if !dsh_tree(path_l, cfg) {
+fn dsh_file(
+    path: &Path,
+    name: &str,
+    path_l: &str,
+    rel_l: &str,
+    root_marker: Option<&str>,
+    cfg: &IngestConfig,
+) -> DshFile {
+    if !dsh_tree(path_l, rel_l, root_marker, cfg) {
         return DshFile::NotDsh;
     }
     let Some((version, zstd)) = dsh_generation(name) else {
@@ -221,9 +356,83 @@ fn forced_provider<'a>(path: &Path, cfg: &'a IngestConfig) -> Option<&'a str> {
     Some(ids[0].as_str())
 }
 
+/// Provider named by the path below the root, for a file no store directory
+/// claims (for example the `providers/<name>/` fixture layout).
+fn heuristic_provider(name: &str, rel_l: &str, kind: &SourceKind) -> Option<&'static str> {
+    let provider = match kind {
+        SourceKind::JsonlFile => {
+            if prime_session_path(rel_l) {
+                "prime"
+            } else if rel_l.contains("claude") {
+                "claude-code"
+            } else if rel_l.contains("codex") || name.starts_with("rollout-") {
+                "codex"
+            } else if rel_l.contains("grok") {
+                "grok"
+            } else if rel_l.contains("/.pi/") || rel_l.contains("/pi/") {
+                "pi"
+            } else if rel_l.contains("openclaw") {
+                "openclaw"
+            } else {
+                return None;
+            }
+        }
+        SourceKind::SqliteDb => {
+            if name == "opencode.db" || (name.ends_with(".db") && rel_l.contains("opencode")) {
+                "opencode"
+            } else if name == "state.db" || (rel_l.contains("hermes") && name.ends_with(".db")) {
+                "hermes"
+            } else if rel_l.contains("/pi-durable/sessions/")
+                || rel_l.contains("/providers/pi-durable/")
+            {
+                "pi-durable"
+            } else if goose_sessions_db(name, rel_l) {
+                "goose"
+            } else if rel_l.contains("openclaw") {
+                "openclaw"
+            } else if rel_l.contains("opencode") {
+                "opencode"
+            } else if rel_l.contains("hermes") {
+                "hermes"
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(provider)
+}
+
+/// A store directory below the root, else the root's own store. Goose keeps
+/// its sessions in one named database.
+fn marker_provider(
+    name: &str,
+    rel: &Path,
+    root_marker: Option<&'static str>,
+    kind: &SourceKind,
+) -> Option<&'static str> {
+    rel.parent()
+        .and_then(store_marker)
+        .or(root_marker)
+        .filter(|provider| reads_kind(provider, kind))
+        .filter(|provider| *provider != "goose" || name == "sessions.db")
+}
+
+fn skipped(reason: String) -> Option<DiscoveryResult> {
+    Some(DiscoveryResult {
+        source: None,
+        decision: DiscoveryDecision::Skipped,
+        reason,
+    })
+}
+
+/// `rel` is `path` below its walk root. Classification reads `rel` and the
+/// root's store marker, never the absolute path: a Grok or Pi store under
+/// `~/code/claude-tools` is not Claude Code.
 fn classify_file(
     installation: &Installation,
     path: &Path,
+    rel: &Path,
+    root_marker: Option<&'static str>,
     cfg: &IngestConfig,
 ) -> Option<DiscoveryResult> {
     let name = path.file_name()?.to_string_lossy();
@@ -252,10 +461,16 @@ fn classify_file(
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
+    let rel_l = format!(
+        "/{}",
+        rel.to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+    );
     // dsh's authoritative log is the highest canonical generation in one
     // session directory. Other compressed JSONL, including gzip and `.zst`,
     // is still not a session source.
-    let dsh = dsh_file(path, &name, &path_l, cfg);
+    let dsh = dsh_file(path, &name, &path_l, &rel_l, root_marker, cfg);
     if let DshFile::Skip(reason) = dsh {
         return Some(DiscoveryResult {
             source: None,
@@ -278,55 +493,41 @@ fn classify_file(
         });
     }
 
-    let (provider, kind) = if zstd_dsh || plain_dsh {
-        ("dsh", SourceKind::JsonlFile)
-    } else if let Some(forced) = forced_provider(path, cfg) {
-        let kind = if name.ends_with(".jsonl") {
-            SourceKind::JsonlFile
-        } else {
-            SourceKind::SqliteDb
-        };
-        (forced, kind)
-    } else if name.ends_with(".jsonl") {
-        let provider = if prime_session_path(&path_l) {
-            "prime"
-        } else if path_l.contains("claude") {
-            "claude-code"
-        } else if path_l.contains("codex") || name.starts_with("rollout-") {
-            "codex"
-        } else if path_l.contains("/.grok/") || path_l.contains("grok") {
-            "grok"
-        } else if path_l.contains("/.pi/") || path_l.contains("/pi/") {
-            "pi"
-        } else if path_l.contains("openclaw") {
-            "openclaw"
-        } else {
-            "reference"
-        };
-        (provider, SourceKind::JsonlFile)
-    } else if name == "opencode.db" || (name.ends_with(".db") && path_l.contains("opencode")) {
-        ("opencode", SourceKind::SqliteDb)
-    } else if name == "state.db" || path_l.contains("hermes") && name.ends_with(".db") {
-        ("hermes", SourceKind::SqliteDb)
+    let kind = if zstd_dsh || plain_dsh || name.ends_with(".jsonl") {
+        SourceKind::JsonlFile
     } else if name.ends_with(".sqlite") || name.ends_with(".sqlite3") || name.ends_with(".db") {
-        let provider = if path_l.contains("/pi-durable/sessions/")
-            || path_l.contains("/providers/pi-durable/")
-        {
-            "pi-durable"
-        } else if goose_sessions_db(&name, &path_l) {
-            "goose"
-        } else if path_l.contains("openclaw") {
-            "openclaw"
-        } else if path_l.contains("opencode") {
-            "opencode"
-        } else if path_l.contains("hermes") {
-            "hermes"
-        } else {
-            "reference-sqlite"
-        };
-        (provider, SourceKind::SqliteDb)
+        SourceKind::SqliteDb
     } else {
         return None;
+    };
+    let forced = forced_provider(path, cfg);
+    let found = if zstd_dsh || plain_dsh {
+        Some("dsh")
+    } else if let Some(forced) = forced {
+        reads_kind(forced, &kind).then_some(forced)
+    } else {
+        marker_provider(&name, rel, root_marker, &kind)
+            .or_else(|| heuristic_provider(&name, &rel_l, &kind))
+    };
+    let provider = match (found, forced) {
+        (Some(provider), _) => provider,
+        (None, Some(forced)) => {
+            return skipped(format!(
+                "{UNRECOGNIZED}: {} is not a {forced} source",
+                path.display()
+            ));
+        }
+        (None, None) if cfg.include_unrecognized => match kind {
+            SourceKind::JsonlFile => "reference",
+            SourceKind::SqliteDb => "reference-sqlite",
+        },
+        (None, None) => {
+            return skipped(format!(
+                "{UNRECOGNIZED}: no provider matched {}; pass --include-unrecognized \
+                 to ingest it with the generic reference adapter",
+                path.display()
+            ));
+        }
     };
 
     // Skip FTS-ish or non-trace DBs for hermes kanban etc.
@@ -604,5 +805,156 @@ mod tests {
             );
             assert_eq!(hit.unwrap().decision, DiscoveryDecision::Included);
         }
+    }
+
+    fn providers_by_file(report: &super::DiscoveryReport) -> Vec<(String, String)> {
+        let mut got: Vec<(String, String)> = report
+            .results
+            .iter()
+            .filter_map(|r| r.source.as_ref())
+            .map(|s| {
+                (
+                    s.path.file_name().unwrap().to_string_lossy().into_owned(),
+                    s.provider.clone(),
+                )
+            })
+            .collect();
+        got.sort();
+        got
+    }
+
+    fn touch(path: &std::path::Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"{}\n").unwrap();
+    }
+
+    /// TV-13: the path below the root decides, not the absolute path. A Grok
+    /// or Pi store under a directory named for Claude keeps its provider.
+    #[test]
+    fn a_store_under_a_claude_named_directory_keeps_its_provider() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("code/claude-tools");
+        touch(&project.join(".grok/sessions/cwd/s1/events.jsonl"));
+        touch(&project.join(".pi/agent/sessions/--x--/pi-in-project.jsonl"));
+        let report = discover_sources(&IngestConfig {
+            roots: vec![project.clone()],
+            ..IngestConfig::default()
+        });
+        assert_eq!(
+            providers_by_file(&report),
+            vec![
+                ("events.jsonl".to_string(), "grok".to_string()),
+                ("pi-in-project.jsonl".to_string(), "pi".to_string()),
+            ]
+        );
+
+        // A session directory named after a Claude project stays Pi or Codex.
+        let pi_root = home.path().join(".pi/agent/sessions");
+        touch(&pi_root.join("--Users-me-code-claude-tools--/pi.jsonl"));
+        let codex_root = home.path().join(".codex/sessions");
+        touch(&codex_root.join("claude-notes/rollout-1.jsonl"));
+        let report = discover_sources(&IngestConfig {
+            roots: vec![pi_root, codex_root],
+            ..IngestConfig::default()
+        });
+        assert_eq!(
+            providers_by_file(&report),
+            vec![
+                ("pi.jsonl".to_string(), "pi".to_string()),
+                ("rollout-1.jsonl".to_string(), "codex".to_string()),
+            ]
+        );
+    }
+
+    /// Files no provider claims are counted and skipped, not ingested by the
+    /// generic adapters, unless the pass opts in.
+    #[test]
+    fn unrecognized_files_are_counted_and_skipped_unless_opted_in() {
+        let root = tempfile::tempdir().unwrap();
+        touch(&root.path().join("notes/log.jsonl"));
+        touch(&root.path().join("data/app.db"));
+        let report = discover_sources(&IngestConfig {
+            roots: vec![root.path().to_path_buf()],
+            ..IngestConfig::default()
+        });
+        assert_eq!(report.unrecognized(), 2);
+        assert!(providers_by_file(&report).is_empty());
+        assert!(report.results.iter().all(|r| {
+            r.decision == DiscoveryDecision::Skipped && r.reason.contains("--include-unrecognized")
+        }));
+
+        let report = discover_sources(&IngestConfig {
+            roots: vec![root.path().to_path_buf()],
+            include_unrecognized: true,
+            ..IngestConfig::default()
+        });
+        assert_eq!(report.unrecognized(), 0);
+        assert_eq!(
+            providers_by_file(&report),
+            vec![
+                ("app.db".to_string(), "reference-sqlite".to_string()),
+                ("log.jsonl".to_string(), "reference".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_forced_provider_skips_files_its_adapter_cannot_read() {
+        let root = tempfile::tempdir().unwrap();
+        touch(&root.path().join("session.jsonl"));
+        touch(&root.path().join("other.db"));
+        let report = discover_sources(&IngestConfig {
+            roots: vec![root.path().to_path_buf()],
+            providers: Some(vec!["pi".into()]),
+            ..IngestConfig::default()
+        });
+        assert_eq!(
+            providers_by_file(&report),
+            vec![("session.jsonl".to_string(), "pi".to_string())]
+        );
+        assert!(report
+            .results
+            .iter()
+            .any(|r| r.reason.contains("is not a pi source")));
+    }
+
+    #[test]
+    fn heavy_non_trace_directories_are_not_walked() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join(".pi/agent/sessions");
+        touch(&sessions.join("kept.jsonl"));
+        touch(&sessions.join("node_modules/pkg/dropped.jsonl"));
+        touch(&sessions.join(".git/dropped.jsonl"));
+        let opencode = root.path().join(".local/share/opencode");
+        touch(&opencode.join("snapshot/proj/objects/dropped.db"));
+        let report = discover_sources(&IngestConfig {
+            roots: vec![sessions, opencode],
+            ..IngestConfig::default()
+        });
+        assert_eq!(
+            providers_by_file(&report),
+            vec![("kept.jsonl".to_string(), "pi".to_string())]
+        );
+        assert!(report.results.iter().all(|r| !r.reason.contains("dropped")));
+    }
+
+    #[test]
+    fn home_its_ancestors_and_mount_points_are_not_walk_roots() {
+        use crate::config::walk_root_refusal;
+        let home = tempfile::tempdir().unwrap();
+        let inside = home.path().join(".claude/projects");
+        fs::create_dir_all(&inside).unwrap();
+        let home = home.path();
+        assert_eq!(
+            walk_root_refusal(home, Some(home)),
+            Some("it is the home directory")
+        );
+        assert_eq!(
+            walk_root_refusal(home.parent().unwrap(), Some(home)),
+            Some("it contains the home directory")
+        );
+        assert!(walk_root_refusal(std::path::Path::new("/"), Some(home)).is_some());
+        assert!(walk_root_refusal(std::path::Path::new("/"), None).is_some());
+        assert_eq!(walk_root_refusal(&inside, Some(home)), None);
     }
 }

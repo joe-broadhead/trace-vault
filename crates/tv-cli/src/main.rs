@@ -56,6 +56,10 @@ enum Command {
         roots: Vec<PathBuf>,
         #[arg(long)]
         provider: Vec<String>,
+        /// Also ingest `.jsonl` and SQLite files no provider claims, with the
+        /// generic reference adapters. Without it they are skipped and counted.
+        #[arg(long)]
+        include_unrecognized: bool,
     },
     /// Ingest discovered sources
     Ingest {
@@ -72,6 +76,10 @@ enum Command {
         /// Rebuild derived projections after ingest
         #[arg(long, default_value_t = true)]
         rebuild: bool,
+        /// Also ingest `.jsonl` and SQLite files no provider claims, with the
+        /// generic reference adapters. Without it they are skipped and counted.
+        #[arg(long)]
+        include_unrecognized: bool,
     },
     /// Incrementally re-ingest roots this vault already tracks.
     /// Cursors mean only new or changed data is read. Pass `--root` to track
@@ -88,6 +96,10 @@ enum Command {
         /// Re-resolve `enrollment.json` and ingest without recording roots.
         #[arg(long)]
         enrolled: bool,
+        /// Also ingest `.jsonl` and SQLite files no provider claims, with the
+        /// generic reference adapters. Without it they are skipped and counted.
+        #[arg(long)]
+        include_unrecognized: bool,
     },
     /// Continuously ingest the roots this vault tracks (foreground; **not** a
     /// daemon). Ctrl-C stops it. Each pass is incremental, so it is cheap.
@@ -105,6 +117,10 @@ enum Command {
         once: bool,
         #[arg(long, default_value_t = 64)]
         batch_size: usize,
+        /// Also ingest `.jsonl` and SQLite files no provider claims, with the
+        /// generic reference adapters. Without it they are skipped and counted.
+        #[arg(long)]
+        include_unrecognized: bool,
     },
     /// Preview harness roots on this machine. `--commit` ingests them and
     /// writes enrollment policy, then installs a user scheduler unit unless
@@ -453,6 +469,7 @@ struct RunIngestOpts {
     /// Default true so `..Default::default()` stays on the recording path.
     /// Enrolled passes set this false; there is no CLI flag for it yet.
     record_roots: bool,
+    include_unrecognized: bool,
 }
 
 impl Default for RunIngestOpts {
@@ -466,6 +483,7 @@ impl Default for RunIngestOpts {
             ndjson: false,
             quiet: false,
             record_roots: true,
+            include_unrecognized: false,
         }
     }
 }
@@ -487,6 +505,7 @@ fn run_ingest(
         fail_fast: opts.fail_fast,
         force_rescan: opts.force_rescan,
         record_roots: opts.record_roots,
+        include_unrecognized: opts.include_unrecognized,
         ..IngestConfig::default()
     };
     if !providers.is_empty() {
@@ -545,6 +564,12 @@ fn run_ingest(
                 out.stats.quarantined,
                 out.stats.failed
             );
+            if out.unrecognized > 0 {
+                println!(
+                    "unrecognized={} (not ingested; --include-unrecognized reads them with the generic reference adapter)",
+                    out.unrecognized
+                );
+            }
             if let Some(d) = &derive_stats {
                 println!(
                     "derived turns={} search_docs={} branches={} correlations={}",
@@ -682,9 +707,14 @@ fn run() -> Result<i32> {
             })?;
             Ok(0)
         }
-        Command::Discover { roots, provider } => {
+        Command::Discover {
+            roots,
+            provider,
+            include_unrecognized,
+        } => {
             let mut cfg = IngestConfig {
                 roots,
+                include_unrecognized,
                 ..IngestConfig::default()
             };
             if !provider.is_empty() {
@@ -696,9 +726,11 @@ fn run() -> Result<i32> {
                 apply_vault_exclusions(&v, &mut cfg);
             }
             let report = discover_sources(&cfg);
+            let unrecognized = report.unrecognized();
             let payload = serde_json::json!({
                 "installation": report.installation,
                 "results": report.results,
+                "unrecognized": unrecognized,
             });
             print_out(json, ndjson, &payload, || {
                 println!("installation {}", report.installation.id);
@@ -710,6 +742,11 @@ fn run() -> Result<i32> {
                         .unwrap_or_else(|| "-".into());
                     println!("{:?} {} — {}", r.decision, path, r.reason);
                 }
+                if unrecognized > 0 {
+                    println!(
+                        "unrecognized={unrecognized} (skipped; --include-unrecognized reads them with the generic reference adapter)"
+                    );
+                }
             })?;
             Ok(0)
         }
@@ -720,6 +757,7 @@ fn run() -> Result<i32> {
             fail_fast,
             force_rescan,
             rebuild,
+            include_unrecognized,
         } => run_ingest(
             &root,
             roots,
@@ -731,6 +769,7 @@ fn run() -> Result<i32> {
                 rebuild,
                 json,
                 ndjson,
+                include_unrecognized,
                 ..Default::default()
             },
         )
@@ -740,8 +779,12 @@ fn run() -> Result<i32> {
             provider,
             batch_size,
             enrolled,
+            include_unrecognized,
         } => {
             if enrolled {
+                if include_unrecognized {
+                    bail!("--include-unrecognized does not apply to --enrolled: each enrolled root is read by its own provider");
+                }
                 // The file is the provider set. The recording upsert is `run_ingest`
                 // with the default `record_roots: true`. A miss must stay an error
                 // so it cannot fall through to that call.
@@ -772,6 +815,7 @@ fn run() -> Result<i32> {
                     rebuild_if_changed: true,
                     json,
                     ndjson,
+                    include_unrecognized,
                     ..Default::default()
                 },
             )
@@ -783,6 +827,7 @@ fn run() -> Result<i32> {
             interval_secs,
             once,
             batch_size,
+            include_unrecognized,
         } => {
             if interval_secs == 0 {
                 bail!("--interval-secs must be at least 1");
@@ -813,6 +858,7 @@ fn run() -> Result<i32> {
                         rebuild: true,
                         rebuild_if_changed: true,
                         quiet: true,
+                        include_unrecognized,
                         ..Default::default()
                     },
                 )?;
