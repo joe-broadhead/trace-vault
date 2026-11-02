@@ -544,6 +544,7 @@ fn backup_includes_the_key_only_when_asked_and_restore_uses_it() {
         .join("bak-key")
         .join(format!("keys-{}", with_key.backup_id))
         .join("master.key");
+    assert!(key_file.is_file(), "{}", key_file.display());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

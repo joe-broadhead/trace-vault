@@ -1266,6 +1266,10 @@ fn set_owner_file(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
 }
 
 fn set_owner_dir(path: &Path) {
@@ -1273,6 +1277,10 @@ fn set_owner_dir(path: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
 }
 
@@ -1956,6 +1964,8 @@ fn seam_run_tool(program: &str, args: &[&str]) -> Result<ToolResult> {
                     let _ = fs::create_dir_all(&wants);
                     let link = wants.join(unit);
                     let _ = fs::remove_file(&link);
+                    // Only the cfg(unix) systemd tests read the link.
+                    #[cfg(unix)]
                     let _ = std::os::unix::fs::symlink(dir.join(unit), &link);
                 }
             }
@@ -2076,6 +2086,7 @@ mod tests {
         assert!(!value.to_string().contains("hello fixture"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_home_root_is_refused() {
         let home = tempfile::tempdir().unwrap();
@@ -2559,6 +2570,7 @@ mod tests {
         assert!(plist.contains("<string>/vaults/demo</string>"), "{plist}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn linux_timer_fires_without_a_prior_service_start() {
         let service = render_systemd_service("/opt/trace-vault", "/vaults/demo");
@@ -2708,6 +2720,7 @@ mod tests {
         assert!(!systemd_user_dir(&home_canon).exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn commit_records_launchd_supervisor_after_bootstrap() {
         let home = tempfile::tempdir().unwrap();
