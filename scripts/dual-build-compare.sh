@@ -31,7 +31,7 @@ import json,sys
 out,ha,hb=sys.argv[1:4]
 identical = ha == hb
 import os
-# Default hard-fail on non-identity (audit re-P0 dual-build gate). Opt out with DUAL_BUILD_REQUIRE_IDENTICAL=0.
+# Default hard-fail on non-identity. Opt out with DUAL_BUILD_REQUIRE_IDENTICAL=0.
 require = os.environ.get("DUAL_BUILD_REQUIRE_IDENTICAL","1") not in ("0","false","no")
 passed = identical if require else True
 report={
