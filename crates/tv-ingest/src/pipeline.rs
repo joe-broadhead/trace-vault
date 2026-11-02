@@ -666,8 +666,8 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                                 let line = JsonlLine {
                                     byte_start: rec.byte_start,
                                     byte_end: rec.byte_end,
-                                    line_bytes: rec.line_bytes.clone(),
-                                    content_hash: rec.content_hash.clone(),
+                                    line_bytes: rec.line_bytes,
+                                    content_hash: rec.content_hash,
                                 };
                                 match adapter.normalize_jsonl(&ctx, &line) {
                                     Ok((raw, ems)) => {

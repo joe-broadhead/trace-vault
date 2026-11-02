@@ -12,13 +12,13 @@ pub enum JsonlError {
     Io(#[from] std::io::Error),
 }
 
+/// One line's bytes and hash. The adapter parses them; the reader does not.
 #[derive(Debug, Clone)]
 pub struct JsonlRecord {
     pub byte_start: u64,
     pub byte_end: u64,
     pub line_bytes: Vec<u8>,
     pub content_hash: ContentHash,
-    pub json: Result<Value, String>,
 }
 
 /// A line longer than the record limit. Its bytes were hashed while they
@@ -161,7 +161,6 @@ impl JsonlReader {
                     byte_end: self.pos,
                     line_bytes: b"\n".to_vec(),
                     content_hash,
-                    json: Err("blank_line".into()),
                 })));
             }
             // Empty partial at EOF — wait.
@@ -188,23 +187,18 @@ impl JsonlReader {
 
         self.pos += n;
         let content_hash = ContentHash::sha256_bytes(&line);
-        let json = match std::str::from_utf8(&line) {
-            Ok(s) => serde_json::from_str(s).map_err(|e| e.to_string()),
-            Err(_) => Err(format!("invalid utf-8 at {start}")),
-        };
         Ok(Some(JsonlItem::Record(JsonlRecord {
             byte_start: start,
             byte_end: self.pos,
             line_bytes: line,
             content_hash,
-            json,
         })))
     }
 }
 
 /// Chunk size for full consumed-prefix commitment (audit re-P0-4).
 /// Entire prefix `[0, cursor_pos)` is hashed as consecutive chunks — not samples.
-pub const PREFIX_CHUNK_BYTES: u64 = 65_536;
+const PREFIX_CHUNK_BYTES: u64 = 65_536;
 
 /// Cryptographic commitment over the entire consumed JSONL prefix.
 ///
@@ -335,6 +329,10 @@ mod tests {
         }
     }
 
+    fn json(rec: JsonlRecord) -> Value {
+        serde_json::from_slice(&rec.line_bytes).unwrap()
+    }
+
     #[test]
     fn resume_from_cursor() {
         let mut f = NamedTempFile::new().unwrap();
@@ -343,7 +341,7 @@ mod tests {
         f.flush().unwrap();
         let mut r = JsonlReader::open(f.path(), &SourceCursor::start(), 1024 * 1024).unwrap();
         let a = next_record(&mut r).unwrap();
-        assert!(a.json.is_ok());
+        assert!(serde_json::from_slice::<Value>(&a.line_bytes).is_ok());
         let pos = r.position();
         let cur = SourceCursor {
             position: pos.to_string(),
@@ -352,7 +350,7 @@ mod tests {
         };
         let mut r2 = JsonlReader::open(f.path(), &cur, 1024 * 1024).unwrap();
         let b = next_record(&mut r2).unwrap();
-        assert_eq!(b.json.unwrap()["id"], 2);
+        assert_eq!(json(b)["id"], 2);
         assert!(next_record(&mut r2).is_none());
     }
 
@@ -365,7 +363,7 @@ mod tests {
         f.flush().unwrap();
         let mut r = JsonlReader::open(f.path(), &SourceCursor::start(), 1024 * 1024).unwrap();
         let a = next_record(&mut r).unwrap();
-        assert_eq!(a.json.unwrap()["id"], 1);
+        assert_eq!(json(a)["id"], 1);
         let pos_after = r.position();
         assert!(next_record(&mut r).is_none());
         assert_eq!(
@@ -383,9 +381,9 @@ mod tests {
         write!(f, r#"{{"id":2,"done":true}}"#).unwrap(); // valid JSON, no trailing \n
         f.flush().unwrap();
         let mut r = JsonlReader::open(f.path(), &SourceCursor::start(), 1024 * 1024).unwrap();
-        assert_eq!(next_record(&mut r).unwrap().json.unwrap()["id"], 1);
+        assert_eq!(json(next_record(&mut r).unwrap())["id"], 1);
         let b = next_record(&mut r).unwrap();
-        assert_eq!(b.json.unwrap()["id"], 2);
+        assert_eq!(json(b)["id"], 2);
         assert!(next_record(&mut r).is_none());
     }
 
@@ -398,7 +396,7 @@ mod tests {
         writeln!(f, r#"{{"id":3}}"#).unwrap();
         f.flush().unwrap();
         let mut r = JsonlReader::open(f.path(), &SourceCursor::start(), 64).unwrap();
-        assert_eq!(next_record(&mut r).unwrap().json.unwrap()["id"], 1);
+        assert_eq!(json(next_record(&mut r).unwrap())["id"], 1);
         let start = r.position();
         let Some(JsonlItem::Oversized(o)) = r.next_item().unwrap() else {
             panic!("the long line must come back as an oversized stub");
@@ -407,7 +405,7 @@ mod tests {
         assert_eq!(o.byte_end, start + big.len() as u64 + 1);
         assert_eq!(o.sha256, ContentHash::sha256_bytes(big.as_bytes()).hex);
         assert_eq!(r.position(), o.byte_end, "the cursor must move past it");
-        assert_eq!(next_record(&mut r).unwrap().json.unwrap()["id"], 3);
+        assert_eq!(json(next_record(&mut r).unwrap())["id"], 3);
         assert!(r.next_item().unwrap().is_none());
     }
 

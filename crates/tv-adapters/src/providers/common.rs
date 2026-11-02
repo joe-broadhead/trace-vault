@@ -395,7 +395,7 @@ pub fn emit_tool(
     }
 }
 
-pub fn parse_jsonl_value(line: &JsonlLine) -> Result<Value, String> {
+fn parse_jsonl_value(line: &JsonlLine) -> Result<Value, String> {
     serde_json::from_slice(&line.line_bytes).map_err(|e| e.to_string())
 }
 
