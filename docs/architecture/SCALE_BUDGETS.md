@@ -10,4 +10,7 @@ Measured in CI/debug on developer hardware; release claims must restate environm
 | Vault dir mode | 0700 |
 | DB/blob file mode | 0600 |
 
-Adversarial: deep `../` paths rejected; oversize lines fail per `max_record_bytes`; FTS query failures fall back to LIKE.
+Adversarial: deep `../` paths rejected; oversize lines fail per `max_record_bytes`.
+Search quotes every query term as an FTS5 phrase, so punctuation such as
+`foo-bar` or `src/main.rs` matches the words it contains. There is no LIKE
+fallback: an FTS error is returned to the caller, never an empty result.
