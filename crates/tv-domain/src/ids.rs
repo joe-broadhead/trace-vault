@@ -68,5 +68,20 @@ mod tests {
         assert_eq!(a, b);
         let c = raw_record_id("i", "s", "off:1", &h);
         assert_ne!(a, c);
+
+        let id1 = DeterministicId::from_parts("evt", &["sess", "provider", "native-1"]);
+        let id2 = DeterministicId::from_parts("evt", &["sess", "provider", "native-1"]);
+        let id3 = DeterministicId::from_parts("evt", &["sess", "provider", "native-2"]);
+        assert_eq!(id1, id2);
+        assert_ne!(id1, id3);
+    }
+
+    #[test]
+    fn ids_are_short_and_never_empty() {
+        for i in 0..50 {
+            let id = DeterministicId::from_parts("t", &[&i.to_string(), "x"]);
+            assert!(!id.as_str().is_empty());
+            assert!(id.as_str().len() < 128, "{}", id.as_str());
+        }
     }
 }

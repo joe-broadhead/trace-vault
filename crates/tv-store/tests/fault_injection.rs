@@ -13,8 +13,10 @@ use tv_domain::time::now_utc;
 use tv_store::security::{decrypt_blob, encrypt_blob, is_hostile_path};
 use tv_store::Vault;
 
+/// Committing the same record again counts it as previously seen and does not
+/// insert a second raw row.
 #[test]
-fn crash_boundary_batch_idempotent() {
+fn recommitted_batch_is_previously_seen_not_reinserted() {
     let dir = tempdir().unwrap();
     let mut v = Vault::init(dir.path()).unwrap();
     let inst = tv_domain::source::make_installation(vec![dir.path().to_path_buf()]);
@@ -539,9 +541,9 @@ fn support_bundle_has_no_raw_payload_field() {
     assert!(body.contains("[REDACTED]") || body.contains("redacted"));
 }
 
-/// After N successful commits, vault remains consistent (crash-boundary durable output).
+/// Five sequential batch commits leave verify clean and the status counts exact.
 #[test]
-fn post_commit_interrupt_leaves_consistent_counts() {
+fn sequential_commits_verify_clean_with_exact_counts() {
     let dir = tempdir().unwrap();
     let mut v = Vault::init(dir.path()).unwrap();
     let inst = tv_domain::source::make_installation(vec![dir.path().to_path_buf()]);

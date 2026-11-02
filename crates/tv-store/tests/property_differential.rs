@@ -1,9 +1,8 @@
-//! Property and differential tests (M4 JOE-1432).
+//! Differential tests: batch size and rebuild must not change the result.
+//! Key-order and id determinism live with the encoders in tv-domain.
 
 use tempfile::tempdir;
-use tv_domain::encoding::canonical_json_string;
 use tv_domain::hash::ContentHash;
-use tv_domain::ids::DeterministicId;
 use tv_domain::raw::{ParseState, ProvenanceCoordinate, RawPayload, RawRecordEnvelope};
 use tv_domain::source::{SourceCursor, SourceKind, SourceObject};
 use tv_domain::time::now_utc;
@@ -91,28 +90,6 @@ fn insert_n(v: &mut Vault, n: usize, prefix: &str, batch_size: usize) {
         }),
     )
     .unwrap();
-}
-
-#[test]
-fn property_hash_stable_across_key_order() {
-    let a = serde_json::json!({"z":1,"a":{"y":2,"b":3}});
-    let b = serde_json::json!({"a":{"b":3,"y":2},"z":1});
-    let sa = canonical_json_string(&a).unwrap();
-    let sb = canonical_json_string(&b).unwrap();
-    assert_eq!(sa, sb);
-    assert_eq!(
-        ContentHash::sha256_bytes(sa.as_bytes()).hex,
-        ContentHash::sha256_bytes(sb.as_bytes()).hex
-    );
-}
-
-#[test]
-fn property_ids_deterministic() {
-    let id1 = DeterministicId::from_parts("evt", &["sess", "provider", "native-1"]);
-    let id2 = DeterministicId::from_parts("evt", &["sess", "provider", "native-1"]);
-    let id3 = DeterministicId::from_parts("evt", &["sess", "provider", "native-2"]);
-    assert_eq!(id1, id2);
-    assert_ne!(id1, id3);
 }
 
 #[test]

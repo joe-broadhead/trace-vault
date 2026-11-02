@@ -44,11 +44,6 @@ pub fn canonical_json_bytes<T: Serialize>(value: &T) -> DomainResult<Vec<u8>> {
     serde_json::to_vec(&sorted).map_err(|e| DomainError::Encoding(e.to_string()))
 }
 
-pub fn canonical_json_string<T: Serialize>(value: &T) -> DomainResult<String> {
-    let bytes = canonical_json_bytes(value)?;
-    String::from_utf8(bytes).map_err(|e| DomainError::Encoding(e.to_string()))
-}
-
 fn sort_value(v: Value) -> Value {
     match v {
         Value::Object(map) => {
@@ -96,11 +91,20 @@ mod tests {
 
     #[test]
     fn key_order_independent() {
-        let a = json!({"b": 1, "a": 2});
-        let b = json!({"a": 2, "b": 1});
+        let a = json!({"b": 1, "a": 2, "nested": {"z": 1, "y": {"d": 3, "c": 4}}});
+        let b = json!({"nested": {"y": {"c": 4, "d": 3}, "z": 1}, "a": 2, "b": 1});
+        let ca = canonical_json_bytes(&a).unwrap();
+        let cb = canonical_json_bytes(&b).unwrap();
+        assert_eq!(ca, cb);
         assert_eq!(
-            canonical_json_bytes(&a).unwrap(),
-            canonical_json_bytes(&b).unwrap()
+            std::str::from_utf8(&ca).unwrap(),
+            r#"{"a":2,"b":1,"nested":{"y":{"c":4,"d":3},"z":1}}"#
         );
+        assert_eq!(
+            crate::hash::ContentHash::sha256_bytes(&ca),
+            crate::hash::ContentHash::sha256_bytes(&cb)
+        );
+        let c = json!({"a": 2, "b": 2});
+        assert_ne!(ca, canonical_json_bytes(&c).unwrap());
     }
 }
