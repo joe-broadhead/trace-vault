@@ -291,7 +291,6 @@ pub fn is_secret_key(key: &str) -> bool {
         "passwd",
         "passphrase",
         "privatekey",
-        "sessionid",
         "connectionstring",
     ];
     const SUFFIX: &[&str] = &[
@@ -475,6 +474,9 @@ mod tests {
             "path",
             "key",
             "role",
+            // Agent session ids identify a transcript; they are not secrets.
+            "sessionId",
+            "session_id",
         ] {
             assert!(!is_secret_key(k), "{k}");
         }

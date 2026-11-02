@@ -474,6 +474,7 @@ fn non_secret_json_round_trips() {
         r#"{"input_tokens":11115,"output_tokens":24,"role":"user"}"#,
         r#"{"isSecret":false,"token":null}"#,
         r#"{"path":"src/main.rs","text":"hello fixture"}"#,
+        r#"{"sessionId":"claude-sess-1","session_id":"codex-sess-1"}"#,
     ] {
         let out = redact_text(input);
         let a: serde_json::Value = serde_json::from_str(input).unwrap();
