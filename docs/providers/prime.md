@@ -13,6 +13,9 @@ Schema check on 2026-10-20 against `prime-agent` 0.10.0. `--version` still print
 
 ## Discovery
 
+Paths are matched below the walk root, never as an absolute path. See
+[How discovery classifies a file](SUPPORT_MATRIX.md#how-discovery-classifies-a-file).
+
 `~/.prime/agent/sessions/**/*.jsonl` and `~/.prime/agent/sessions-archive/**/*.jsonl`. The path must contain `/.prime/agent/sessions/` or `/.prime/agent/sessions-archive/` (or end on that directory), or, for fixtures, `/providers/prime/`. Logs, auth, and `session-artifacts` under `~/.prime` are not walked. `.json` sidecars are indexes and are not ingested.
 
 This rule is applied before the Claude, Codex, and Grok rules. A Prime path does not contain `/.pi/` or `/pi/`.

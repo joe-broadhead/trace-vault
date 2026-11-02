@@ -10,4 +10,4 @@ Measured in CI/debug on developer hardware; release claims must restate environm
 | Vault dir mode | 0700 |
 | DB/blob file mode | 0600 |
 
-Adversarial: deep `../` paths rejected; oversize lines fail per `max_record_bytes`; FTS query failures fall back to LIKE.
+Adversarial: deep `../` paths rejected; a line over `max_record_bytes` (the adapter's declared limit by default) is hashed without buffering, quarantined as a stub over its byte range, and skipped; FTS query failures fall back to LIKE.

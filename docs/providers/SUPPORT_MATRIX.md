@@ -8,7 +8,7 @@ every provider as GA.
 | Provider | Adapter | Source kinds | Fingerprints | Parser | Class |
 |----------|---------|--------------|--------------|--------|-------|
 | Pi | `pi` | jsonl_file | pi-jsonl-v3 | 0.2.1 | **GA** |
-| Claude Code | `claude-code` | jsonl_file | claude-code-jsonl-v1 | 0.2.0 | **GA** |
+| Claude Code | `claude-code` | jsonl_file | claude-code-jsonl-v1 | 0.3.0 | **GA** (subagent sidechains are child sessions; events order by timestamp, then byte offset) |
 | Grok | `grok` | jsonl_file | grok-events-v1, grok-chat-history-v1 | 0.2.1 | **GA** (usage tick scale provisional; pairs `call_id` or `tool_call_id`) |
 | OpenCode | `opencode` | sqlite_db | opencode-sqlite-v1:* | 0.2.1 | **GA** (parts depth may quarantine unresolved rows; reads v1 tables and the OpenCode 2 `session_v2`/`session_message` tables, which may be the only tables in a harness-relay bot database; `session_v2.parent_id` is the session parent) |
 | Codex | `codex` | jsonl_file | codex-rollout-v1 | 0.2.2 | **Supported** (shallow session model; also pairs `custom_tool_call` and `tool_search_call`; `forked_from_id` stays unlinked) |
@@ -35,11 +35,14 @@ use that word for the freeze as it stood then.
 
 ## Conventional discovery roots
 
+`enroll` and `context-pack --refresh` walk these directories, not whole
+provider homes. Each enrolled root is read only by its own provider's adapter.
+
 | Provider | Typical paths |
 |----------|----------------|
 | Pi | `~/.pi/agent/sessions/**/*.jsonl` |
-| Claude Code | `~/.claude/projects/**/*.jsonl` |
-| Codex | `~/.codex/**/rollout-*.jsonl` |
+| Claude Code | `~/.claude/projects/**/*.jsonl`, including `<session>/subagents/agent-*.jsonl` |
+| Codex | `~/.codex/sessions/**/*.jsonl`, `~/.codex/archived_sessions/**/*.jsonl` |
 | Grok | `~/.grok/sessions/**/events.jsonl`, `chat_history.jsonl` |
 | OpenCode | `~/.local/share/opencode/opencode.db`, plus each harness-relay bot store at `<assistant_root>/.home/.local/share/opencode` or `<assistant_root>/.local/share/opencode` when `~/.harness-relay/bots/*.toml` sets `assistant_root` and that directory exists. See [Harness parity](HARNESS_PARITY.md). |
 | Hermes | `~/.hermes/state.db` |
@@ -48,6 +51,43 @@ use that word for the freeze as it stood then.
 | Prime | `~/.prime/agent/sessions/**/*.jsonl`, `~/.prime/agent/sessions-archive/**/*.jsonl` |
 | Pi Durable | `~/.harness-relay/pi-durable/sessions/*.sqlite`, plus `<assistant_root>/.harness-relay/pi-durable/sessions` when a harness-relay bot profile names that root and the directory exists |
 | dsh | `~/.dsh/sessions/<project>/<session>/session.jsonl` or `session.vN.jsonl`, plain or `.jsonl.zstd`, highest generation only. Also `<home>/sessions` when a bot profile's `[dsh] home` exists and that `sessions` directory exists. |
+
+Earlier releases enrolled the whole `~/.pi`, `~/.claude`, and `~/.codex`.
+`enroll` no longer adds those as tracked roots. A root you passed to `ingest`
+yourself stays tracked for `sync`; `sync --root ~/.claude/projects` and similar
+narrow it.
+
+## How discovery classifies a file
+
+Discovery reads the path **below** the walk root, never the absolute path, so a
+Grok or Pi store under `~/code/claude-tools` is not Claude Code. In order:
+
+1. dsh session logs (a `.dsh` tree or a bot `[dsh] home`), highest generation only.
+2. A single `--provider` (and every enrolled root) forces that provider. A file
+   its adapter cannot read (for example a `.db` under a Pi root) is skipped.
+3. The innermost store directory in the path below the root, else in the root
+   itself: `.claude`, `.codex`, `.grok`, `.pi`, `.prime`, `.openclaw`, `.hermes`,
+   `.dsh`, `.local/share/opencode`, `.local/share/goose`,
+   `.harness-relay/pi-durable`, or the fixture layout `providers/<id>`. Goose
+   reads only `sessions.db`; Hermes reads only `state.db`.
+4. Name heuristics on the path below the root (`rollout-*.jsonl` is Codex,
+   `opencode.db` is OpenCode, `state.db` is Hermes, and so on).
+
+Walking stops at depth 16. `.git`, `node_modules`, `.cache`, `__pycache__`,
+`.venv`, `venv`, `.tox`, and OpenCode's `snapshot/` are not walked. Discovery
+refuses a root that is the home directory, a directory containing it, or a
+filesystem mount point (including `/`); the ingest reports that as an error.
+`exclude_path_substrings` and `exclude_providers` (vault config) still apply.
+
+### Unrecognized files
+
+A `.jsonl`, `.db`, `.sqlite`, or `.sqlite3` file that no rule above claims is
+**skipped and counted**, not ingested. `discover` and `ingest` print
+`unrecognized=N`, and `ingest --json` carries an `unrecognized` count. Pass
+`--include-unrecognized` to `discover`, `ingest`, `sync`, or `watch` to read
+them with the generic `reference` adapters (`reference` for JSONL,
+`reference-sqlite` for any SQLite `events` table). Those adapters exist for
+conformance and tests; their sessions carry provider `reference`.
 
 ## Privacy notes
 

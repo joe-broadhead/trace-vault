@@ -10,7 +10,8 @@
 | Support state | **tested** (fixture + JSONL normalize suite) |
 
 ## Discovery
-Conventional: `~/.pi/agent/sessions/**/*.jsonl` (path contains `/.pi/` or `/pi/`).
+Conventional: `~/.pi/agent/sessions/**/*.jsonl`. Outside a `.pi` store, a path
+below the walk root that contains `/pi/`.
 
 ## Semantics
 - Session/event identity from native session + message ids when present

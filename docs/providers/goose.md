@@ -13,6 +13,9 @@ Schema check on 2026-10-20 against Goose 1.54.0. `--version` still printed 1.54.
 
 ## Discovery
 
+Paths are matched below the walk root, never as an absolute path. See
+[How discovery classifies a file](SUPPORT_MATRIX.md#how-discovery-classifies-a-file).
+
 The file name must be `sessions.db`, and the path must contain `/goose/sessions/sessions.db` or, for fixtures, `/providers/goose/`. `~/.config/goose` is configuration, not the session store.
 
 `context-pack --refresh` includes `~/.local/share/goose/sessions` when that directory exists.
