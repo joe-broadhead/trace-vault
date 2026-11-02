@@ -414,8 +414,6 @@ impl Vault {
             fs::remove_file(path)?;
         }
         let now = now_utc().to_rfc3339();
-        self.conn()
-            .execute_batch(crate::security::BLOB_DELETE_OUTBOX_DDL)?;
         {
             let tx = self.conn().unchecked_transaction()?;
             for (hex, rel) in &candidates {
