@@ -147,7 +147,7 @@ fn parse_key(bytes: &[u8]) -> Result<Option<[u8; 32]>, StoreError> {
     ))
 }
 
-pub fn generate_and_store_key(vault_root: &Path) -> Result<PathBuf, StoreError> {
+pub(crate) fn generate_and_store_key(vault_root: &Path) -> Result<PathBuf, StoreError> {
     let dir = vault_root.join("keys");
     fs::create_dir_all(&dir)?;
     #[cfg(unix)]

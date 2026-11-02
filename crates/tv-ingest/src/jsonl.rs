@@ -125,7 +125,7 @@ impl JsonlReader {
 
 /// Chunk size for full consumed-prefix commitment (audit re-P0-4).
 /// Entire prefix `[0, cursor_pos)` is hashed as consecutive chunks — not samples.
-pub const PREFIX_CHUNK_BYTES: u64 = 65_536;
+pub(crate) const PREFIX_CHUNK_BYTES: u64 = 65_536;
 
 /// Cryptographic commitment over the entire consumed JSONL prefix.
 ///

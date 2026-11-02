@@ -30,7 +30,7 @@ pub fn is_zstd_jsonl(path: &Path) -> bool {
 }
 
 /// Decode every complete frame. A trailing incomplete frame is left for a later read.
-pub fn decode_complete_frames(bytes: &[u8]) -> Result<Vec<u8>, ZstdJsonlError> {
+pub(crate) fn decode_complete_frames(bytes: &[u8]) -> Result<Vec<u8>, ZstdJsonlError> {
     let frames = scan_complete_frames(bytes)?;
     let mut plain = Vec::new();
     for (start, end) in frames {

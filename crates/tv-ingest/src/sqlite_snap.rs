@@ -206,10 +206,10 @@ pub fn scavenge_stale_snapshots(snap_dir: &Path) {
 
 /// How many trailing rowids (including HWM) to content-sample per table.
 /// Used only for *legacy* sample-format comparison; integrity path uses full commits.
-pub const HWM_SAMPLE_WINDOW: i64 = 256;
+pub(crate) const HWM_SAMPLE_WINDOW: i64 = 256;
 /// Cap for storing explicit native rowid lists in the observation manifest body.
 /// Above this, only the cryptographic set commitment is stored.
-pub const NATIVE_ROWID_LIST_MAX: i64 = 100_000;
+pub(crate) const NATIVE_ROWID_LIST_MAX: i64 = 100_000;
 
 /// Double-quote a SQLite identifier. An embedded quote is escaped by doubling
 /// it, so a name taken from `sqlite_master` cannot close the identifier.
@@ -379,7 +379,7 @@ pub fn hwm_sample_mutated(prev_parts: &str, new_parts: &str) -> bool {
 
 /// Independent native snapshot inventory (audit re-P0-1).
 /// Enumerates **all** user tables — not only adapter cursor keys.
-pub fn sqlite_independent_source_inventory(
+pub(crate) fn sqlite_independent_source_inventory(
     path: &Path,
 ) -> Result<serde_json::Value, SnapshotError> {
     let uri = tv_domain::encoding::sqlite_file_uri(path);

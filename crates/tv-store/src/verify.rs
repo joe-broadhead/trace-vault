@@ -1159,7 +1159,7 @@ pub(crate) fn parse_byte_coordinate(coord: &str) -> Option<ByteRange> {
 /// openclaw acp_replay/subagent), discarding any generation suffix.
 /// For the generation-aware form (`table:rowid:N:gG`), see
 /// [`parse_rowid_coordinate_gen`].
-pub fn parse_rowid_coordinate_gen(coord: &str) -> Option<(String, i64, u64)> {
+pub(crate) fn parse_rowid_coordinate_gen(coord: &str) -> Option<(String, i64, u64)> {
     let parts: Vec<&str> = coord.split(':').collect();
     // `table:rowid:N` or `table:rowid:N:gG`
     if parts.len() >= 3 && parts[1] == "rowid" {
