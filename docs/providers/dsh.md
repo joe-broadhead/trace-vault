@@ -15,10 +15,11 @@ harness-relay dispatches `dsh` from its agent factory. The on-disk log is `@deep
 
 ## Discovery
 
-Paths are matched below the walk root, never as an absolute path. See
+Store directories match whole path components, and name rules read only the
+path below the walk root, never the absolute path. See
 [How discovery classifies a file](SUPPORT_MATRIX.md#how-discovery-classifies-a-file).
 
-A canonical generation under `/.dsh/` or, for fixtures, `/providers/dsh/`:
+A canonical generation in a `.dsh` store (or the fixture layout `providers/dsh`), whether the walk root is the store, a directory inside it, or a directory above it, or under a bot `[dsh] home` on a dsh pass:
 
 - `session.jsonl` is generation 0
 - `session.vN.jsonl` is generation N, where N matches `[1-9][0-9]*` (no leading zero)

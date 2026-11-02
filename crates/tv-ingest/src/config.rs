@@ -169,7 +169,7 @@ fn provider_alias(provider: &str) -> &str {
     }
 }
 
-fn conventional_rels(provider: &str) -> &'static [&'static str] {
+pub(crate) fn conventional_rels(provider: &str) -> &'static [&'static str] {
     let id = provider_alias(provider);
     CONVENTIONAL
         .iter()

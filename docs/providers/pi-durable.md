@@ -13,12 +13,13 @@ This is not the `pi` adapter. `@earendil-works/pi-durable` writes its own SQLite
 
 ## Discovery
 
-Paths are matched below the walk root, never as an absolute path. See
+Store directories match whole path components, and name rules read only the
+path below the walk root, never the absolute path. See
 [How discovery classifies a file](SUPPORT_MATRIX.md#how-discovery-classifies-a-file).
 
-A `.sqlite`, `.sqlite3`, or `.db` file whose path contains `/pi-durable/sessions/` or, for fixtures, `/providers/pi-durable/`.
+A `.sqlite`, `.sqlite3`, or `.db` file in a Pi Durable store: `<work>/.harness-relay/pi-durable`, the per-bot `agent-state/<bot>/pi-durable` that harness-relay keeps next to its `state.json`, or the fixture layout `providers/pi-durable`. The walk root may be the store, a directory inside it, or a directory above it. Outside a store, a file whose path below the walk root contains `/pi-durable/sessions/`.
 
-`context-pack --refresh` includes `~/.harness-relay/pi-durable/sessions` when that directory exists, and `<assistant_root>/.harness-relay/pi-durable/sessions` for each `assistant_root` in `~/.harness-relay/bots/*.toml` when that directory exists. Comments are ignored. A leading `~/` in `assistant_root` expands to the home directory. `~user` is not expanded. Retired profile directories are not scanned.
+`context-pack --refresh` includes `~/.harness-relay/pi-durable/sessions` when that directory exists, and `<assistant_root>/.harness-relay/pi-durable/sessions` for each `assistant_root` in `~/.harness-relay/bots/*.toml` when that directory exists. Comments are ignored. A leading `~/` in `assistant_root` expands to the home directory. `~user` is not expanded. Retired profile directories are not scanned. The per-bot `agent-state` store is not a refresh or enroll root; ingest it with `--root`, for example `--root ~/.harness-relay/agent-state`.
 
 ## What is stored
 

@@ -13,10 +13,11 @@ Schema-checked against Goose 1.54.0 (column and key names).
 
 ## Discovery
 
-Paths are matched below the walk root, never as an absolute path. See
+Store directories match whole path components, and name rules read only the
+path below the walk root, never the absolute path. See
 [How discovery classifies a file](SUPPORT_MATRIX.md#how-discovery-classifies-a-file).
 
-The file name must be `sessions.db`, and the path must contain `/goose/sessions/sessions.db` or, for fixtures, `/providers/goose/`. `~/.config/goose` is configuration, not the session store.
+The file name must be `sessions.db`. It is Goose in a `.local/share/goose` store (or the fixture layout `providers/goose`), whether the walk root is the store, a directory inside it, or a directory above it such as `~/.local/share`. Outside a store, the path below the walk root must contain `/goose/sessions/sessions.db`. `~/.config/goose` is configuration, not the session store.
 
 `context-pack --refresh` includes `~/.local/share/goose/sessions` when that directory exists.
 

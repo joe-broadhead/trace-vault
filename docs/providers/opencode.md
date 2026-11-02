@@ -11,7 +11,8 @@
 
 ## Discovery
 
-Paths are matched below the walk root, never as an absolute path. See
+Store directories match whole path components, and name rules read only the
+path below the walk root, never the absolute path. See
 [How discovery classifies a file](SUPPORT_MATRIX.md#how-discovery-classifies-a-file).
 
 Any SQLite file (`.db`, `.sqlite`, `.sqlite3`) in `~/.local/share/opencode`, except under its `snapshot/` directory, which is not walked. Outside that directory, a file named `opencode.db`, or a `.db` file whose path below the walk root contains `opencode`.

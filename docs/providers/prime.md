@@ -13,12 +13,11 @@ Schema-checked against `prime-agent` 0.10.0 (key names). The CLI on disk is `pri
 
 ## Discovery
 
-Paths are matched below the walk root, never as an absolute path. See
+Store directories match whole path components, and name rules read only the
+path below the walk root, never the absolute path. See
 [How discovery classifies a file](SUPPORT_MATRIX.md#how-discovery-classifies-a-file).
 
-`~/.prime/agent/sessions/**/*.jsonl` and `~/.prime/agent/sessions-archive/**/*.jsonl`. The path must contain `/.prime/agent/sessions/` or `/.prime/agent/sessions-archive/` (or end on that directory), or, for fixtures, `/providers/prime/`. Logs, auth, and `session-artifacts` under `~/.prime` are not walked. `.json` sidecars are indexes and are not ingested.
-
-This rule is applied before the Claude, Codex, and Grok rules. A Prime path does not contain `/.pi/` or `/pi/`.
+`~/.prime/agent/sessions/**/*.jsonl` and `~/.prime/agent/sessions-archive/**/*.jsonl`. A `.jsonl` file in a `.prime` store (or the fixture layout `providers/prime`) is Prime, whether the walk root is one of those session directories or a directory above them. Enroll and `context-pack --refresh` walk only the two session directories, so logs, auth, and `session-artifacts` under `~/.prime` are not read; a root of `~/.prime` itself reads every `.jsonl` file under it as Prime. `.json` sidecars are indexes and are not ingested.
 
 ## What is stored
 

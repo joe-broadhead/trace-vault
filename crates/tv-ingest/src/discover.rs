@@ -96,7 +96,6 @@ pub fn discover_sources(cfg: &IngestConfig) -> DiscoveryReport {
             });
             continue;
         }
-        let root_marker = store_marker(root);
         // Depth 16 covers Claude project/subagent trees and Pi session folders.
         let walk = WalkDir::new(root)
             .follow_links(false)
@@ -131,7 +130,7 @@ pub fn discover_sources(cfg: &IngestConfig) -> DiscoveryReport {
                 continue;
             }
             let rel = path.strip_prefix(root).unwrap_or(path);
-            if let Some(r) = classify_file(&installation, path, rel, root_marker, cfg) {
+            if let Some(r) = classify_file(&installation, path, rel, cfg) {
                 results.push(r);
             }
         }
@@ -149,11 +148,15 @@ enum DshFile {
     NotDsh,
 }
 
-/// Store directories whose names identify a provider. The innermost match in
-/// a path wins, so a Grok store under `~/code/claude-tools` is Grok.
-/// `providers/<id>` is the layout of the committed fixtures.
+/// Store directories whose names identify a provider, as whole path
+/// components; `*` is any one component. The innermost match in a path wins,
+/// so a Grok store under `~/code/claude-tools` is Grok. harness-relay keeps
+/// Pi Durable state in `<work>/.harness-relay/pi-durable` or, for a bot, in
+/// `<state dir>/agent-state/<bot>/pi-durable`. `providers/<id>` is the layout
+/// of the committed fixtures.
 const STORE_MARKERS: &[(&[&str], &str)] = &[
     (&[".harness-relay", "pi-durable"], "pi-durable"),
+    (&["agent-state", "*", "pi-durable"], "pi-durable"),
     (&[".local", "share", "opencode"], "opencode"),
     (&[".local", "share", "goose"], "goose"),
     (&[".claude"], "claude-code"),
@@ -186,9 +189,25 @@ fn store_marker(dir: &Path) -> Option<&'static str> {
     (1..=parts.len()).rev().find_map(|end| {
         STORE_MARKERS.iter().find_map(|(marker, provider)| {
             let marker_len = marker.len();
-            (end >= marker_len && parts[end - marker_len..end] == **marker).then_some(*provider)
+            let matches = end >= marker_len
+                && parts[end - marker_len..end]
+                    .iter()
+                    .zip(marker.iter())
+                    .all(|(part, want)| *want == "*" || part == want);
+            matches.then_some(*provider)
         })
     })
+}
+
+/// Provider of the store directory that holds `path`, a file under a walk
+/// root. The store may sit below the root, straddle it (root
+/// `fixtures/providers`, file `prime/s.jsonl`; root `~/.local/share`, file
+/// `goose/sessions/sessions.db`), or contain the root (`~/.claude/projects`).
+/// Markers are whole components, so a directory merely named for a provider
+/// (`~/code/claude-tools`) is not a store, and a store below the root still
+/// wins over one above it.
+fn file_store(path: &Path) -> Option<&'static str> {
+    path.parent().and_then(store_marker)
 }
 
 /// `provider` has an adapter that reads `kind`.
@@ -223,10 +242,9 @@ fn path_under(path_l: &str, root_norm: &str) -> bool {
             || path_l.as_bytes().get(root_norm.len()) == Some(&b'/'))
 }
 
-/// `rel_l` is the file's path below its root, as `/a/b/file`. The root's own
-/// store marker is `root_marker`.
-fn dsh_tree(path_l: &str, rel_l: &str, root_marker: Option<&str>, cfg: &IngestConfig) -> bool {
-    if root_marker == Some("dsh") || rel_l.contains("/.dsh/") || rel_l.contains("/providers/dsh/") {
+/// `store` is the file's [`file_store`].
+fn dsh_tree(path_l: &str, store: Option<&str>, cfg: &IngestConfig) -> bool {
+    if store == Some("dsh") {
         return true;
     }
     // A bot `[dsh] home` is not under a directory named `.dsh`. The caller
@@ -263,11 +281,10 @@ fn dsh_file(
     path: &Path,
     name: &str,
     path_l: &str,
-    rel_l: &str,
-    root_marker: Option<&str>,
+    store: Option<&str>,
     cfg: &IngestConfig,
 ) -> DshFile {
-    if !dsh_tree(path_l, rel_l, root_marker, cfg) {
+    if !dsh_tree(path_l, store, cfg) {
         return DshFile::NotDsh;
     }
     let Some((version, zstd)) = dsh_generation(name) else {
@@ -324,21 +341,8 @@ fn dsh_authoritative(path: &Path, version: u32) -> Result<bool, String> {
     Ok(version == max)
 }
 
-fn prime_session_path(path_l: &str) -> bool {
-    if path_l.contains("/providers/prime/") {
-        return true;
-    }
-    for needle in ["/.prime/agent/sessions/", "/.prime/agent/sessions-archive/"] {
-        if path_l.contains(needle) || path_l.ends_with(needle.trim_end_matches('/')) {
-            return true;
-        }
-    }
-    false
-}
-
 fn goose_sessions_db(name: &str, path_l: &str) -> bool {
-    name == "sessions.db"
-        && (path_l.contains("/goose/sessions/sessions.db") || path_l.contains("/providers/goose/"))
+    name == "sessions.db" && path_l.contains("/goose/sessions/sessions.db")
 }
 
 /// When ingest was asked for exactly one provider, files under that pass's
@@ -364,13 +368,11 @@ fn forced_provider<'a>(path: &Path, cfg: &'a IngestConfig) -> Option<&'a str> {
 }
 
 /// Provider named by the path below the root, for a file no store directory
-/// claims (for example the `providers/<name>/` fixture layout).
+/// claims. A Prime path always has a `.prime` store, so Prime has no rule here.
 fn heuristic_provider(name: &str, rel_l: &str, kind: &SourceKind) -> Option<&'static str> {
     let provider = match kind {
         SourceKind::JsonlFile => {
-            if prime_session_path(rel_l) {
-                "prime"
-            } else if rel_l.contains("claude") {
+            if rel_l.contains("claude") {
                 "claude-code"
             } else if rel_l.contains("codex") || name.starts_with("rollout-") {
                 "codex"
@@ -389,9 +391,7 @@ fn heuristic_provider(name: &str, rel_l: &str, kind: &SourceKind) -> Option<&'st
                 "opencode"
             } else if name == "state.db" || (rel_l.contains("hermes") && name.ends_with(".db")) {
                 "hermes"
-            } else if rel_l.contains("/pi-durable/sessions/")
-                || rel_l.contains("/providers/pi-durable/")
-            {
+            } else if rel_l.contains("/pi-durable/sessions/") {
                 "pi-durable"
             } else if goose_sessions_db(name, rel_l) {
                 "goose"
@@ -409,17 +409,14 @@ fn heuristic_provider(name: &str, rel_l: &str, kind: &SourceKind) -> Option<&'st
     Some(provider)
 }
 
-/// A store directory below the root, else the root's own store. Goose keeps
-/// its sessions in one named database.
+/// The file's store, when its adapter reads this kind. Goose keeps its
+/// sessions in one named database.
 fn marker_provider(
     name: &str,
-    rel: &Path,
-    root_marker: Option<&'static str>,
+    store: Option<&'static str>,
     kind: &SourceKind,
 ) -> Option<&'static str> {
-    rel.parent()
-        .and_then(store_marker)
-        .or(root_marker)
+    store
         .filter(|provider| reads_kind(provider, kind))
         .filter(|provider| *provider != "goose" || name == "sessions.db")
 }
@@ -432,14 +429,14 @@ fn skipped(reason: String) -> Option<DiscoveryResult> {
     })
 }
 
-/// `rel` is `path` below its walk root. Classification reads `rel` and the
-/// root's store marker, never the absolute path: a Grok or Pi store under
+/// `rel` is `path` below its walk root. Classification reads the file's
+/// store directory ([`file_store`]), then name heuristics on `rel`, never
+/// substrings of the absolute path: a Grok or Pi store under
 /// `~/code/claude-tools` is not Claude Code.
 fn classify_file(
     installation: &Installation,
     path: &Path,
     rel: &Path,
-    root_marker: Option<&'static str>,
     cfg: &IngestConfig,
 ) -> Option<DiscoveryResult> {
     let name = path.file_name()?.to_string_lossy();
@@ -477,7 +474,8 @@ fn classify_file(
     // dsh's authoritative log is the highest canonical generation in one
     // session directory. Other compressed JSONL, including gzip and `.zst`,
     // is still not a session source.
-    let dsh = dsh_file(path, &name, &path_l, &rel_l, root_marker, cfg);
+    let store = file_store(path);
+    let dsh = dsh_file(path, &name, &path_l, store, cfg);
     if let DshFile::Skip(reason) = dsh {
         return Some(DiscoveryResult {
             source: None,
@@ -513,8 +511,7 @@ fn classify_file(
     } else if let Some(forced) = forced {
         reads_kind(forced, &kind).then_some(forced)
     } else {
-        marker_provider(&name, rel, root_marker, &kind)
-            .or_else(|| heuristic_provider(&name, &rel_l, &kind))
+        marker_provider(&name, store, &kind).or_else(|| heuristic_provider(&name, &rel_l, &kind))
     };
     let provider = match (found, forced) {
         (Some(provider), _) => provider,
@@ -871,6 +868,93 @@ mod tests {
                 ("rollout-1.jsonl".to_string(), "codex".to_string()),
             ]
         );
+    }
+
+    /// Provider of `file` when `root` is walked with default settings.
+    fn provider_from(root: &std::path::Path, file: &std::path::Path) -> Option<String> {
+        let report = discover_sources(&IngestConfig {
+            roots: vec![root.to_path_buf()],
+            ..IngestConfig::default()
+        });
+        report
+            .results
+            .iter()
+            .filter(|r| r.decision == DiscoveryDecision::Included)
+            .filter_map(|r| r.source.as_ref())
+            .find(|s| s.path == file)
+            .map(|s| s.provider.clone())
+    }
+
+    /// Each provider's conventional store, under a fake home, classifies as
+    /// that provider whether the root is the store itself or any directory
+    /// above it, without `--provider` or `--include-unrecognized`. A store
+    /// marker may straddle the root (`~/.local/share` + `goose/...`).
+    #[test]
+    fn conventional_stores_classify_from_the_store_and_every_parent() {
+        use crate::config::{conventional_rels, ENROLLABLE_PROVIDERS};
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        // A file each adapter reads, by path below its store directory.
+        let samples: &[(&str, &str)] = &[
+            ("pi", "--Users-me-proj--/s.jsonl"),
+            ("claude-code", "-Users-me-proj/s.jsonl"),
+            ("codex", "2026/01/02/rollout-1.jsonl"),
+            ("grok", "cwd/s1/events.jsonl"),
+            ("opencode", "data.db"),
+            ("hermes", "state.db"),
+            ("openclaw", "agents/main/sessions/s.jsonl"),
+            ("goose", "sessions.db"),
+            ("prime", "s.jsonl"),
+            ("pi-durable", "hr-1.sqlite"),
+            ("dsh", "proj/sess-1/session.jsonl"),
+        ];
+        let mut cases = Vec::new();
+        for provider in ENROLLABLE_PROVIDERS {
+            let sample = samples
+                .iter()
+                .find(|(id, _)| id == provider)
+                .unwrap_or_else(|| panic!("no sample file for {provider}"))
+                .1;
+            for rel in conventional_rels(provider) {
+                cases.push((home.join(rel), sample, *provider));
+            }
+        }
+        // Stores outside CONVENTIONAL: OpenClaw SQLite, and harness-relay's
+        // per-bot Pi Durable state, in the default and a custom state dir.
+        cases.push((home.join(".openclaw/state"), "main.sqlite", "openclaw"));
+        for state in [".harness-relay", "srv/relay-state"] {
+            let store = home
+                .join(state)
+                .join("agent-state/bot-a/pi-durable/sessions");
+            cases.push((store, "hr-2.sqlite", "pi-durable"));
+        }
+        for (store, sample, _) in &cases {
+            touch(&store.join(sample));
+        }
+
+        for (store, sample, provider) in &cases {
+            let file = store.join(sample);
+            let mut root = store.as_path();
+            loop {
+                assert_eq!(
+                    provider_from(root, &file).as_deref(),
+                    Some(*provider),
+                    "{} from root {}",
+                    file.display(),
+                    root.display()
+                );
+                if root == home {
+                    break;
+                }
+                root = root.parent().unwrap();
+            }
+        }
+
+        let whole = discover_sources(&IngestConfig {
+            roots: vec![home.to_path_buf()],
+            ..IngestConfig::default()
+        });
+        assert_eq!(whole.unrecognized(), 0, "{:?}", whole.results);
     }
 
     /// Files no provider claims are counted and skipped, not ingested by the

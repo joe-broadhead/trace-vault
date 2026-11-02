@@ -56,16 +56,21 @@ you passed to `ingest` yourself stays tracked for `sync` as it is.
 
 ## How discovery classifies a file
 
-Discovery reads the path **below** the walk root, never the absolute path, so a
-Grok or Pi store under `~/code/claude-tools` is not Claude Code. In order:
+Discovery never matches a substring of the absolute path: store directories
+match whole path components, and name rules read only the path **below** the
+walk root. A Grok or Pi store under `~/code/claude-tools` is not Claude Code.
+In order:
 
-1. dsh session logs (a `.dsh` tree or a bot `[dsh] home`), highest generation only.
+1. dsh session logs (a `.dsh` store or a bot `[dsh] home`), highest generation only.
 2. A single `--provider` (and every enrolled root) forces that provider. A file
    its adapter cannot read (for example a `.db` under a Pi root) is skipped.
-3. The innermost store directory in the path below the root, else in the root
-   itself: `.claude`, `.codex`, `.grok`, `.pi`, `.prime`, `.openclaw`, `.hermes`,
-   `.dsh`, `.local/share/opencode`, `.local/share/goose`,
-   `.harness-relay/pi-durable`, or the fixture layout `providers/<id>`. Goose
+3. The innermost store directory that holds the file: `.claude`, `.codex`,
+   `.grok`, `.pi`, `.prime`, `.openclaw`, `.hermes`, `.dsh`,
+   `.local/share/opencode`, `.local/share/goose`, `.harness-relay/pi-durable`,
+   `agent-state/<bot>/pi-durable`, or the fixture layout `providers/<id>`. The
+   store may lie below the walk root, contain it (`--root ~/.claude/projects`),
+   or start above it (`--root ~/.local/share` for Goose, `--root
+   fixtures/providers` for the fixtures); a store below the root wins. Goose
    reads only `sessions.db`; Hermes reads only `state.db`.
 4. Name heuristics on the path below the root (`rollout-*.jsonl` is Codex,
    `opencode.db` is OpenCode, `state.db` is Hermes, and so on).

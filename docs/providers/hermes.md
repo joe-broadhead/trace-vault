@@ -11,7 +11,8 @@
 
 ## Discovery
 
-Paths are matched below the walk root, never as an absolute path. See
+Store directories match whole path components, and name rules read only the
+path below the walk root, never the absolute path. See
 [How discovery classifies a file](SUPPORT_MATRIX.md#how-discovery-classifies-a-file).
 
 `~/.hermes` when that directory exists. `HERMES_HOME` is also a refresh root when it is a directory and is not the home directory or `/`. A file named `state.db` is hermes. Other Hermes databases whose names are not `state.db` and whose paths do not contain `hermes` are not.
