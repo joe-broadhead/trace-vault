@@ -40,12 +40,16 @@ pub struct BackupReport {
 #[derive(Debug, serde::Serialize)]
 pub struct GcReport {
     pub blobs_removed: u64,
+    /// Leftover temp files from blob writes interrupted by a crash.
+    pub temp_files_removed: u64,
     pub dry_run: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
 pub struct RetentionReport {
-    pub raw_tombstoned: u64,
+    /// Quarantined raw records marked `excluded`. Their payload bytes are kept
+    /// (and still verified); nothing is tombstoned or deleted.
+    pub raw_excluded: u64,
     pub dry_run: bool,
     pub older_than_days: u64,
     /// Layer targeted by this retention action.
@@ -301,11 +305,17 @@ impl Vault {
                 .filter(|(hex, _)| !live.contains(hex))
                 .collect()
         };
+        let temp_files = stray_blob_temp_files(&self.root.join("blobs"))?;
         if dry_run {
             return Ok(GcReport {
                 blobs_removed: candidates.len() as u64,
+                temp_files_removed: temp_files.len() as u64,
                 dry_run: true,
             });
+        }
+        // Writers hold the vault lock, so no blob write is in flight.
+        for path in &temp_files {
+            fs::remove_file(path)?;
         }
         let now = now_utc().to_rfc3339();
         self.conn()
@@ -325,6 +335,7 @@ impl Vault {
         let completed = self.drain_blob_delete_outbox()? as u64;
         Ok(GcReport {
             blobs_removed: completed,
+            temp_files_removed: temp_files.len() as u64,
             dry_run: false,
         })
     }
@@ -347,7 +358,9 @@ impl Vault {
         Ok(live)
     }
 
-    /// Soft retention: mark old quarantined raw as excluded (does not delete evidence by default).
+    /// Soft retention: mark old quarantined raw records `excluded`
+    /// (`parse_reason='retention_policy'`). The payload bytes and blobs stay in
+    /// the vault and `verify` still checks them; use `delete` to remove them.
     pub fn retention_quarantine(
         &self,
         older_than_days: u64,
@@ -372,11 +385,13 @@ impl Vault {
             )?;
         }
         Ok(RetentionReport {
-            raw_tombstoned: n as u64,
+            raw_excluded: n as u64,
             dry_run,
             older_than_days,
             layer: "quarantine_raw".into(),
             out_of_scope: vec![
+                "payload bytes and blobs of the excluded records (kept; use delete to remove)"
+                    .into(),
                 "native provider stores".into(),
                 "user exports".into(),
                 "unmanaged backups".into(),
@@ -426,6 +441,32 @@ impl Vault {
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.filter_map(|x| x.ok()).collect())
     }
+}
+
+/// `blobs/<fan-out>/.tmp-*` files left by an interrupted atomic write.
+fn stray_blob_temp_files(blobs_root: &Path) -> Result<Vec<PathBuf>, crate::vault::StoreError> {
+    let mut out = Vec::new();
+    let Ok(fanout) = fs::read_dir(blobs_root) else {
+        return Ok(out);
+    };
+    for dir in fanout {
+        let dir = dir?;
+        if !dir.file_type()?.is_dir() {
+            continue;
+        }
+        for ent in fs::read_dir(dir.path())? {
+            let ent = ent?;
+            if ent.file_type()?.is_file()
+                && ent
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(crate::security::TMP_PREFIX)
+            {
+                out.push(ent.path());
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn copy_dir(src: &Path, dst: &Path) -> Result<(), crate::vault::StoreError> {

@@ -80,11 +80,29 @@ impl Fixture {
     /// Build (but do not commit) the next line: a session, a message event
     /// whose payload is the line, and a tool row whose metadata is `tool`.
     pub fn line(&mut self, line: &Value, tool: Option<&Value>) -> Committed {
+        let len = serde_json::to_vec(line).unwrap().len() as u64;
+        let start = self.pos;
+        self.pos += len;
+        let coordinate = format!("byte:{start}-{}:g1", self.pos);
+        self.build(start, coordinate, line, tool)
+    }
+
+    /// Different content at an already-committed coordinate: a JSONL mid-file
+    /// rewrite.
+    pub fn rewrite(&self, of: &Committed, line: &Value) -> Committed {
+        let start = of.event_id.trim_start_matches("evt_").parse().unwrap();
+        self.build(start, of.envelope.coordinate.coordinate.clone(), line, None)
+    }
+
+    fn build(
+        &self,
+        start: u64,
+        coordinate: String,
+        line: &Value,
+        tool: Option<&Value>,
+    ) -> Committed {
         let bytes = serde_json::to_vec(line).unwrap();
         let hash = ContentHash::sha256_bytes(&bytes);
-        let start = self.pos;
-        self.pos += bytes.len() as u64;
-        let coordinate = format!("byte:{start}-{}:g1", self.pos);
         let raw_id =
             tv_domain::ids::raw_record_id(&self.inst, &self.src, &coordinate, &hash).into_string();
         let event_id = format!("evt_{start}");

@@ -715,9 +715,10 @@ impl Vault {
         Ok(plan)
     }
 
-    /// Blobs that become unreferenced if `except_raw_id` (the only remaining
-    /// referrer of `hash_hex`) is excluded. Empty when another live raw still
-    /// references the same content.
+    /// Blobs that become unreferenced once `except_raw_id` is redacted. Empty
+    /// when any other raw record still points at the blob, including an
+    /// excluded one that kept its payload (retention, pre-ingest exclusion):
+    /// only a tombstone-redacted body releases its blob.
     fn orphan_blobs_for(
         conn: &rusqlite::Connection,
         hash_hex: &str,
@@ -733,7 +734,7 @@ impl Vault {
                  SELECT 1 FROM raw_records r
                  WHERE r.content_hash_hex = b.hash_hex
                    AND r.id != ?2
-                   AND r.parse_state != 'excluded'
+                   AND json_extract(r.payload_json, '$.blob.hash.hex') = b.hash_hex
                )",
         )?;
         let rows = stmt.query_map(params![hash_hex, except_raw_id], |r| {
@@ -943,7 +944,9 @@ impl Vault {
         Ok(())
     }
 
-    /// Retry pending blob deletions (call on vault open / support).
+    /// Retry pending blob deletions (call on vault open / support). A blob
+    /// that a raw record points at again (re-ingest, force-rescan) is kept and
+    /// its outbox entry cancelled.
     pub fn drain_blob_delete_outbox(&self) -> Result<usize, StoreError> {
         self.conn().execute_batch(BLOB_DELETE_OUTBOX_DDL)?;
         let rows: Vec<(String, Option<String>)> = {
@@ -955,6 +958,22 @@ impl Vault {
         };
         let mut n = 0usize;
         for (hex, rel) in rows {
+            let referenced = self
+                .conn()
+                .query_row(
+                    "SELECT 1 FROM raw_records
+                     WHERE content_hash_hex=?1 AND json_extract(payload_json, '$.blob.hash.hex')=?1
+                     LIMIT 1",
+                    [&hex],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if referenced {
+                self.conn()
+                    .execute("DELETE FROM blob_delete_outbox WHERE hash_hex=?1", [&hex])?;
+                continue;
+            }
             if Self::finalize_blob_delete(&self.root, &hex, rel.as_deref()).is_ok() {
                 let _ = self
                     .conn()
@@ -1220,7 +1239,135 @@ pub(crate) fn restrict_owner_dir(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Fixture;
+    use serde_json::json;
     use tempfile::tempdir;
+
+    const THRESHOLD: usize = 64;
+
+    fn big(marker: &str) -> serde_json::Value {
+        json!({"type": "user", "message": {"role": "user", "content": format!("{marker} {}", "y".repeat(512))}})
+    }
+
+    fn blob_path(fx: &Fixture, hash: &ContentHash) -> PathBuf {
+        fx.dir
+            .path()
+            .join("blobs")
+            .join(&hash.hex[..2])
+            .join(&hash.hex)
+    }
+
+    /// TV-7: a crash between the blob write and the commit used to leave a
+    /// truncated file that every later ingest trusted.
+    #[test]
+    fn truncated_blob_is_detected_and_repaired_on_reingest() {
+        let mut fx = Fixture::new();
+        let a = fx.line(&big("first"), None);
+        let path = blob_path(&fx, &a.hash);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{\"type\":\"us").unwrap();
+        fx.commit(&[&a], THRESHOLD, false).unwrap();
+        assert!(
+            fx.v.verify().unwrap().ok,
+            "an orphan truncated file is replaced"
+        );
+
+        // Damage after commit is detected...
+        let full = fs::read(&path).unwrap();
+        fs::write(&path, &full[..full.len() / 2]).unwrap();
+        let rep = fx.v.verify().unwrap();
+        assert!(!rep.ok);
+        assert!(rep.blob_hash_mismatches > 0);
+        // ...and repaired by the next observation of the same content.
+        let again = fx.line(&big("first"), None);
+        fx.commit(&[&again], THRESHOLD, false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), full);
+        assert!(fx.v.verify().unwrap().ok);
+        let leftovers = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(TMP_PREFIX)
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn gc_removes_stray_blob_temp_files() {
+        let mut fx = Fixture::new();
+        let a = fx.line(&big("tmp"), None);
+        fx.commit(&[&a], THRESHOLD, false).unwrap();
+        let stray = blob_path(&fx, &a.hash)
+            .parent()
+            .unwrap()
+            .join(format!("{TMP_PREFIX}{}-crash", a.hash.hex));
+        fs::write(&stray, b"partial").unwrap();
+        assert_eq!(fx.v.gc(true).unwrap().temp_files_removed, 1);
+        assert!(stray.exists());
+        assert_eq!(fx.v.gc(false).unwrap().temp_files_removed, 1);
+        assert!(!stray.exists());
+        assert!(blob_path(&fx, &a.hash).exists());
+    }
+
+    /// L1: an outbox entry left by an interrupted deletion must not remove a
+    /// blob that a raw record references again.
+    #[test]
+    fn outbox_drain_keeps_a_blob_that_is_referenced_again() {
+        let mut fx = Fixture::new();
+        let a = fx.line(&big("outbox"), None);
+        fx.commit(&[&a], THRESHOLD, false).unwrap();
+        fx.v.conn()
+            .execute(
+                "INSERT INTO blob_delete_outbox(hash_hex, path, state, enqueued_at)
+                 VALUES (?1, ?2, 'pending_delete', '2026-01-01T00:00:00Z')",
+                params![a.hash.hex, format!("{}/{}", &a.hash.hex[..2], a.hash.hex)],
+            )
+            .unwrap();
+        assert_eq!(fx.v.drain_blob_delete_outbox().unwrap(), 0);
+        assert!(blob_path(&fx, &a.hash).exists());
+        let pending: i64 =
+            fx.v.conn()
+                .query_row("SELECT COUNT(*) FROM blob_delete_outbox", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(pending, 0, "the stale deletion is cancelled");
+        assert!(fx.v.verify().unwrap().ok);
+    }
+
+    /// L5: an excluded record that kept its payload still owns its blob, and
+    /// verify still checks it.
+    #[test]
+    fn excluded_referrer_keeps_its_blob_and_is_verified() {
+        let mut fx = Fixture::new();
+        let a = fx.line(&big("shared"), None);
+        // A quarantined copy (no canonical rows) that retention later excludes.
+        let mut b = fx.line(&big("shared"), None);
+        b.emissions.clear();
+        fx.commit(&[&a, &b], THRESHOLD, false).unwrap();
+        fx.v.conn()
+            .execute(
+                "UPDATE raw_records SET parse_state='excluded', parse_reason='retention_policy' WHERE id=?1",
+                [&b.raw_id],
+            )
+            .unwrap();
+        let plan = fx.v.delete_by_provenance(&a.raw_id, false).unwrap();
+        assert_eq!(plan["orphan_blobs"].as_array().unwrap().len(), 0, "{plan}");
+        assert!(blob_path(&fx, &a.hash).exists());
+        let rep = fx.v.verify().unwrap();
+        assert!(rep.ok, "{:?}", rep.notes);
+        assert!(rep.notes.iter().any(|n| n.contains("retention_policy=1")));
+
+        fs::remove_file(blob_path(&fx, &b.hash)).unwrap();
+        let rep = fx.v.verify().unwrap();
+        assert!(
+            !rep.ok,
+            "a missing blob behind an excluded record is visible"
+        );
+        assert_eq!(rep.blob_missing, 1);
+    }
 
     #[test]
     fn confine_rejects_escape() {

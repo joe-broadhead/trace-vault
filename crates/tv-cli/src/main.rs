@@ -1390,8 +1390,8 @@ fn run() -> Result<i32> {
             let rep = v.gc(dry_run)?;
             print_out(json, ndjson, &rep, || {
                 println!(
-                    "gc dry_run={} blobs_removed={}",
-                    rep.dry_run, rep.blobs_removed
+                    "gc dry_run={} blobs_removed={} temp_files_removed={}",
+                    rep.dry_run, rep.blobs_removed, rep.temp_files_removed
                 );
             })?;
             Ok(0)
@@ -1404,8 +1404,8 @@ fn run() -> Result<i32> {
             let rep = v.retention_quarantine(older_than_days, dry_run)?;
             print_out(json, ndjson, &rep, || {
                 println!(
-                    "retention dry_run={} older_than_days={} raw_tombstoned={}",
-                    rep.dry_run, rep.older_than_days, rep.raw_tombstoned
+                    "retention dry_run={} older_than_days={} raw_excluded={} (payloads kept)",
+                    rep.dry_run, rep.older_than_days, rep.raw_excluded
                 );
             })?;
             Ok(0)

@@ -1558,6 +1558,71 @@ mod tests {
         assert!(st.provider_watermarks.contains_key("reference"));
     }
 
+    /// TV-9: force-rescan restores only tombstoned rows, through the blob and
+    /// encryption path, and never clears a quarantine.
+    #[test]
+    fn force_rescan_keeps_encryption_and_quarantine() {
+        use crate::test_support::Fixture;
+        let marker = "FORCE-RESCAN-MARKER-81aa";
+        let mut fx = Fixture::new();
+        let keydir = tempdir().unwrap();
+        fx.v.enable_encryption(crate::keys::KeySource::File {
+            path: keydir.path().join("k"),
+        })
+        .unwrap();
+        let big =
+            serde_json::json!({"type": "user", "content": format!("{marker} {}", "z".repeat(512))});
+        let a = fx.line(&big, None);
+        let orig = fx.line(&serde_json::json!({"type": "user", "n": 1}), None);
+        fx.commit(&[&a, &orig], 64, false).unwrap();
+        let rewrite = fx.rewrite(&orig, &serde_json::json!({"type": "user", "n": 2}));
+        fx.commit(&[&rewrite], 64, false).unwrap();
+        let state = |fx: &Fixture, id: &str| -> (String, Option<String>) {
+            fx.v.conn()
+                .query_row(
+                    "SELECT parse_state, parse_reason FROM raw_records WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(state(&fx, &rewrite.raw_id).0, "quarantined");
+        fx.v.delete_by_provenance(&a.raw_id, false).unwrap();
+
+        fx.commit(&[&a, &rewrite], 64, true).unwrap();
+
+        assert_eq!(state(&fx, &a.raw_id), ("complete".into(), None));
+        assert_eq!(
+            state(&fx, &rewrite.raw_id),
+            ("quarantined".into(), Some("jsonl_mid_file_rewrite".into())),
+            "force-rescan must not clear a quarantine"
+        );
+        let (payload, native): (String, Option<String>) =
+            fx.v.conn()
+                .query_row(
+                    "SELECT payload_json, native_json FROM raw_records WHERE id=?1",
+                    [&a.raw_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+        assert!(payload.contains("\"compression\":\"aes-gcm\""), "{payload}");
+        assert_eq!(native, None);
+        assert_eq!(fx.db_contains(marker), Vec::<String>::new());
+        let lifted: i64 =
+            fx.v.conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE action='force_rescan_lift'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        assert_eq!(lifted, 1, "the override is audited");
+        let opened =
+            fx.v.open_sealed(crate::crypto::RAW_POINTER_STUB, &a.hash.hex)
+                .unwrap();
+        assert!(opened.contains(marker));
+    }
+
     #[test]
     fn observation_manifest_replaces_same_generation() {
         let dir = tempdir().unwrap();
