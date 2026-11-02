@@ -1,3 +1,6 @@
+//! The vault handle: opening (writer or read-only), locking, and the batch
+//! commit that is the only writer of the evidence tables.
+
 use crate::blob::BlobStore;
 use crate::migrate::{migrate, MigrateError};
 use crate::verify::{self, VerifyOptions, VerifyReport};
@@ -227,7 +230,8 @@ impl Vault {
             lock_file: Some(lock_file),
             keys: Default::default(),
         };
-        // Retry any pending blob file removals left by prior crashes (audit re-P0-4).
+        // Retry blob file removals a crashed deletion left pending: the
+        // database rows are already gone, so the files must follow.
         let _ = v.drain_blob_delete_outbox();
         Ok(v)
     }
@@ -520,7 +524,7 @@ impl Vault {
         Ok(out)
     }
 
-    /// Upsert a source and return the **authoritative** source id (audit re-P1-1).
+    /// Upsert a source and return the **authoritative** source id.
     /// When (installation, provider, path) already exists under a different id,
     /// that existing id is reused so callers must replace `src.id` with the result.
     pub fn upsert_source(&self, src: &SourceObject) -> Result<String, StoreError> {
@@ -688,10 +692,10 @@ impl Vault {
         let mut sealed_raws: std::collections::HashMap<String, SealedRaw> =
             std::collections::HashMap::new();
         let mut restored_raws = 0u64;
-        // Raw ids quarantined specifically as JSONL mid-file rewrites (audit re-P0-4 /
-        // VISION "rewrite of a JSONL mid-file is detectable rather than silently absorbed"
-        // and "copied history is not double-counted as unique executions"). These must NOT
-        // produce canonical executions (events/occurrences), so we skip their emissions.
+        // Raw ids quarantined specifically as JSONL mid-file rewrites. A rewrite
+        // must be detectable rather than silently absorbed, and copied history
+        // must not be double-counted as unique executions, so these produce no
+        // canonical executions (events/occurrences): their emissions are skipped.
         let mut rewrite_quarantined_ids: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let raw_ids: Vec<String> = records
@@ -875,7 +879,7 @@ impl Vault {
             let raw_id = raw_ids[i].clone();
             if force_rescan {
                 // Lift tombstone; payload body restored in previously_seen path above
-                // when re-observed with same content hash (audit re-P1-1).
+                // when re-observed with same content hash.
                 lifted += tx.execute(
                     "DELETE FROM tombstones WHERE entity_kind='raw_record' AND entity_id=?1",
                     params![raw_id],
@@ -950,8 +954,8 @@ impl Vault {
                                     COALESCE(sessions.metadata_json, '{}'),
                                     excluded.metadata_json)
                            END,
-                           -- Always rebind to the observation that supplied latest state
-                           -- (audit re-P0-4); prior raw kept via occurrences.
+                           -- Always rebind to the observation that supplied latest state;
+                           -- prior raw kept via occurrences.
                            raw_record_id=excluded.raw_record_id",
                         params![
                             s.id,
@@ -967,7 +971,7 @@ impl Vault {
                 }
                 tv_domain::canonical::CanonicalEntity::Event(e) => {
                     // Upsert when content changes so mutable SQLite re-ingest refreshes
-                    // the searchable projection (audit re-P0-3 / re-P0-9).
+                    // the searchable projection instead of serving the first version.
                     let payload_plain = serde_json::to_string(&e.payload)
                         .map_err(|err| StoreError::Invalid(err.to_string()))?;
                     let (payload_s, sealed) =
@@ -1013,7 +1017,7 @@ impl Vault {
                            payload_json=excluded.payload_json,
                            payload_sealed=excluded.payload_sealed,
                            parent_event_id=COALESCE(excluded.parent_event_id, events.parent_event_id),
-                           -- Rebind to newest observation (audit re-P0-4).
+                           -- Rebind to newest observation.
                            raw_record_id=excluded.raw_record_id
                          WHERE events.content_hash_hex IS NULL
                             OR events.content_hash_hex != excluded.content_hash_hex
@@ -1054,7 +1058,7 @@ impl Vault {
                 }
                 tv_domain::canonical::CanonicalEntity::ToolExecution(t) => {
                     // Merge call/result halves; retain both raw provenance ids in metadata
-                    // (audit re-P1-6: deleting either half must find the tool row).
+                    // so deleting either half finds the tool row.
                     let existing_meta: Option<(String, bool)> = tx
                         .query_row(
                             "SELECT metadata_json, metadata_sealed FROM tool_executions WHERE id=?1",
@@ -1172,7 +1176,8 @@ impl Vault {
                      WHERE id=?1",
                     params![raw_id],
                 )?;
-                // Hard FTS delete (must not ignore errors — audit P0-3).
+                // Hard FTS delete: an ignored error would leave deleted text
+                // searchable.
                 tx.execute(
                     "DELETE FROM search_fts WHERE event_id IN (SELECT id FROM events WHERE raw_record_id=?1)",
                     params![raw_id],
@@ -1239,8 +1244,9 @@ impl Vault {
         tx.commit()?;
 
         // Ensure a minimal observation manifest exists whenever the cursor leaves
-        // start (audit re-P0-10). Pipeline replaces with a full native-derived
-        // manifest after the source finishes.
+        // start: `verify` treats an advanced cursor without one as a hard failure.
+        // The pipeline replaces it with a full native-derived manifest after the
+        // source finishes.
         let advanced = cursor_after.position != "0"
             && cursor_after.position != "{}"
             && !cursor_after.position.is_empty()
@@ -1649,7 +1655,7 @@ mod tests {
         assert!(st.provider_watermarks.contains_key("reference"));
     }
 
-    /// TV-9: force-rescan restores only tombstoned rows, through the blob and
+    /// Force-rescan restores only tombstoned rows, through the blob and
     /// encryption path, and never clears a quarantine.
     #[test]
     fn force_rescan_keeps_encryption_and_quarantine() {

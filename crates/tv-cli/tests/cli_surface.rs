@@ -156,6 +156,10 @@ fn usage_errors_exit_64_and_help_exits_0() {
         vec!["no-such-command"],
         vec!["--json", "--ndjson", "status"],
         vec!["ingest"],
+        vec!["context-pack"],
+        vec!["delete"],
+        vec!["delete", "--raw-record-id", "a", "--source-id", "b"],
+        vec!["config", "--set", "k"],
         vec!["status", "--no-such-flag"],
     ] {
         let out = fx.run(&args);
@@ -191,6 +195,78 @@ fn latest_with_no_ingested_session_exits_not_found() {
     let out = fx.run(&["context-pack", "--native-session", "codex:latest"]);
     assert_eq!(out.status.code(), Some(5), "{}", render(&out));
     assert!(out.stdout.is_empty(), "{}", render(&out));
+}
+
+/// Unknown ids and missing paths fail with a message that says what to do,
+/// and an I/O error names the path once.
+#[test]
+fn errors_say_what_to_do() {
+    let fx = Fixture::ingested();
+    let stderr = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+
+    let out = fx.run(&["lineage", "no-such-session"]);
+    assert_eq!(out.status.code(), Some(5), "{}", render(&out));
+    assert!(out.stdout.is_empty(), "{}", render(&out));
+
+    let out = fx.run(&["delete", "--source-id", "src_none", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(1), "{}", render(&out));
+    assert!(
+        stderr(&out).contains("`trace-vault sessions`"),
+        "{}",
+        render(&out)
+    );
+    let out = fx.run(&["delete", "--raw-record-id", "raw_none", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(1), "{}", render(&out));
+    assert!(stderr(&out).contains("lineage"), "{}", render(&out));
+
+    let missing = fx.home.path().join("no-such-root");
+    for cmd in ["ingest", "sync", "watch"] {
+        let mut args = vec![cmd, "--root", missing.to_str().unwrap()];
+        if cmd == "watch" {
+            args.push("--once");
+        }
+        let out = fx.run(&args);
+        assert_eq!(out.status.code(), Some(1), "{cmd}\n{}", render(&out));
+        assert!(
+            stderr(&out).contains("--root does not exist"),
+            "{cmd}\n{}",
+            render(&out)
+        );
+    }
+
+    let file = fx.home.path().join("a-file");
+    std::fs::write(&file, b"x").unwrap();
+    let target = file.join("backup");
+    let out = fx.run(&["backup", "--out", target.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", render(&out));
+    let text = stderr(&out);
+    assert!(text.contains(target.to_str().unwrap()), "{text}");
+    assert_eq!(text.matches("os error").count(), 1, "{text}");
+}
+
+/// `delete --source-id` takes an id that `sessions` and `session` print.
+#[test]
+fn sessions_name_the_source_id_that_delete_takes() {
+    let fx = Fixture::ingested();
+    let listed = json(&fx.run(&["--json", "sessions"]));
+    let source_id = listed[0]["source_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no source_id: {listed}"))
+        .to_string();
+    assert!(source_id.starts_with("src_"), "{listed}");
+    assert!(listed[0]["source_path"]
+        .as_str()
+        .is_some_and(|p| p.ends_with("session.jsonl")));
+
+    let one = json(&fx.run(&["--json", "session", "sess-pi-1"]));
+    assert_eq!(one["source_id"], source_id.as_str(), "{one}");
+
+    let text = String::from_utf8(fx.run(&["sessions"]).stdout).unwrap();
+    assert!(text.contains(&format!("source_id={source_id}")), "{text}");
+    assert!(text.contains("native=sess-pi-1 "), "{text}");
+
+    let out = fx.run(&["--json", "delete", "--source-id", &source_id, "--dry-run"]);
+    assert_eq!(out.status.code(), Some(0), "{}", render(&out));
 }
 
 #[test]

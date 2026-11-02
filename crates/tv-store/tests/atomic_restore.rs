@@ -115,7 +115,7 @@ fn open_tool_half_is_incompleteness_not_verify_or_restore_failure() {
     )
     .unwrap();
     // Production pipeline always writes an observation manifest; unit tests must too
-    // (audit re-P0-10: missing manifest is a hard fail when cursor advanced).
+    // (a missing manifest is a hard fail once the cursor has advanced).
     // raw_count omitted so gen-scoped count floor is not applied (test coords lack :gN).
     v.record_source_observation_manifest(
         &src_obj.id,
@@ -142,7 +142,7 @@ fn open_tool_half_is_incompleteness_not_verify_or_restore_failure() {
             [&raw_id],
         )
         .unwrap();
-    // Event content_hash + payload must match raw (audit re-P0-2/4); only tool half is open.
+    // Event content_hash + payload must match raw; only the tool half is open.
     let payload = std::str::from_utf8(bytes).unwrap();
     v.conn()
         .execute(
@@ -373,8 +373,8 @@ fn commit_oversized(v: &mut Vault, root: &std::path::Path, marker: &str) -> Stri
     hash.hex
 }
 
-/// TV-8: restoring over an existing vault root used to delete the old tree,
-/// including keys/master.key, leaving the restored encrypted vault unreadable.
+/// Restoring over an existing vault root keeps the old tree, including
+/// keys/master.key; deleting it would leave the restored vault unreadable.
 #[test]
 fn restore_onto_existing_root_keeps_the_key_and_the_replaced_tree() {
     let base = tempdir().unwrap();
@@ -449,7 +449,10 @@ fn restore_refuses_the_vault_running_it() {
         assert!(err.to_string().contains("overlaps the vault"), "{err}");
     }
     assert!(
-        Vault::open(&root).is_err(),
+        matches!(
+            Vault::open_with_lock_timeout(&root, std::time::Duration::ZERO),
+            Err(tv_store::vault::StoreError::Busy { .. })
+        ),
         "still locked by v: nothing moved"
     );
     drop(v);

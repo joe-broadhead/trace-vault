@@ -59,7 +59,10 @@ A tag is always `v` followed by `VERSION`.
     - refuses a tag that does not match `VERSION`, or a `SECURITY.md` or
       `CODE_OF_CONDUCT.md` that still has a `MAINTAINER-CONTACT` placeholder;
     - runs `scripts/release-candidate.sh` (tests, clippy, fmt, release build,
-      smoke, fixture soak, SBOM, provenance, checksums);
+      smoke, fixture soak, SBOM, provenance, checksums). The release build maps
+      the cargo home to `/cargo`, and the script fails if the binary still
+      names the build host's home directory or carries a `TRACE_VAULT_INJECT`
+      test hook;
     - runs `scripts/clean-install-smoke.sh`, which also fails if the archive
       holds any file outside the release file list;
     - signs each archive with Sigstore cosign, keyless;
@@ -107,9 +110,7 @@ SOAK_CYCLES=10 ./scripts/release-candidate.sh
 ./scripts/clean-install-smoke.sh dist/trace-vault-*-*.tar.gz
 ```
 
-A local archive is unsigned, and its binary embeds paths from the machine that
-built it (for example the cargo registry under your home directory). Use it for
-testing, not for distribution.
+A local archive is unsigned. Use it for testing, not for distribution.
 
 ## Documentation site
 

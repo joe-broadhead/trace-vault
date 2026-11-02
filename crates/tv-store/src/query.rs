@@ -15,6 +15,9 @@ pub struct SessionSummary {
     pub ended_at: Option<String>,
     pub event_count: i64,
     pub turn_count: i64,
+    /// The id of the source this session was first observed in: the value
+    /// `trace-vault delete --source-id` takes.
+    pub source_id: Option<String>,
     /// The source file this session was first observed in (e.g. a JSONL path).
     /// Lets a caller match a session to a working directory.
     pub source_path: Option<String>,
@@ -84,10 +87,11 @@ impl Vault {
             "SELECT s.id, s.provider, s.native_session_id, s.parent_session_id, s.started_at, s.ended_at,
                     (SELECT COUNT(*) FROM events e WHERE e.session_id = s.id),
                     (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id),
-                    (SELECT so.path FROM raw_records rr JOIN source_objects so ON so.id = rr.source_id
-                     WHERE rr.id = s.raw_record_id),
+                    rr.source_id, so.path,
                     {SESSION_RECENCY} AS recency
              FROM sessions s
+             LEFT JOIN raw_records rr ON rr.id = s.raw_record_id
+             LEFT JOIN source_objects so ON so.id = rr.source_id
              ORDER BY recency DESC NULLS LAST, s.id LIMIT ?1"
         ))?;
         let rows = stmt.query_map(params![limit as i64], |r| {
@@ -100,7 +104,8 @@ impl Vault {
                 ended_at: r.get(5)?,
                 event_count: r.get(6)?,
                 turn_count: r.get(7)?,
-                source_path: r.get(8)?,
+                source_id: r.get(8)?,
+                source_path: r.get(9)?,
             })
         })?;
         Ok(rows.filter_map(|x| x.ok()).collect())
@@ -132,12 +137,19 @@ impl Vault {
         }
     }
 
+    /// One session by vault id or native session id, with the source it was
+    /// first observed in (`source_id` is what `delete --source-id` takes).
     pub fn get_session(&self, id: &str) -> Result<Option<Value>, crate::vault::StoreError> {
         let row = self
             .conn()
             .query_row(
-                "SELECT id, provider, native_session_id, parent_session_id, started_at, ended_at, metadata_json, raw_record_id
-                 FROM sessions WHERE id=?1 OR native_session_id=?1",
+                "SELECT s.id, s.provider, s.native_session_id, s.parent_session_id, s.started_at,
+                        s.ended_at, s.metadata_json, s.raw_record_id, rr.source_id, so.path
+                 FROM sessions s
+                 LEFT JOIN raw_records rr ON rr.id = s.raw_record_id
+                 LEFT JOIN source_objects so ON so.id = rr.source_id
+                 WHERE s.id=?1 OR s.native_session_id=?1
+                 ORDER BY s.id LIMIT 1",
                 params![id],
                 |r| {
                     Ok(serde_json::json!({
@@ -149,6 +161,8 @@ impl Vault {
                         "ended_at": r.get::<_, Option<String>>(5)?,
                         "metadata": serde_json::from_str::<Value>(&r.get::<_, String>(6)?).unwrap_or(serde_json::json!({})),
                         "raw_record_id": r.get::<_, String>(7)?,
+                        "source_id": r.get::<_, Option<String>>(8)?,
+                        "source_path": r.get::<_, Option<String>>(9)?,
                     }))
                 },
             );
@@ -388,7 +402,8 @@ impl Vault {
         )?;
         // When a session has `_session_aggregate`, count ONLY that row for the
         // session — never also sum model-null cumulative rows from the same
-        // session (audit re-P0-6: mixed Grok payload forms inflate totals).
+        // session: Grok reports usage in both forms, and summing both would
+        // count it twice.
         let filter = if has_agg > 0 {
             "WHERE model='_session_aggregate' OR (
                (model IS NULL OR model != '_session_aggregate')
@@ -428,7 +443,7 @@ impl Vault {
                 "native_cost_usd": r.get::<_, Option<f64>>(6)?,
                 "estimated_cost_usd": r.get::<_, Option<f64>>(7)?,
                 "prefers_session_aggregate": has_agg > 0,
-                // Pricing honesty (audit re-P0 usage authority).
+                // Costs are estimates, never billing data; say so in the output.
                 "estimated_cost_is_approximate": true,
                 "native_cost_confidence": if provisional_native > 0 {
                     "mixed_provisional"

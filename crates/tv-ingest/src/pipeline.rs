@@ -1,3 +1,6 @@
+//! The ingest pass: discover, read each source from its cursor, and commit
+//! batches with their cursors.
+
 use crate::config::IngestConfig;
 use crate::discover::{discover_sources, WALK_ROOT_REFUSED};
 use crate::jsonl::{file_fingerprint, JsonlItem, JsonlReader};
@@ -239,6 +242,12 @@ fn boundary_covers(cb: &str, pos: u64) -> bool {
         == Some(pos)
 }
 
+/// Run one ingest pass over `cfg.roots` into `vault`, which must be a writer.
+///
+/// Each source is read from its cursor and committed in batches, each atomic
+/// with its cursor. A failing source is reported in
+/// [`IngestOutcome::errors`] and the others still run (unless
+/// `cfg.fail_fast`). The derived projections are not rebuilt here.
 pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, String> {
     ingest_within(vault, cfg, MAX_BATCHES_PER_PASS)
 }
@@ -303,7 +312,8 @@ fn ingest_within(
         .collect();
 
     'sources: for mut src in included {
-        // Resolve authoritative source id before cursor/provenance (audit re-P1-1).
+        // Resolve the authoritative source id before cursor/provenance: a source
+        // stored earlier under another id keeps it, and with it its cursor.
         match vault.upsert_source(&src) {
             Ok(id) => {
                 src.id = id;
@@ -402,7 +412,8 @@ fn ingest_within(
             .map(|snap| snap.path().to_path_buf())
             .unwrap_or_else(|| src.path.clone());
 
-        // Capture prior session tag BEFORE rebuilding fingerprint (audit re-P1-2).
+        // Capture the prior session tag BEFORE rebuilding the fingerprint, so
+        // lines appended after a session's first line still find their session.
         let prior_sess = cursor
             .content_fingerprint
             .as_deref()
@@ -413,8 +424,8 @@ fn ingest_within(
         }
 
         // File identity fingerprint from the live path (size/mtime/inode/head/tail).
-        // SQLite HWM row samples MUST come from the snapshot we actually ingest
-        // (audit re-P0-1: never sample live path after snapshot).
+        // SQLite HWM row samples MUST come from the snapshot we actually ingest:
+        // the live file may have changed since the snapshot was taken.
         let mut file_fp_opt: Option<String> = None;
         // Captured for the JSONL boundary-digest decision below, and reused to
         // avoid re-reading the consumed prefix when the file is unchanged.
@@ -462,8 +473,8 @@ fn ingest_within(
                             )
                         };
                     }
-                    // JSONL append-only: full consumed-prefix commitment (audit
-                    // re-P0-4). v3 root covers every byte in [0, cursor); a
+                    // JSONL append-only: full consumed-prefix commitment.
+                    // The v3 root covers every byte in [0, cursor); a
                     // mismatch forces a generation reset. Legacy non-v3 cb tags
                     // force a one-time reset to rebind to v3.
                     //
@@ -546,7 +557,8 @@ fn ingest_within(
         // Snapshot first, then sample HWM content exclusively from the snapshot.
         let snap_path = if matches!(src.kind, SourceKind::SqliteDb) {
             let snap_dir = vault.root.join("snapshots");
-            // Scavenge stale snapshots from prior crashes (audit P1-7).
+            // Scavenge snapshots a crashed earlier run left behind: each is a
+            // plaintext copy of the agent's database.
             scavenge_stale_snapshots(&snap_dir);
             match snapshot_sqlite(&src.path, &snap_dir) {
                 Ok(p) => Some(p),
@@ -563,7 +575,7 @@ fn ingest_within(
             None
         };
 
-        // Row versions come from the SNAPSHOT only (audit re-P0-1). Rows
+        // Row versions come from the SNAPSHOT only, never the live file. Rows
         // whose version moved are re-read after the new rows; a table whose id
         // space the provider reset starts a new generation.
         let mut scans: Vec<TableScan> = Vec::new();
@@ -904,7 +916,8 @@ fn ingest_within(
         }
 
         // Persist fingerprint / session context from the exact snapshot (or JSONL path)
-        // that was ingested — never re-sample the live SQLite path (audit re-P0-1).
+        // that was ingested — never re-sample the live SQLite path, which may
+        // already hold rows this pass did not read.
         // The JSONL prefix digest is computed at most once here and reused by the
         // manifest. With no batch committed the position did not move, so the
         // digest composed before the read loop still covers it.
@@ -975,7 +988,8 @@ fn ingest_within(
                     }
                 }
             }
-            // Source observation manifest for restore-grade accounting (audit re-P0-3).
+            // Source observation manifest: an independent count of what this
+            // pass observed, which `verify` and `restore` check the raws against.
             let gen = cursor.generation.max(1);
             let gen_suffix = format!("%:g{gen}");
             let raw_count: i64 = vault
@@ -1569,7 +1583,7 @@ mod tests {
             .unwrap()
     }
 
-    /// TV-12 M1: an unchanged JSONL history is skipped once a clean pass
+    /// An unchanged JSONL history is skipped once a clean pass
     /// settled it: no prefix digest, no fingerprint commit, no new manifest.
     #[test]
     fn unchanged_jsonl_is_settled_and_not_rehashed() {
@@ -1753,7 +1767,7 @@ mod tests {
         assert_eq!(report.cursor_generation_mismatches, 0, "{report:?}");
     }
 
-    /// TV-12 M5: a line over the record limit is quarantined as a hash stub,
+    /// A line over the record limit is quarantined as a hash stub,
     /// the cursor moves past it, and the next line is ingested.
     #[test]
     fn oversized_line_is_quarantined_and_the_source_moves_on() {
@@ -1843,7 +1857,7 @@ mod tests {
             .unwrap()
     }
 
-    /// TV-12 M6: a file that cannot be opened is that source's error. The
+    /// A file that cannot be opened is that source's error. The
     /// other sources are ingested and the run is finished.
     #[test]
     fn unopenable_file_is_a_source_error_and_the_run_finishes() {

@@ -1,3 +1,6 @@
+//! Append-only JSONL reading from a byte cursor, and file fingerprints that
+//! tell an append from a rewrite.
+
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -152,8 +155,8 @@ impl JsonlReader {
         }
         if line.is_empty() {
             if had_newline {
-                // Emit an explicit blank-span record so verification has no gap
-                // (audit re-P1-3: blank/delimiter bytes must be accounted).
+                // Emit an explicit blank-span record so verification has no gap:
+                // every byte up to the cursor belongs to some record.
                 self.pos += n;
                 let content_hash = ContentHash::sha256_bytes(b"\n");
                 return Ok(Some(JsonlItem::Record(JsonlRecord {
@@ -196,8 +199,9 @@ impl JsonlReader {
     }
 }
 
-/// Chunk size for full consumed-prefix commitment (audit re-P0-4).
-/// Entire prefix `[0, cursor_pos)` is hashed as consecutive chunks — not samples.
+/// Chunk size for full consumed-prefix commitment.
+/// Entire prefix `[0, cursor_pos)` is hashed as consecutive chunks — not samples,
+/// so an edit anywhere in already-ingested bytes is detected.
 const PREFIX_CHUNK_BYTES: u64 = 65_536;
 
 /// Cryptographic commitment over the entire consumed JSONL prefix.
@@ -269,7 +273,7 @@ pub(crate) fn prefix_digests() -> u64 {
 ///
 /// Stronger than size+second-mtime+head alone so same-second rewrites and
 /// copy-truncate-regrow with unchanged first 64 bytes still trigger a reset
-/// when device/inode or tail sample diverge (audit re-P0-3).
+/// when device/inode or tail sample diverge.
 pub fn file_fingerprint(path: &Path) -> Result<String, JsonlError> {
     let mut f = File::open(path)?;
     let meta = f.metadata()?;

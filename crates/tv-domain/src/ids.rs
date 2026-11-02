@@ -1,3 +1,6 @@
+//! Deterministic ids: each is a kind prefix plus a SHA-256 over the canonical
+//! encoding of the parts that identify the entity.
+
 use crate::encoding::canonical_json_bytes;
 use crate::hash::ContentHash;
 use serde::{Deserialize, Serialize};

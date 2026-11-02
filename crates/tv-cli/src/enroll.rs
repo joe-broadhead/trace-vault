@@ -229,6 +229,11 @@ pub(crate) fn current_home() -> Result<PathBuf> {
     tv_domain::source::home_dir().context("HOME is not set")
 }
 
+/// An interactive command found a vault that needs its one-time schema
+/// upgrade while another process holds the writer lock.
+const BUSY_UPGRADE_HINT: &str = "error: the vault needs a one-time schema upgrade and another \
+     trace-vault process (sync, watch, or an enrolled job) is writing; retry, or raise --lock-timeout";
+
 pub(crate) fn command_enroll(
     home: &Path,
     vault_dir: &Path,
@@ -240,7 +245,7 @@ pub(crate) fn command_enroll(
     let prepared = preflight(args, &home)?;
     let policy = match read_policy(vault_dir, false, args.lock_timeout)? {
         PolicyRead::Locked => {
-            eprintln!("event=lock_busy");
+            eprintln!("{BUSY_UPGRADE_HINT}");
             return Ok(crate::exit::BUSY);
         }
         other => other,
@@ -329,14 +334,14 @@ pub(crate) fn command_show(
     // mistaken for "not enrolled".
     let policy = match read_policy(vault_dir, true, lock_timeout)? {
         PolicyRead::Locked => {
-            eprintln!("event=lock_busy");
+            eprintln!("{BUSY_UPGRADE_HINT}");
             return Ok(crate::exit::BUSY);
         }
         other => other,
     };
     let file = match load_enrollment_file(&enrollment_path(vault_dir))? {
         Some(file) => file,
-        None => bail!("not enrolled"),
+        None => bail!("not enrolled; preview with `trace-vault enroll`, then `enroll --commit`"),
     };
     validate_enrollment(&file, &home)?;
     let prepared = Prepared {
@@ -433,8 +438,10 @@ pub(crate) fn command_unenroll(vault_dir: &Path) -> Result<i32> {
 pub(crate) fn command_sync_enrolled(home: &Path, vault_dir: &Path, args: &SyncArgs) -> Result<i32> {
     let home = canonical_existing(home).unwrap_or_else(|_| home.to_path_buf());
     let path = enrollment_path(vault_dir);
+    // Exit 0: a scheduled job left behind by an interrupted `unenroll` must
+    // not report failure every interval.
     let Some(file) = load_enrollment_file(&path)? else {
-        println!("not enrolled");
+        println!("not enrolled; `trace-vault enroll --commit` enrolls this machine");
         return Ok(0);
     };
     validate_enrollment(&file, &home)?;
@@ -3182,7 +3189,7 @@ mod tests {
         value["bootstrap"].clone()
     }
 
-    /// L1: a resumed bootstrap completes on the first clean `sync --enrolled`
+    /// A resumed bootstrap completes on the first clean `sync --enrolled`
     /// over every root. A narrowed pass does not complete it.
     #[test]
     fn clean_sync_enrolled_completes_a_resumed_bootstrap() {
@@ -3222,7 +3229,7 @@ mod tests {
         assert_eq!(bootstrap_on_disk(vault.path()), "in_progress");
     }
 
-    /// TV-13: a bot store is read by its own provider even when its path names
+    /// A bot store is read by its own provider even when its path names
     /// no provider. An OpenClaw `state_dir` is any absolute directory.
     #[test]
     fn enrolled_bot_state_dir_is_read_as_its_provider() {

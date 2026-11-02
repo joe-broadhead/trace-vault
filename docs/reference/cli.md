@@ -48,8 +48,8 @@ upgrades the schema once; that one open is a write and waits for the lock.
 
 Read commands need an existing vault. `init`, `ingest`, `sync --root`,
 `watch --root`, `enroll --commit`, `context-pack --refresh`, `config --set`,
-the enabling form of `encrypt-key`, and `restore` (for its `--vault`) create
-one when it does not exist.
+and the enabling form of `encrypt-key` create one when it does not exist.
+`restore` creates only its `--to`.
 
 ---
 
@@ -85,8 +85,9 @@ How files are classified: [Discovery](../providers/SUPPORT_MATRIX.md#how-discove
 ### `ingest`
 
 Ingest every source under each root, then rebuild the derived projections. The
-roots are recorded as tracked, so a later `sync` re-reads them. Exits 2 when a
-source failed or every source was skipped.
+roots are recorded as tracked, so a later `sync` re-reads them. A `--root`
+that does not exist is refused. Exits 2 when a source failed or every source
+was skipped.
 
 ```text
 trace-vault ingest --root <DIR>... [OPTIONS]
@@ -94,7 +95,7 @@ trace-vault ingest --root <DIR>... [OPTIONS]
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--root <DIR>` | required | A directory to walk. Repeatable. Point it at a provider's session directory, such as `~/.claude/projects`. |
+| `--root <DIR>` | required | A directory to walk; it must exist. Repeatable. Point it at a provider's session directory, such as `~/.claude/projects`. |
 | `--provider <ID>` | all | Read the roots with this provider's adapter only. Repeatable. |
 | `--batch-size <N>` | `64` | Records per committed batch. |
 | `--fail-fast` | off | Stop at the first source that fails instead of continuing with the rest. |
@@ -118,7 +119,7 @@ trace-vault sync --enrolled [--root <DIR>...]
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--root <DIR>` | tracked roots | Without `--enrolled`: read these roots and track them. With `--enrolled`: read only these roots of the enrolled set (each must already be in it). Repeatable. |
+| `--root <DIR>` | tracked roots | Without `--enrolled`: read these roots and track them; each must exist. With `--enrolled`: read only these roots of the enrolled set (each must already be in it). Repeatable. |
 | `--provider <ID>` | all | Read the roots with this provider's adapter only. Repeatable. |
 | `--batch-size <N>` | `64` | Records per committed batch. |
 | `--enrolled` | off | Re-resolve `enrollment.json` and ingest its roots, each with its own provider, without recording them as tracked. This is what the scheduled job runs. |
@@ -147,7 +148,7 @@ trace-vault watch [OPTIONS]
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--root <DIR>` | tracked roots | Watch these roots instead, and track them. Repeatable. |
+| `--root <DIR>` | tracked roots | Watch these roots instead, and track them; each must exist. Repeatable. |
 | `--provider <ID>` | all | Read the roots with this provider's adapter only. Repeatable. |
 | `--interval-secs <N>` | `5` | Seconds between passes. Minimum 1. |
 | `--once` | off | Run one pass and exit with its code (2 on a source error, 75 when busy). |
@@ -304,7 +305,8 @@ trace-vault search <QUERY> [--limit <N>]
 
 List sessions, newest first by event time. A session with no timestamps sorts
 after every dated one. Each row shows the provider, event and turn counts, the
-native session id and the source path.
+native session id, and the id and path of the source it was first observed
+in. That `source_id` is what `delete --source-id` takes.
 
 ```text
 trace-vault sessions [--limit <N>]
@@ -316,8 +318,9 @@ trace-vault sessions [--limit <N>]
 
 ### `session`
 
-Show one session by vault session id or native session id. Exits 5 when none
-matches.
+Show one session by vault session id or native session id, as JSON: its
+times, metadata, the raw record that opened it, and its `source_id` and
+`source_path`. Exits 5 when none matches.
 
 ```text
 trace-vault session <ID>
@@ -330,7 +333,7 @@ trace-vault session <ID>
 ### `lineage`
 
 Show a session's events with their parents, its branches, correlations and
-tool executions.
+tool executions. Exits 5 when no session matches.
 
 ```text
 trace-vault lineage <SESSION_ID>
@@ -381,9 +384,9 @@ trace-vault usage
 ### `context-pack`
 
 Build a bounded, deterministic Context Pack from one or more sessions, so
-another agent harness can continue the work. Exits 5 when no selector matched
-a session, including `<provider>:latest` when that provider has no ingested
-session. A selector that does not resolve while another does is recorded in
+another agent harness can continue the work. At least one selector is
+required (exit 64 without one). Exits 5 when no selector matched a session,
+including `<provider>:latest` when that provider has no ingested session. A selector that does not resolve while another does is recorded in
 the pack as an `origin` elision. Guide: [Context Packs](../guides/context-packs.md);
 contract: [Context Pack v1](../contracts/context-pack.md).
 
@@ -469,7 +472,7 @@ trace-vault delete (--raw-record-id <ID> | --source-id <ID>) [OPTIONS]
 | Option | Default | Meaning |
 |---|---|---|
 | `--raw-record-id <ID>` | | Delete one raw record. |
-| `--source-id <ID>` | | Delete every raw record of one source object. |
+| `--source-id <ID>` | | Delete every raw record of one source object: the `source_id` that `sessions` and `session` print. |
 | `--expires-in-days <N>` | never | Let the tombstone expire after this many days. Without it the tombstone stays until `ingest --force-rescan` re-reads the record. |
 | `--dry-run` | off | Print the plan; change nothing. |
 
@@ -521,10 +524,10 @@ trace-vault [--vault <DIR>] restore --from <FILE> --to <DIR>
 | `--from <FILE>` | required | The `vault-backup-<id>.sqlite3` file. Its `blobs-<id>/` (and `keys-<id>/`) must sit beside it. |
 | `--to <DIR>` | required | The vault directory to create or replace. |
 
-`restore` runs from the vault named by `--vault`, which it opens for writing
-(and creates when it does not exist). It refuses a `--to` that is that vault,
-contains it, or is inside it, and exits 75 when another process holds the lock
-of an existing `--to`.
+`restore` does not open the vault named by `--vault`: it neither creates it nor
+waits for a sync writing to it. It only reads that vault's `keys/master.key`, as
+one of the places an in-vault key is looked for. It exits 75 when another
+process holds the lock of an existing `--to`; nothing is moved.
 
 ### `export`
 

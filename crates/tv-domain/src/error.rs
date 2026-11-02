@@ -1,3 +1,5 @@
+//! Errors of the domain layer.
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]

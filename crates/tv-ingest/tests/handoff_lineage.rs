@@ -393,7 +393,7 @@ fn claude_line(value: serde_json::Value) -> String {
     format!("{value}\n")
 }
 
-/// TV-6: content the agent reads cannot forge lineage. A line-leading marker
+/// Content the agent reads cannot forge lineage. A line-leading marker
 /// in a tool result, in file content, or in a later user message is ignored.
 #[test]
 fn a_marker_in_tool_output_file_content_or_a_later_message_is_not_a_handoff() {

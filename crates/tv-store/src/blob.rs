@@ -1,3 +1,5 @@
+//! Content-addressed blob directory for records above the inline threshold.
+
 use std::fs;
 use std::path::Path;
 

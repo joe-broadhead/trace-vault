@@ -108,8 +108,9 @@ truncates the WAL.
 key must be backed up separately. `restore` never deletes the tree it
 replaces: it is moved aside and kept. A vault encrypted with an in-vault key
 gets the key that matches its pin, copied from the backup, the replaced tree,
-or the vault running the restore. Restoring onto the vault running the restore
-is refused.
+or the vault named by `--vault` (only its key file is read). The library's
+`restore_from_with_reproject`, which runs from an open vault, refuses to
+restore onto that vault.
 
 ### Integrity
 

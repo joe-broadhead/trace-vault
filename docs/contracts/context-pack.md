@@ -101,7 +101,9 @@ larger than the compact form.
 
 `working_state` is optional context: files, tools and repositories the
 segments touched. A consumer that does not render it should ask for a pack
-without it (`include_file_effects=false`), so its bytes go to turns.
+without it (`include_file_effects=false`), so its bytes go to turns. Its
+`open_todos` field is reserved: it is always an empty array in `pack_version`
+1, and a consumer must not treat its emptiness as "no open work".
 
 ## Trust levels and rendering
 

@@ -138,9 +138,6 @@ fn write_commands_exit_busy_while_another_process_holds_the_lock() {
     let fx = Fixture::ingested();
     let root = fx.pi_root();
     let scratch = tempfile::tempdir().unwrap();
-    let backup = scratch.path().join("vault-backup-x.sqlite3");
-    std::fs::write(&backup, b"not reached").unwrap();
-    let restored = scratch.path().join("restored");
     let key = scratch.path().join("vault.key");
     let _writer = fx.hold_lock();
     for args in [
@@ -153,13 +150,6 @@ fn write_commands_exit_busy_while_another_process_holds_the_lock() {
         vec!["gc"],
         vec!["retention"],
         vec!["backup", "--out", scratch.path().to_str().unwrap()],
-        vec![
-            "restore",
-            "--from",
-            backup.to_str().unwrap(),
-            "--to",
-            restored.to_str().unwrap(),
-        ],
         vec!["encrypt-key"],
         vec!["encrypt-key", "--key-file", key.to_str().unwrap()],
         vec!["encrypt-key", "--reencrypt"],
@@ -172,6 +162,71 @@ fn write_commands_exit_busy_while_another_process_holds_the_lock() {
         assert!(stderr.contains("vault is busy"), "{args:?}\n{stderr}");
         assert!(stderr.contains("--lock-timeout"), "{args:?}\n{stderr}");
     }
+}
+
+/// `restore` never opens `--vault`: it neither creates a missing one nor
+/// waits for a sync writing to it. Only an existing `--to` is locked, so a
+/// writer there still makes it busy, and with nothing else held it can
+/// replace the very vault `--vault` names.
+#[test]
+fn restore_neither_creates_nor_waits_for_the_vault_it_runs_from() {
+    let fx = Fixture::ingested();
+    let scratch = tempfile::tempdir().unwrap();
+    let out = fx.run(&[
+        "--json",
+        "backup",
+        "--out",
+        scratch.path().join("bak").to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", render(&out));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let backup = report["path"].as_str().unwrap().to_string();
+    let restored = scratch.path().join("restored");
+    let missing = scratch.path().join("no-vault-here");
+    let cli = |vault: &std::path::Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_trace-vault"))
+            .env("HOME", fx.home.path())
+            .env("USERPROFILE", fx.home.path())
+            .env_remove("TRACE_VAULT_DIR")
+            .env_remove("TRACE_VAULT_KEY_FILE")
+            .args(["--lock-timeout", "0", "--vault"])
+            .arg(vault)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let restore = |vault: &std::path::Path, to: &std::path::Path| {
+        cli(
+            vault,
+            &["restore", "--from", &backup, "--to", to.to_str().unwrap()],
+        )
+    };
+
+    let writer = fx.hold_lock();
+    let out = restore(fx.vault.path(), &restored);
+    assert_eq!(out.status.code(), Some(0), "{}", render(&out));
+    let out = restore(&missing, &scratch.path().join("restored-2"));
+    assert_eq!(out.status.code(), Some(0), "{}", render(&out));
+    assert!(!missing.exists(), "restore must not create --vault");
+
+    let out = restore(&missing, fx.vault.path());
+    assert_eq!(out.status.code(), Some(BUSY), "{}", render(&out));
+    drop(writer);
+
+    let out = restore(&restored, &restored);
+    assert_eq!(out.status.code(), Some(0), "{}", render(&out));
+    let kept = std::fs::read_dir(scratch.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("restored.pre-restore-")
+        })
+        .count();
+    assert_eq!(kept, 1, "the replaced vault is kept beside it");
+    let out = cli(&restored, &["verify"]);
+    assert!(matches!(out.status.code(), Some(0 | 2)), "{}", render(&out));
 }
 
 #[test]
@@ -291,6 +346,15 @@ fn read_command_upgrades_an_older_schema_once() {
             .unwrap();
         let out = fx.run(&["--lock-timeout", "0", "sessions"]);
         assert_eq!(out.status.code(), Some(BUSY), "{}", render(&out));
+        for args in [["enrollment"].as_slice(), &["enroll"]] {
+            let mut full = vec!["--lock-timeout", "0"];
+            full.extend(args);
+            let out = fx.run(&full);
+            assert_eq!(out.status.code(), Some(BUSY), "{args:?}\n{}", render(&out));
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("schema upgrade"), "{args:?}\n{stderr}");
+            assert!(stderr.contains("--lock-timeout"), "{args:?}\n{stderr}");
+        }
     }
     assert!(matches!(
         tv_store::Vault::open_read_only(fx.vault.path()),

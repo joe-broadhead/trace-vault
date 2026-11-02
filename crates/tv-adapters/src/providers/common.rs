@@ -14,9 +14,9 @@ use tv_domain::ids::DeterministicId;
 use tv_domain::raw::{ParseState, ProvenanceCoordinate, RawPayload, RawRecordEnvelope};
 use tv_domain::time::now_utc;
 
-/// Per-source last-seen native session id for JSONL adapters that emit session
-/// establishment on one line and subsequent messages without repeating it
-/// (Pi / Codex file session context — audit re-P1).
+/// Per-source last-seen native session id for JSONL adapters (Pi, Codex) whose
+/// files establish the session on one line and then write messages without
+/// repeating it. Without it those messages would land in a fallback session.
 fn file_session_map() -> &'static Mutex<HashMap<String, String>> {
     static FILE_SESSION_CTX: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     FILE_SESSION_CTX.get_or_init(|| Mutex::new(HashMap::new()))
@@ -46,7 +46,9 @@ pub fn file_session_key(ctx: &AdapterContext) -> String {
     format!("{}:{}", ctx.source.id, ctx.source.path.display())
 }
 
-/// Append generation suffix to a SQLite physical coordinate (audit re-P1-1).
+/// SQLite physical coordinate with the source generation appended, so a row
+/// read from a replaced database file is a new observation, not a duplicate of
+/// the same rowid in the old file.
 pub fn rowid_coord(table: &str, rowid: i64, generation: u64) -> String {
     let g = generation.max(1);
     format!("{table}:rowid:{rowid}:g{g}")
@@ -465,7 +467,7 @@ fn parse_jsonl_value(line: &JsonlLine) -> Result<Value, String> {
 
 /// Normalize one JSONL line. `user_text` returns the text a user-authored
 /// message line starts with, and `None` for every other line; it decides where
-/// a handoff marker counts (see [`apply_jsonl_handoff`]).
+/// a handoff marker counts (see `apply_jsonl_handoff`).
 pub fn jsonl_base(
     ctx: &AdapterContext,
     line: &JsonlLine,
@@ -486,7 +488,7 @@ pub fn jsonl_base(
     ),
 ) -> Result<(RawRecordEnvelope, Vec<CanonicalEmission>), crate::sdk::AdapterError> {
     // Include source generation so same byte range after file rotation/replace
-    // is a distinct physical observation (audit P0-3).
+    // is a distinct physical observation, not a duplicate of the old bytes.
     let gen = ctx.source.generation.max(1);
     let coord = format!("byte:{}-{}:g{}", line.byte_start, line.byte_end, gen);
     match parse_jsonl_value(line) {
@@ -510,7 +512,7 @@ pub fn jsonl_base(
                 parser_version,
             );
             // Rewrite raw ids; assign source-order sequence from byte offset when
-            // adapters leave sequence null (audit re-P1-4 turn ordering).
+            // adapters leave sequence null, so turns keep the file's order.
             let seq = line.byte_start as i64;
             let emissions: Vec<_> = emissions
                 .into_iter()

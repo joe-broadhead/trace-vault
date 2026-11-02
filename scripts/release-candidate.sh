@@ -28,9 +28,18 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
 
 echo "==> release build"
-cargo build --locked --release -p tv-cli
+# Panic locations in dependencies embed the absolute path of the cargo
+# registry (for example /Users/<name>/.cargo/registry/...). Map it to a
+# neutral prefix so the shipped binary names no directory of the build host.
+CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
+  cargo build --locked --release -p tv-cli
 BIN="$ROOT/target/release/trace-vault"
 test -x "$BIN"
+if LC_ALL=C grep -a -q -F -e "$HOME/" -e "$ROOT/" -e TRACE_VAULT_INJECT "$BIN"; then
+  echo "release binary embeds a build-host path or a test hook" >&2
+  exit 1
+fi
 cp "$BIN" "$DIST/bin/trace-vault"
 # An explicit file list: nothing under docs/ ships unless it is named here.
 # scripts/clean-install-smoke.sh fails on any file outside this set.

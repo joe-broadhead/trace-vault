@@ -1,3 +1,6 @@
+//! Discovery: walk roots, classify each file by provider, and decide whether
+//! it is ingested, skipped or rejected.
+
 use crate::config::{walk_root_refusal, IngestConfig};
 use std::path::Path;
 use tv_adapters::registry;
@@ -30,6 +33,7 @@ impl DiscoveryReport {
     }
 }
 
+/// True when a discovery `reason` marks a file no provider claims.
 pub fn is_unrecognized(reason: &str) -> bool {
     reason.starts_with(UNRECOGNIZED)
 }
@@ -62,6 +66,9 @@ fn pruned(entry: &DirEntry) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case("opencode"))
 }
 
+/// Walk `cfg.roots` and decide, for every file, whether it is ingested and by
+/// which provider, or why it is skipped or rejected. Reads no file contents
+/// beyond what classification needs, and writes nothing.
 pub fn discover_sources(cfg: &IngestConfig) -> DiscoveryReport {
     let installation = make_installation(cfg.roots.clone());
     let mut results = Vec::new();
@@ -572,7 +579,7 @@ fn classify_file(
 
     // Source identity is installation + provider + kind + *portable* path so the
     // same home-relative source is stable across machines/renames of the absolute
-    // root (audit re-P0: path/placeholder-derived identity).
+    // root.
     let portable = path_portable(path);
     let sid = source_id(&installation.id, provider, &portable, &format!("{kind:?}")).into_string();
 
@@ -828,8 +835,8 @@ mod tests {
         fs::write(path, b"{}\n").unwrap();
     }
 
-    /// TV-13: the path below the root decides, not the absolute path. A Grok
-    /// or Pi store under a directory named for Claude keeps its provider.
+    /// The path below the root decides, not the absolute path. A Grok or Pi
+    /// store under a directory named for Claude keeps its provider.
     #[test]
     fn a_store_under_a_claude_named_directory_keeps_its_provider() {
         let home = tempfile::tempdir().unwrap();

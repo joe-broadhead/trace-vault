@@ -1,3 +1,6 @@
+//! Ingest configuration, and the per-provider session directories that
+//! enrollment and `context-pack --refresh` read.
+
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tv_domain::source::home_dir;
@@ -493,7 +496,7 @@ pub struct MachineRootsOpts {
     /// `generic` and `generic_cli` are ignored and do not produce a root or an error.
     pub providers: Vec<String>,
     /// Desktop conventional roots only when false. When true, also the four
-    /// bot stores [`provider_roots_in`] already adds.
+    /// bot stores `provider_roots_in` already adds.
     pub include_bots: bool,
     /// Operator opt-in paths. Not discovered and not canonicalized here.
     pub explicit_roots: Vec<PathBuf>,

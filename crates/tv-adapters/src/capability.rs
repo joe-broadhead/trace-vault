@@ -1,3 +1,5 @@
+//! Capability manifests: what each adapter reads and which rows it emits.
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

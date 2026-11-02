@@ -1,3 +1,5 @@
+//! Schema migrations. A vault newer than this build fails closed.
+
 use crate::schema::{
     MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5, MIGRATION_V6,
     MIGRATION_V7, MIGRATION_V8,
@@ -15,9 +17,11 @@ pub enum MigrateError {
     Interrupted(String),
 }
 
+/// Bring a vault database up to [`SCHEMA_USER_VERSION`], one migration at a
+/// time. A database newer than this build is refused untouched.
 pub fn migrate(conn: &Connection) -> Result<(), MigrateError> {
-    // Read user_version BEFORE any mutating pragma (audit re-P1-8).
-    // journal_mode=WAL can create sidecars and rewrite the header.
+    // Read user_version BEFORE any mutating pragma: journal_mode=WAL can
+    // create sidecars and rewrite the header of a vault this build must refuse.
     let user_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if user_version > SCHEMA_USER_VERSION {
         return Err(MigrateError::NewerSchema {

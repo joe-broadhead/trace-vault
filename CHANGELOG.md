@@ -49,6 +49,8 @@ scripts, packagers or library users may rely on; see [Upgrading](#upgrading).
   `ContextPack::verify_json` for consumers.
 - `gc` also removes temporary files left by interrupted blob writes and reports
   `temp_files_removed`.
+- `sessions` and `session` show each session's `source_id`, the id
+  `delete --source-id` takes, and `session` also shows its source path.
 - **Releases** are built and signed in CI with keyless Sigstore cosign:
   `SHA256SUMS` and `SHA256SUMS.bundle` cover every asset. Draft GitHub
   releases take their notes from this changelog. Each archive carries the
@@ -70,7 +72,11 @@ scripts, packagers or library users may rely on; see [Upgrading](#upgrading).
   vault that stays busy exits 75; `delete` with a blob removal still pending
   exits 2 (it was 3); `context-pack --native-session <provider>:latest` with no
   ingested session exits 5 (it was 1); an ingest pass that skipped every source
-  exits 2. The full table is `docs/reference/exit-codes.md`.
+  exits 2; `lineage` of an unknown session exits 5 (it printed an empty graph
+  and exited 0); `context-pack` without a selector exits 64 (it was 5). The
+  full table is `docs/reference/exit-codes.md`.
+- `ingest`, `sync` and `watch` refuse a `--root` that does not exist instead
+  of finishing a pass that read nothing.
 - Read commands (`status`, `verify`, `search`, `sessions`, `context-pack`
   without `--refresh`, …) take no lock, so they work while a sync is writing.
   Writers wait up to `--lock-timeout`. A `context-pack --refresh` that fails or
@@ -134,8 +140,9 @@ scripts, packagers or library users may rely on; see [Upgrading](#upgrading).
   New encrypted blobs use the `TV02` format, which names its key; `TV01` is
   still read.
 - **BREAKING:** `restore` keeps an existing destination, moving it aside to
-  `<name>.pre-restore-<id>`, refuses a destination that is or overlaps the
-  vault running it, and exits 75 when the destination is busy.
+  `<name>.pre-restore-<id>`, and exits 75 when the destination is busy. It no
+  longer opens, creates or waits for the vault named by `--vault`; it only
+  reads that vault's key file when looking for an in-vault key.
   `restore --json` prints the full report. Backup manifests are schema 3.
 - **BREAKING:** `retention`'s report field `raw_tombstoned` is now
   `raw_excluded`.
@@ -149,6 +156,10 @@ scripts, packagers or library users may rely on; see [Upgrading](#upgrading).
   `v` + `VERSION`, so the binary reports the tagged version.
 - The documentation site deploys from `master` only.
 - `--help` uses public wording and lists the exit codes and environment.
+  Every command and option has help text, and each command's summary fits on
+  one line. `delete` without exactly one of `--raw-record-id` and
+  `--source-id`, and `config --set` without `--value`, are usage errors
+  (exit 64).
 - **BREAKING (Rust API):** `Vault::open` waits for the writer lock and can
   return `StoreError::Busy`; `Elision` has a `selector` field; `TurnTrust` has
   a `HarnessInjected` variant; `rebuild_search_index` is private.
@@ -212,10 +223,14 @@ scripts, packagers or library users may rely on; see [Upgrading](#upgrading).
   replay rows carry a handoff marker only in the first user prompt; and
   `subagent_runs` rows are their own sessions, linked to their parent.
 - `watch --once` exits 2 when its pass records errors.
-- `sessions` text output shows each session's source path.
+- `sessions` text output shows each session's source path, and prints the
+  native session id plainly instead of as `Some("…")`.
 - Shell completions list every command.
 - A blob whose path cannot be canonicalized is not unlinked by a delete.
 - The binary's version matches the release tag.
+- Error messages name the path an I/O error happened on, no longer repeat the
+  underlying error twice, and say how to find the id when `delete` is given
+  one the vault does not have.
 
 ### Security
 

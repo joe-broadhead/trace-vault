@@ -11,8 +11,8 @@ use uuid::Uuid;
 /// Recorded on every derivation run and turn. Bump it when a derived
 /// projection changes shape or content (here: the redaction ruleset and
 /// deterministic timestamps), so `verify` can tell a stale index from a
-/// corrupt one.
-pub const DERIVATION_VERSION: &str = "m3-derive-0.4.0-redaction-v2";
+/// corrupt one. Only equality is checked.
+pub const DERIVATION_VERSION: &str = "derive-0.4.0-redaction-v2";
 
 fn max_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     match (a, b) {
@@ -52,8 +52,8 @@ impl Vault {
     /// Rebuild all derived projections from immutable raw/canonical tables.
     ///
     /// Atomic: clear + rederive run inside a single `BEGIN IMMEDIATE` transaction.
-    /// On failure the previous projections remain intact (ROLLBACK). Audit: staged
-    /// rebuild without dual-table schema — transaction is the adopt boundary.
+    /// On failure the previous projections remain intact (ROLLBACK). There is
+    /// no second set of tables to swap in: the transaction is the adopt boundary.
     pub fn rebuild_derived(&self) -> Result<DeriveStats, crate::vault::StoreError> {
         let run_id = Uuid::new_v4().to_string();
         self.conn().execute(
@@ -124,7 +124,8 @@ impl Vault {
         ] {
             c.execute(&format!("DELETE FROM {t}"), [])?;
         }
-        // FTS rebuild — hard fail (do not swallow errors; audit P0-3).
+        // FTS rebuild — hard fail: a swallowed error would leave an index that
+        // no longer matches the redacted documents.
         c.execute("DELETE FROM search_fts", [])?;
         Ok(())
     }
@@ -132,7 +133,7 @@ impl Vault {
     fn derive_turns(&self) -> Result<u64, crate::vault::StoreError> {
         let c = self.conn();
         // Exclude tombstoned / excluded raw observations so rebuild cannot
-        // resurrect structural turns from redacted events (audit re-P1-6).
+        // resurrect structural turns from redacted events.
         let mut stmt = c.prepare(
             "SELECT e.id, e.session_id, e.sequence, e.event_type, e.native_type, e.occurred_at, e.payload_json,
                     e.payload_sealed, e.content_hash_hex
@@ -169,8 +170,8 @@ impl Vault {
             let (eid, sid, _seq, etype, native, occurred, stored, sealed, hash) = row?;
             let payload = self.open_payload(&stored, sealed, &hash)?;
             if sid != cur_session {
-                // Close dangling turn on the *previous* session, not the new one
-                // (audit: session-boundary bug assigned incomplete turn to next session).
+                // Close dangling turn on the *previous* session, not the new one,
+                // which has not started a turn yet.
                 if !cur_session.is_empty() {
                     if let Some((user_eid, started)) = open_user.take() {
                         self.insert_turn(
@@ -310,7 +311,7 @@ impl Vault {
     fn derive_branches(&self) -> Result<u64, crate::vault::StoreError> {
         let c = self.conn();
         // Branch nodes = events that have children via parent_event_id fan-out.
-        // Exclude tombstoned/excluded raw (audit re-P0-12).
+        // Exclude tombstoned/excluded raw, so a rebuild cannot resurrect them.
         let mut stmt = c.prepare(
             "SELECT e.session_id, e.id, e.parent_event_id
              FROM events e
@@ -541,7 +542,8 @@ impl Vault {
                 // Native 0.0 (common in OpenCode) falls through to estimate for usability.
                 let estimated = est.or(u.native_cost.filter(|c| *c == 0.0));
                 let model_key = u.model.clone().unwrap_or_else(|| "_".into());
-                // Epoch participates in identity for non-cumulative rows (audit re-P0-14).
+                // Epoch participates in identity for non-cumulative rows, so two
+                // reports of the same model at different times are two rows.
                 let epoch_key = v
                     .get("timestamp")
                     .or_else(|| v.get("time"))
@@ -563,7 +565,7 @@ impl Vault {
                 };
 
                 if cumulative {
-                    // Monotonic per-component merge (audit re-P0-5): a partial later
+                    // Monotonic per-component merge: a partial later
                     // snapshot must not erase complete fields by treating null as 0.
                     #[allow(clippy::type_complexity)]
                     let existing: Option<(
@@ -601,7 +603,7 @@ impl Vault {
                     }
                 }
 
-                // Epoch + ordering for duplicate-projection reconciliation (audit re-P0-14).
+                // Epoch + ordering for duplicate-projection reconciliation.
                 // Epoch is wall-clock when present; otherwise stable event-id ordering.
                 let mut meta = json!({
                     "source": "derive_usage",
@@ -662,7 +664,7 @@ impl Vault {
 
     fn derive_file_effects(&self) -> Result<u64, crate::vault::StoreError> {
         let c = self.conn();
-        // Skip tombstoned/excluded raw (audit re-P0-12).
+        // Skip tombstoned/excluded raw, so a rebuild cannot resurrect them.
         let mut stmt = c.prepare(
             "SELECT e.id, e.session_id, e.payload_json, e.raw_record_id, e.payload_sealed, e.content_hash_hex
              FROM events e
@@ -1068,7 +1070,7 @@ fn extract_usage_records(root: &Value) -> Vec<UsageExtract> {
     // Grok per-model breakdown.
     // Inherit aggregate-only fields ONLY when there is exactly one model
     // (exclusive attribution). Multi-model: do not duplicate session totals
-    // into every model row (audit re-P0-6).
+    // into every model row, which would multiply the totals.
     if let Some(model_usage) = root
         .pointer("/params/update/usage/modelUsage")
         .or_else(|| root.pointer("/usage/modelUsage"))

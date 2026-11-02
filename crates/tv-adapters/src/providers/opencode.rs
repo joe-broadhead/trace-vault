@@ -1,3 +1,5 @@
+//! OpenCode SQLite store: sessions, messages, parts and events.
+
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     apply_handoff_if_first, emit_event, emit_session, event_id, message_leading_text, not_jsonl,
@@ -51,7 +53,7 @@ impl Adapter for OpenCodeAdapter {
     ) -> Result<(Vec<RawRecordEnvelope>, Vec<CanonicalEmission>, SourceCursor), AdapterError> {
         let conn = open_ro(&ctx.read_path)?;
         // Composite high-water cursor — NEVER a terminal "done" state. Mutable DBs grow;
-        // every snapshot re-queries each table from its own max rowid (audit re-P0-2).
+        // every snapshot re-queries each table from its own max rowid.
         // Format: {"session":N,"message":N,"event":N,"part":N}
         let mut hw = parse_hw_cursor(cursor);
         let fp = self.schema_fingerprint(ctx).ok();
@@ -59,7 +61,8 @@ impl Adapter for OpenCodeAdapter {
         let mut ems = Vec::new();
         let mut remaining = limit;
 
-        // Sessions — preserve complete native row projection (audit re-P0 lossless).
+        // Sessions — preserve the complete native row projection, so the raw
+        // record keeps every native column.
         if remaining > 0 && table_exists(&conn, "session") {
             let mut stmt = conn.prepare(
                 "SELECT rowid, id, parent_id, title, directory, time_created,
@@ -223,8 +226,8 @@ impl Adapter for OpenCodeAdapter {
             }
         }
 
-        // Parts — resolve session through message_id when part.session_id is null
-        // (audit re-P1: OpenCode parts join messages for session association).
+        // Parts — resolve session through message_id when part.session_id is null:
+        // OpenCode associates a part with its session through its message.
         if remaining > 0 && table_exists(&conn, "part") {
             // `time_created` orders a part. It is read beside the row, not
             // added to the stored projection, so evidence already sealed under
@@ -283,10 +286,9 @@ impl Adapter for OpenCodeAdapter {
                     .unwrap_or("part")
                     .to_string();
                 // Unresolved session: keep raw losslessly but do not emit a canonical
-                // event under a synthetic session (audit re-P1-5: orphan part must not
-                // fail the batch via FK / invent a session).
-                let resolved_sess = sess.clone().or(msg_sess.clone());
-                if resolved_sess.is_none() {
+                // event. An orphan part must neither fail the batch on a foreign
+                // key nor invent a session.
+                let Some(sess_key) = sess.clone().or(msg_sess.clone()) else {
                     let (_raw_id, env) = raw_envelope(
                         ctx,
                         hash,
@@ -304,8 +306,7 @@ impl Adapter for OpenCodeAdapter {
                     );
                     raws.push(env);
                     continue;
-                }
-                let sess_key = resolved_sess.clone().unwrap();
+                };
                 let (raw_id, env) = raw_envelope(
                     ctx,
                     hash.clone(),
@@ -324,7 +325,7 @@ impl Adapter for OpenCodeAdapter {
                     &raw_id,
                     "opencode",
                     &sid,
-                    resolved_sess,
+                    Some(sess_key.clone()),
                     None,
                     json!({}),
                 ));
@@ -372,7 +373,8 @@ impl Adapter for OpenCodeAdapter {
                 hw.event = rowid;
                 remaining = remaining.saturating_sub(1);
                 let payload: Value = serde_json::from_str(&data).unwrap_or(json!({"raw": data}));
-                // Full native row projection including rowid (audit re-P0-13).
+                // Full native row projection including rowid: `verify` checks
+                // that SQLite raws keep every native column.
                 let full = json!({
                     "rowid": rowid,
                     "id": id,
@@ -650,7 +652,7 @@ impl HwCursor {
 
 /// Parse composite high-water marks.
 ///
-/// **Safe legacy migration (audit re-P0-1):** never set a table HWM to the *current
+/// **Safe legacy migration:** never set a table HWM to the *current
 /// source* MAX(rowid) when that table was not proven consumed. Terminal `done` and
 /// unproven tables reset to 0 and rely on idempotent raw identity (re-scan, skip
 /// previously_seen). Setting HWM to current max would permanently skip backlog

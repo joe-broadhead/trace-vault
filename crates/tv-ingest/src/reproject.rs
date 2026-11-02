@@ -1,4 +1,6 @@
-//! Rebuild/compare canonical graph from sealed raw evidence (audit re-P0-3).
+//! Rebuild/compare canonical graph from sealed raw evidence. `restore` runs
+//! this before adopting a backup, so a canonical layer that drifted from its
+//! raw evidence is refused.
 //!
 //! Re-runs registered adapters against decoded raw payloads / native_json and
 //! compares the resulting emissions to stored sessions/events/tools.
@@ -234,8 +236,8 @@ pub fn reproject_compare(vault: &Vault) -> Result<ReprojectReport, String> {
             }
         } else {
             // SQLite: sealed evidence is authoritative. Live native DBs often mutate
-            // after ingest; re-reading them causes false hard-fails on restore
-            // (dogfood-qualify). Compare sealed bytes/native_json + graph links only.
+            // after ingest; re-reading them would fail a restore that is correct.
+            // Compare sealed bytes/native_json + graph links only.
             let _ = (adapter, &ctx);
             report.raw_compared += 1;
             if let Some(ref nj) = native_json {

@@ -4,7 +4,7 @@
 //! 1. Source — installations, source objects, snapshots, cursors, runs
 //! 2. Raw — immutable native records and content-addressed blobs
 //! 3. Canonical — sessions, branches, events, edges, tools, provenance
-//! 4. Derived — turns, aggregates, search (rebuildable; not M1 product focus)
+//! 4. Derived — turns, aggregates, search (rebuildable from layers 2 and 3)
 
 pub mod canonical;
 pub mod context_pack;

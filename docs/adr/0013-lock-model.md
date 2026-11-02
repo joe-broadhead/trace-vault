@@ -45,5 +45,5 @@ fresh file while the old one is still writing.
 - Readers can see a vault between two batches of one ingest run. Each batch is
   atomic with its cursor, so that state is consistent, but it may be
   incomplete; `verify` reports what it finds.
-- Restore takes the writer lock of the vault it runs from and of an existing
-  destination, and moves nothing when the destination is busy.
+- Restore opens no vault but its staged copy. It takes the writer lock of an
+  existing destination only, and moves nothing when the destination is busy.

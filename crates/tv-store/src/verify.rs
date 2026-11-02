@@ -121,6 +121,7 @@ pub struct VerifyReport {
     pub notes: Vec<String>,
 }
 
+/// Check the vault's integrity without changing it. See [`Vault::verify_with`].
 pub fn verify(vault: &Vault, opts: VerifyOptions) -> Result<VerifyReport, String> {
     let conn = vault.conn();
     let root: &Path = &vault.root;
@@ -429,7 +430,8 @@ pub fn verify(vault: &Vault, opts: VerifyOptions) -> Result<VerifyReport, String
                     size_bytes,
                     compression,
                 }) => {
-                    // raw content_hash must equal payload blob hash (audit P0-5).
+                    // raw content_hash must equal payload blob hash, or the raw
+                    // points at someone else's bytes.
                     if hash.hex != expected {
                         raw_hash_mismatches += 1;
                         if raw_hash_mismatches <= 5 {
@@ -669,10 +671,11 @@ pub fn verify(vault: &Vault, opts: VerifyOptions) -> Result<VerifyReport, String
         ));
     }
 
-    // Full batch chain: cursor_before[i] == cursor_after[i-1] (audit re-P0-1).
+    // Full batch chain: cursor_before[i] == cursor_after[i-1]. A break means a
+    // batch was lost or replayed between two commits.
     let batch_chain_issues = check_batch_chains(conn, &mut notes)?;
 
-    // Canonical event content_hash must match linked raw evidence (audit re-P0-2).
+    // Canonical event content_hash must match linked raw evidence.
     let event_raw_hash_mismatches = count(
         "SELECT COUNT(*) FROM events e
          JOIN raw_records r ON r.id = e.raw_record_id
@@ -746,8 +749,8 @@ pub fn verify(vault: &Vault, opts: VerifyOptions) -> Result<VerifyReport, String
         ));
     }
 
-    // search_docs body must equal redacted(event.payload_json). Prefer full scan
-    // (audit re-P0-2). Cap at 250k for multi-GB vaults unless full_integrity.
+    // search_docs body must equal redacted(event.payload_json). Prefer a full
+    // scan; cap at 250k for multi-GB vaults unless full_integrity.
     let search_payload_mismatches = if search_index_stale {
         0
     } else {
@@ -857,7 +860,8 @@ pub fn verify(vault: &Vault, opts: VerifyOptions) -> Result<VerifyReport, String
                 }
                 let v: serde_json::Value =
                     serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
-                // Provisional self-derived manifests are not restore-grade (audit re-P0-1).
+                // A provisional manifest is derived from the vault's own raws, so it
+                // cannot vouch for them: not restore-grade.
                 let provisional = v
                     .get("provisional")
                     .and_then(|x| x.as_bool())
@@ -926,7 +930,8 @@ pub fn verify(vault: &Vault, opts: VerifyOptions) -> Result<VerifyReport, String
                     }
                 }
             }
-            // Missing manifests are hard fail when cursor has advanced (audit re-P0-10).
+            // A missing manifest is a hard failure once the cursor has advanced:
+            // nothing independent says what that pass observed.
             // Empty/start cursors need no manifest.
             let missing: i64 = conn
                 .query_row(
@@ -974,7 +979,7 @@ pub fn verify(vault: &Vault, opts: VerifyOptions) -> Result<VerifyReport, String
         }
     }
 
-    // JSONL events: payload_json must equal sealed native_json when present (audit re-P0-2).
+    // JSONL events: payload_json must equal sealed native_json when present.
     // Prefer full comparison; cap at 250k unless full_integrity.
     let event_payload_mismatches = {
         let total: i64 = conn
@@ -1034,7 +1039,8 @@ pub fn verify(vault: &Vault, opts: VerifyOptions) -> Result<VerifyReport, String
     // An encrypted SQLite raw keeps its typed row object only inside the blob.
     let sealed_payload_issues = check_sealed_rows(vault, opts, &mut notes)?;
 
-    // SQLite raw rows must retain complete typed native_json objects (audit re-P0-13).
+    // SQLite raw rows must retain complete typed native_json objects: the raw
+    // is the only copy of a row the agent may later change or delete.
     // Coordinate pattern `table:rowid:N` or with `:gG` suffix. An encrypted raw
     // has no native_json; check_sealed_rows checks the decrypted object instead.
     let sqlite_native_incomplete = count(
@@ -1573,7 +1579,7 @@ fn normalize_hwm_table_key(k: &str) -> String {
 
 /// `native_by_table`: exact rowids present in the native snapshot at ingest time
 /// (from observation manifest). When present, vault must retain every native key;
-/// absence of a key that was never native is not a hard fail (audit re-P0-1).
+/// absence of a key that was never native is not a hard fail.
 pub(crate) fn check_sqlite_hwm_with_native(
     hwm: &serde_json::Map<String, serde_json::Value>,
     max_by_table: &std::collections::BTreeMap<String, i64>,
@@ -1633,8 +1639,8 @@ pub(crate) fn check_sqlite_hwm_with_native(
                 });
             }
         }
-        // Source-accounting under HWM (audit re-P0-1):
-        // Prefer native snapshot row-key set when available.
+        // Source accounting under the HWM: prefer the native snapshot's
+        // row-key set when available.
         if let Some(ids) = rowids_by_table.get(table) {
             let mut vault_ids = ids.clone();
             vault_ids.sort_unstable();
@@ -1922,8 +1928,8 @@ fn reconcile_source_cursors_and_ranges(
             std::collections::BTreeMap::new();
         let mut rowids_by_table: std::collections::BTreeMap<String, Vec<i64>> =
             std::collections::BTreeMap::new();
-        // Active generation for cursor HWM comparison (audit re-P0-2: do not pool
-        // evidence across generations).
+        // Active generation for cursor HWM comparison: rows from an older
+        // generation (a replaced file) must not satisfy the current cursor.
         let active_gen = cursor_gen.max(1);
         for c in &coords {
             if let Some(br) = parse_byte_coordinate(c) {

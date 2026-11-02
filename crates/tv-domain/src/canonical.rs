@@ -1,3 +1,6 @@
+//! Canonical entities an adapter emits from raw records: sessions, events,
+//! edges, tool executions and the other rows of the canonical layer.
+
 use crate::hash::ContentHash;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
