@@ -866,7 +866,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 if cursor.content_fingerprint.as_deref() != Some(composed.as_str()) {
                     let mut after = cursor.clone();
                     after.content_fingerprint = Some(composed);
-                    let _ = vault.commit_batch_with_opts(
+                    match vault.commit_batch_with_opts(
                         &run_id,
                         &src.id,
                         batch_index,
@@ -876,8 +876,16 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                         &[],
                         cfg.inline_threshold,
                         cfg.force_rescan,
-                    );
-                    cursor = after;
+                    ) {
+                        Ok(_) => cursor = after,
+                        // The data is committed; only the settled fingerprint is
+                        // not, so the next pass reads this source again.
+                        Err(e) => {
+                            errors
+                                .push(format!("source {} fingerprint commit failed: {e}", src.id));
+                            source_error = true;
+                        }
+                    }
                 }
             }
             // Source observation manifest for restore-grade accounting (audit re-P0-3).
