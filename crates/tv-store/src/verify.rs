@@ -671,9 +671,38 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
         ));
     }
 
+    // An index built by another derivation version (for example an older
+    // redaction ruleset) is stale, not corrupt: derived layers are disposable
+    // and `rebuild` regenerates them. Bodies are only compared against the
+    // redactor of the version that built them, so an upgrade or an old backup
+    // does not fail verify (and therefore restore) before its first rebuild.
+    let built_by: Option<String> = {
+        use rusqlite::OptionalExtension;
+        conn.query_row(
+            "SELECT version FROM derivation_runs WHERE status='completed'
+             ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+    };
+    let search_index_stale = built_by
+        .as_deref()
+        .is_some_and(|v| v != crate::derive::DERIVATION_VERSION);
+    if search_index_stale {
+        notes.push(format!(
+            "search_index_stale=true (built by derivation {}, this binary derives {}; run `trace-vault rebuild`)",
+            built_by.as_deref().unwrap_or(""),
+            crate::derive::DERIVATION_VERSION
+        ));
+    }
+
     // search_docs body must equal redacted(event.payload_json). Prefer full scan
     // (audit re-P0-2). Cap at 250k for multi-GB vaults unless FULL_INTEGRITY.
-    let search_payload_mismatches = {
+    let search_payload_mismatches = if search_index_stale {
+        0
+    } else {
         let total_docs: i64 = conn
             .query_row("SELECT COUNT(*) FROM search_docs", [], |r| r.get(0))
             .unwrap_or(0);

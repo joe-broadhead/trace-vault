@@ -514,9 +514,12 @@ fn encryption_roundtrip_and_permissions() {
 fn hostile_inputs_detected() {
     assert!(is_hostile_path("../etc/passwd"));
     assert!(is_hostile_path("a\0b"));
-    let s = tv_store::derive::redact_text("Authorization: Bearer SECRETTOKEN123 api_key=abc");
-    assert!(s.contains("REDACTED") || s.contains("[REDACTED"));
-    assert!(!s.contains("SECRETTOKEN123"));
+    // A realistic token: the old generic `key: value` rule consumed only the
+    // word `Bearer` and left this in clear text.
+    let s = tv_store::derive::redact_text("Authorization: Bearer abc123def456ghi api_key=abc");
+    assert!(s.contains("[REDACTED]"), "{s}");
+    assert!(!s.contains("abc123def456ghi"), "{s}");
+    assert!(!s.contains("api_key=abc"), "{s}");
 }
 
 #[test]

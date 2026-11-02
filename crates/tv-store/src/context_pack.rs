@@ -4,13 +4,14 @@
 //! `docs/contracts/context-pack.v1.schema.json` for the frozen schema. This
 //! module is read-only: it never mutates canonical or raw tables.
 
+use crate::redact::{redact, RedactionLevel};
 use crate::vault::{StoreError, Vault};
 use rusqlite::{params, ToSql};
 use serde_json::Value;
 use tv_domain::context_pack::{
     event_role, extract_event_text, ContextPack, ContextPackSpec, Elision, ElisionKind, FileEffect,
-    OriginSegment, PackOrigin, PackTurn, RedactionInfo, RepoRef, ToolRef, TurnRole, TurnTrust,
-    WorkingState,
+    OriginSegment, PackOrigin, PackRedaction, PackTurn, RedactionInfo, RepoRef, ToolRef, TurnRole,
+    TurnTrust, WorkingState,
 };
 use tv_domain::time::now_utc;
 
@@ -361,11 +362,7 @@ impl Vault {
             let Some(text) = extract_event_text(&payload) else {
                 continue;
             };
-            let mut text = if spec.redaction.applied() {
-                crate::derive::redact_text(&text)
-            } else {
-                text
-            };
+            let mut text = redact_opt(spec, &text);
             if text.trim().is_empty() {
                 continue;
             }
@@ -551,11 +548,13 @@ fn truncate_utf8(s: &mut String, max: usize) {
     s.truncate(end);
 }
 
+/// Redact pack text at the spec's level. Never truncates: the per-turn cap
+/// runs afterwards and records the size it cut from.
 fn redact_opt(spec: &ContextPackSpec, s: &str) -> String {
-    if spec.redaction.applied() {
-        crate::derive::redact_text(s)
-    } else {
-        s.to_string()
+    match spec.redaction {
+        PackRedaction::Default => redact(s, RedactionLevel::Default),
+        PackRedaction::Strict => redact(s, RedactionLevel::Strict),
+        PackRedaction::None => s.to_string(),
     }
 }
 

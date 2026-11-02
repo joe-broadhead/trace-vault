@@ -8,7 +8,11 @@ use tv_domain::ids::DeterministicId;
 use tv_domain::time::now_utc;
 use uuid::Uuid;
 
-pub const DERIVATION_VERSION: &str = "m3-derive-0.3.1-tombstone-turns";
+/// Recorded on every derivation run and turn. Bump it when a derived
+/// projection changes shape or content (here: the redaction ruleset and
+/// deterministic timestamps), so `verify` can tell a stale index from a
+/// corrupt one.
+pub const DERIVATION_VERSION: &str = "m3-derive-0.4.0-redaction-v2";
 
 fn max_opt_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     match (a, b) {
@@ -392,7 +396,7 @@ impl Vault {
         // Conservative: link tool_executions sharing the same tool_name+session across providers is NOT done.
         // Link events with identical content_hash across sessions as "same_content" correlation with medium confidence.
         let mut stmt = c.prepare(
-            "SELECT a.id, b.id, a.content_hash_hex
+            "SELECT a.id, b.id, a.content_hash_hex, COALESCE(b.occurred_at, a.occurred_at, '')
              FROM events a
              JOIN events b ON a.content_hash_hex = b.content_hash_hex AND a.id < b.id
              JOIN raw_records ra ON ra.id = a.raw_record_id
@@ -401,6 +405,7 @@ impl Vault {
                AND ra.parse_state != 'excluded' AND rb.parse_state != 'excluded'
                AND a.payload_json NOT LIKE '%\"tombstoned\":true%'
                AND b.payload_json NOT LIKE '%\"tombstoned\":true%'
+             ORDER BY a.id, b.id
              LIMIT 5000",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -408,10 +413,13 @@ impl Vault {
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?;
+        // `created_at` is the evidence time, not the wall clock, so a rebuild
+        // of the same evidence is byte-identical.
         for row in rows {
-            let (a, b, hash) = row?;
+            let (a, b, hash, at) = row?;
             let id = DeterministicId::from_parts("corr", &[&a, &b, "same_content"]).into_string();
             let n = c.execute(
                 "INSERT OR IGNORE INTO correlations(id, from_id, to_id, correlation_type, confidence, evidence_json, created_at)
@@ -421,27 +429,31 @@ impl Vault {
                     a,
                     b,
                     json!({"content_hash": hash, "policy": "conservative_no_merge"}).to_string(),
-                    now_utc().to_rfc3339()
+                    at
                 ],
             )?;
             count += n as u64;
         }
         // Tool call/result already paired at ingest; reinforce as correlation
         let mut tstmt = c.prepare(
-            "SELECT t.id, t.call_event_id, t.result_event_id FROM tool_executions t
+            "SELECT t.id, t.call_event_id, t.result_event_id, COALESCE(re.occurred_at, '')
+             FROM tool_executions t
              JOIN raw_records r ON r.id = t.raw_record_id
+             LEFT JOIN events re ON re.id = t.result_event_id
              WHERE t.call_event_id IS NOT NULL AND t.result_event_id IS NOT NULL
-               AND r.parse_state != 'excluded'",
+               AND r.parse_state != 'excluded'
+             ORDER BY t.id",
         )?;
         let trows = tstmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?;
         for row in trows {
-            let (tid, call, result) = row?;
+            let (tid, call, result, at) = row?;
             let id =
                 DeterministicId::from_parts("corr", &[&call, &result, "tool_pair"]).into_string();
             let n = c.execute(
@@ -452,7 +464,7 @@ impl Vault {
                     call,
                     result,
                     json!({"tool_execution_id": tid}).to_string(),
-                    now_utc().to_rfc3339()
+                    at
                 ],
             )?;
             count += n as u64;
@@ -731,12 +743,21 @@ impl Vault {
     fn derive_repositories(&self) -> Result<u64, crate::vault::StoreError> {
         let c = self.conn();
         let mut stmt = c.prepare(
-            "SELECT id, metadata_json FROM sessions WHERE metadata_json LIKE '%cwd%' OR metadata_json LIKE '%git%' OR metadata_json LIKE '%directory%'",
+            "SELECT id, metadata_json, started_at, COALESCE(ended_at, started_at) FROM sessions
+             WHERE metadata_json LIKE '%cwd%' OR metadata_json LIKE '%git%' OR metadata_json LIKE '%directory%'
+             ORDER BY id",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?;
         let mut count = 0u64;
         for row in rows {
-            let (sid, meta) = row?;
+            let (sid, meta, first, last) = row?;
             let v: Value = serde_json::from_str(&meta).unwrap_or(json!({}));
             let cwd = v
                 .get("cwd")
@@ -762,10 +783,18 @@ impl Vault {
             )?;
             count += n as u64;
             let loc = DeterministicId::from_parts("repoloc", &[&rid, cwd]).into_string();
+            // first/last seen span every session at this path, from the
+            // sessions' own times (never the wall clock), so the result does
+            // not depend on row order or on when the rebuild ran.
             c.execute(
-                "INSERT OR IGNORE INTO repository_locations(id, repository_id, installation_id, local_path, portable_path, branch, commit_hash, first_seen, last_seen)
-                 VALUES (?1,?2,NULL,?3,?4,NULL,NULL,?5,?5)",
-                params![loc, rid, cwd, cwd, now_utc().to_rfc3339()],
+                "INSERT INTO repository_locations(id, repository_id, installation_id, local_path, portable_path, branch, commit_hash, first_seen, last_seen)
+                 VALUES (?1,?2,NULL,?3,?4,NULL,NULL,?5,?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                   first_seen = CASE WHEN first_seen IS NULL OR excluded.first_seen < first_seen
+                                     THEN COALESCE(excluded.first_seen, first_seen) ELSE first_seen END,
+                   last_seen = CASE WHEN last_seen IS NULL OR excluded.last_seen > last_seen
+                                    THEN COALESCE(excluded.last_seen, last_seen) ELSE last_seen END",
+                params![loc, rid, cwd, cwd, first, last],
             )?;
         }
         Ok(count)
@@ -777,15 +806,15 @@ impl Vault {
         c.execute("DELETE FROM search_fts", [])?;
         // Never index tombstoned / excluded raw evidence (anti-resurrection).
         let mut stmt = c.prepare(
-            "SELECT e.id, e.session_id, e.event_type, e.native_type, e.payload_json
+            "SELECT e.id, e.session_id, e.event_type, e.native_type, e.payload_json,
+                    COALESCE(e.occurred_at, '')
              FROM events e
              JOIN raw_records r ON r.id = e.raw_record_id
              WHERE r.parse_state NOT IN ('excluded')
                AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
                AND NOT EXISTS (
                  SELECT 1 FROM tombstones t
-                 WHERE (t.entity_kind='raw_record' AND t.entity_id=r.id)
-                    OR (t.entity_kind='content_hash' AND t.entity_id=r.content_hash_hex)
+                 WHERE t.entity_kind='raw_record' AND t.entity_id=r.id
                )",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -795,11 +824,14 @@ impl Vault {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?;
         let mut count = 0u64;
+        // `updated_at` is the evidence time of the indexed event or turn
+        // (empty when unknown), so a rebuild is byte-identical.
         for row in rows {
-            let (eid, sid, etype, native, payload) = row?;
+            let (eid, sid, etype, native, payload, at) = row?;
             let redacted = redact_text(&payload);
             if redacted.trim().is_empty() {
                 continue;
@@ -809,33 +841,29 @@ impl Vault {
             c.execute(
                 "INSERT INTO search_docs(doc_id, session_id, event_id, kind, title, body_redacted, updated_at)
                  VALUES (?1,?2,?3,'event',?4,?5,?6)",
-                params![
-                    doc_id,
-                    sid,
-                    eid,
-                    title,
-                    redacted,
-                    now_utc().to_rfc3339()
-                ],
+                params![doc_id, sid, eid, title, redacted, at],
             )?;
             c.execute(
                 "INSERT INTO search_fts(doc_id, session_id, event_id, kind, title, body)
                  VALUES (?1,?2,?3,'event',?4,?5)",
-                params![doc_id, sid, eid, title, redact_text(&payload)],
+                params![doc_id, sid, eid, title, redacted],
             )?;
             count += 1;
         }
         // turns summaries
-        let mut tstmt = c.prepare("SELECT id, session_id, summary FROM turns")?;
+        let mut tstmt = c.prepare(
+            "SELECT id, session_id, summary, COALESCE(ended_at, started_at, '') FROM turns",
+        )?;
         let trows = tstmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?;
         for row in trows {
-            let (tid, sid, summary) = row?;
+            let (tid, sid, summary, at) = row?;
             let body = summary.unwrap_or_default();
             if body.is_empty() {
                 continue;
@@ -844,7 +872,7 @@ impl Vault {
             c.execute(
                 "INSERT INTO search_docs(doc_id, session_id, event_id, kind, title, body_redacted, updated_at)
                  VALUES (?1,?2,NULL,'turn',?3,?4,?5)",
-                params![doc_id, sid, tid, body, now_utc().to_rfc3339()],
+                params![doc_id, sid, tid, body, at],
             )?;
             c.execute(
                 "INSERT INTO search_fts(doc_id, session_id, event_id, kind, title, body)
@@ -1492,145 +1520,11 @@ fn parse_duration_ms(start: &str, end: &str) -> Option<i64> {
     Some((e - s).num_milliseconds())
 }
 
-fn free_text_redact_res() -> &'static [(regex::Regex, &'static str)] {
-    use std::sync::OnceLock;
-    static RES: OnceLock<Vec<(regex::Regex, &'static str)>> = OnceLock::new();
-    RES.get_or_init(|| {
-        [
-            (
-                r#"(?i)(api[_-]?key|token|secret|password|authorization|passwd|access[_-]?key|private[_-]?key|client[_-]?secret)\s*[:=]\s*\S+"#,
-                "$1=[REDACTED]",
-            ),
-            (
-                r"(?i)authorization\s*:\s*bearer\s+\S+",
-                "Authorization: Bearer [REDACTED]",
-            ),
-            (r"(?i)bearer\s+[A-Za-z0-9\-\._~\+/=]+", "Bearer [REDACTED]"),
-            (r"sk-[A-Za-z0-9]{10,}", "[REDACTED_KEY]"),
-            (r"ghp_[A-Za-z0-9]{20,}", "[REDACTED_GH]"),
-            (r"gho_[A-Za-z0-9]{20,}", "[REDACTED_GH]"),
-            (r"xox[baprs]-[A-Za-z0-9-]{10,}", "[REDACTED_SLACK]"),
-            (r"(?i)SECRETTOKEN[A-Za-z0-9]*", "[REDACTED]"),
-        ]
-        .into_iter()
-        .filter_map(|(pat, rep)| regex::Regex::new(pat).ok().map(|re| (re, rep)))
-        .collect()
-    })
-}
-
-fn embedded_json_secret_re() -> &'static regex::Regex {
-    use std::sync::OnceLock;
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(
-            r#"(?i)("(?:api[_-]?key|token|secret|password|passwd|authorization|access[_-]?key|private[_-]?key|client[_-]?secret|refresh[_-]?token|session[_-]?token|auth[_-]?token)"\s*:\s*)(?:"[^"\\]*(?:\\.[^"\\]*)*"|'[^'\\]*(?:\\.[^'\\]*)*'|null|[^\s,}\]]+)"#,
-        )
-        .expect("embedded json secret regex")
-    })
-}
-
-/// Lightweight redaction for search documents — never index secrets-looking material.
+/// The redacted projection indexed by search and checked by `verify`.
 ///
-/// Handles both free-text `key: value` / `key=value` forms and ordinary JSON
-/// `{"password":"hunter2"}` shapes (audit re-P0-4: the key quote sits before
-/// the colon, so a simple `key\s*[:=]` regex misses them).
-pub fn redact_text(input: &str) -> String {
-    // Redact the whole value first. Cutting to 8000 bytes before the JSON
-    // walk leaves a secret in the indexed prefix whenever the cut breaks
-    // the object the walker needed.
-    let mut out = redact_json_secrets(input);
-    for (re, rep) in free_text_redact_res() {
-        out = re.replace_all(&out, *rep).to_string();
-    }
-    if out.len() > 8000 {
-        let mut end = 8000;
-        while end > 0 && !out.is_char_boundary(end) {
-            end -= 1;
-        }
-        out.truncate(end);
-        out.push('…');
-    }
-    out
-}
-
-/// Secret-ish JSON object keys (case-insensitive match on the key string).
-fn is_secret_json_key(key: &str) -> bool {
-    let k = key.to_ascii_lowercase();
-    matches!(
-        k.as_str(),
-        "password"
-            | "passwd"
-            | "secret"
-            | "token"
-            | "api_key"
-            | "apikey"
-            | "api-key"
-            | "access_key"
-            | "accesskey"
-            | "private_key"
-            | "privatekey"
-            | "client_secret"
-            | "clientsecret"
-            | "authorization"
-            | "auth_token"
-            | "authtoken"
-            | "refresh_token"
-            | "refreshtoken"
-            | "session_token"
-            | "sessiontoken"
-            | "id_token"
-            | "idtoken"
-            | "aws_secret_access_key"
-            | "secret_access_key"
-            | "secret_key"
-            | "secret-key"
-            | "secretkey"
-            | "access-key"
-            | "private-key"
-            | "client-secret"
-            | "refresh-token"
-            | "session-token"
-            | "auth-token"
-    ) || k.contains("password")
-        || k.ends_with("_secret")
-        || k.ends_with("_token")
-        || k.ends_with("apikey")
-        || k.ends_with("_api_key")
-}
-
-fn redact_json_value(v: &mut Value) {
-    match v {
-        Value::Object(map) => {
-            let keys: Vec<String> = map.keys().cloned().collect();
-            for k in keys {
-                if is_secret_json_key(&k) {
-                    map.insert(k, json!("[REDACTED]"));
-                } else if let Some(child) = map.get_mut(&k) {
-                    redact_json_value(child);
-                }
-            }
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                redact_json_value(item);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// If `input` parses as JSON, walk and redact secret keys. Also applies a
-/// quoted-JSON-key regex so embedded JSON fragments in free text are covered.
-fn redact_json_secrets(input: &str) -> String {
-    if let Ok(mut v) = serde_json::from_str::<Value>(input) {
-        redact_json_value(&mut v);
-        return v.to_string();
-    }
-    // Embedded / partial JSON: `"password":"…"` or `"api_key": "…"`
-    embedded_json_secret_re()
-        .replace_all(input, r#"$1"[REDACTED]""#)
-        .to_string()
-}
+/// Kept under this name for existing callers; see [`crate::redact`] for the
+/// ruleset and [`crate::redact::redact`] for untruncated output.
+pub use crate::redact::redact_for_index as redact_text;
 
 #[cfg(test)]
 mod tests {

@@ -7,6 +7,7 @@ pub mod export;
 pub mod migrate;
 pub mod ops;
 pub mod query;
+pub mod redact;
 pub mod schema;
 pub mod security;
 pub mod vault;
