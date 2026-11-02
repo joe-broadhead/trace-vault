@@ -14,14 +14,18 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Action SHAs pinned (immutable). Do not use floating major tags for supply-chain.
-# checkout@v4.2.2, rust-toolchain@v1, rust-cache@v2.7.8, cargo-deny-action@v2
+# Every third-party action is pinned to a full commit SHA, with the release it
+# corresponds to in a trailing comment (scripts/check_action_pins.sh enforces
+# the SHA; Dependabot bumps SHA and comment together). Checkouts do not keep
+# the job token in .git/config.
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: "1.93.0"
@@ -35,21 +39,14 @@ jobs:
         run: ./scripts/version_check.sh
       - name: action pin policy
         run: ./scripts/check_action_pins.sh
+      - name: release tooling self-test
+        run: ./scripts/test-release-tooling.sh
       - name: dependency boundaries
         run: ./scripts/check_deps.sh
       - name: test
         run: cargo test --locked --workspace
       - name: smoke
-        run: |
-          cargo build --locked -p tv-cli
-          rm -rf /tmp/tv-smoke-vault
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault init
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault status
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault ingest --root fixtures
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault verify
-          cargo run --locked -p tv-cli -- conformance
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault support-bundle --out /tmp/tv-support
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault rebuild
+        run: ./scripts/smoke.sh
       - name: sbom generate
         run: python3 scripts/generate-sbom.py > /tmp/sbom.json && test -s /tmp/sbom.json
       - name: cargo-deny (licenses/bans/sources/advisories)
@@ -98,6 +95,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: "1.85.0"
@@ -109,6 +108,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: "1.93.0"
@@ -120,6 +121,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: "1.93.0"
@@ -139,6 +142,8 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: "1.93.0"
