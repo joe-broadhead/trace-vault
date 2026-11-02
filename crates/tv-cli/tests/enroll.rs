@@ -1,4 +1,4 @@
-//! Preview and `enrollment` take `vault.lock` only when the database exists.
+//! Preview and `enrollment` only read the vault, and never take `vault.lock`.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -12,12 +12,16 @@ fn copy_pi(home: &std::path::Path) {
 }
 
 #[test]
-fn preview_lock_busy_exits_1_and_writes_nothing() {
+fn preview_runs_while_a_writer_holds_the_lock_and_writes_nothing() {
     let home = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
     let hold = tv_store::Vault::init(vault.path()).unwrap();
     let bin = env!("CARGO_BIN_EXE_trace-vault");
-    for cmd in ["enroll", "enrollment"] {
+    // `enrollment` reaches the policy check: this vault was never enrolled.
+    for (cmd, code, said) in [
+        ("enroll", 0, "enroll dry-run"),
+        ("enrollment", 1, "not enrolled"),
+    ] {
         let output = Command::new(bin)
             .current_dir(vault.path())
             .env("HOME", home.path())
@@ -25,6 +29,7 @@ fn preview_lock_busy_exits_1_and_writes_nothing() {
             .env("TRACE_VAULT_DIR", vault.path())
             .arg("--vault")
             .arg(vault.path())
+            .args(["--lock-timeout", "0"])
             .arg(cmd)
             .output()
             .unwrap();
@@ -34,11 +39,9 @@ fn preview_lock_busy_exits_1_and_writes_nothing() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(output.status.code(), Some(1), "{rendered}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("event=lock_busy"),
-            "{rendered}"
-        );
+        assert_eq!(output.status.code(), Some(code), "{rendered}");
+        assert!(rendered.contains(said), "{rendered}");
+        assert!(!rendered.contains("event=lock_busy"), "{rendered}");
         assert!(!vault.path().join("enrollment.json").exists(), "{rendered}");
     }
     drop(hold);

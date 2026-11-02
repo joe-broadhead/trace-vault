@@ -1,0 +1,252 @@
+//! Lock model end to end: read commands never take `vault.lock`, write
+//! commands wait for it and then exit 75, and `context-pack --refresh` falls
+//! back to the data already in the vault.
+//!
+//! The test process holds the writer lock, so every CLI child is a second
+//! process contending for it.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const BUSY: i32 = 75;
+
+struct Fixture {
+    home: tempfile::TempDir,
+    vault: tempfile::TempDir,
+}
+
+impl Fixture {
+    /// A vault with the pi fixture already ingested.
+    fn ingested() -> Self {
+        let fixture = Self {
+            home: tempfile::tempdir().unwrap(),
+            vault: tempfile::tempdir().unwrap(),
+        };
+        let sessions = fixture.pi_root().join("agent/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/providers/pi/session.jsonl"),
+            sessions.join("session.jsonl"),
+        )
+        .unwrap();
+        let root = fixture.pi_root();
+        let out = fixture.run(&["ingest", "--root", root.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(0), "{}", render(&out));
+        fixture
+    }
+
+    fn pi_root(&self) -> PathBuf {
+        self.home.path().join(".pi")
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_trace-vault"));
+        cmd.current_dir(self.vault.path())
+            .env("HOME", self.home.path())
+            .env("USERPROFILE", self.home.path())
+            .env_remove("TRACE_VAULT_DIR")
+            .arg("--vault")
+            .arg(self.vault.path())
+            .args(args);
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn hold_lock(&self) -> tv_store::Vault {
+        tv_store::Vault::open(self.vault.path()).unwrap()
+    }
+}
+
+fn render(out: &Output) -> String {
+    format!(
+        "status={:?}\nstdout={}\nstderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+fn assert_pack(out: &Output) {
+    let pack: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|err| panic!("stdout is not a pack: {err}\n{}", render(out)));
+    assert_eq!(
+        pack["origin"]["segments"][0]["native_session_id"],
+        "sess-pi-1",
+        "{}",
+        render(out)
+    );
+}
+
+#[test]
+fn read_commands_succeed_while_another_process_holds_the_lock() {
+    let fx = Fixture::ingested();
+    let export = tempfile::tempdir().unwrap();
+    let export_dir = export.path().join("bundle");
+    let _writer = fx.hold_lock();
+
+    for args in [
+        vec!["status"],
+        vec!["status", "--exact"],
+        vec!["sessions"],
+        vec!["search", "hello"],
+        vec!["usage"],
+        vec!["files"],
+        vec!["repositories"],
+        vec!["tombstones"],
+        vec!["config"],
+        vec!["doctor"],
+        vec!["rebuild", "--dry-run"],
+        vec!["gc", "--dry-run"],
+        vec!["retention", "--dry-run"],
+        vec!["export", "--out", export_dir.to_str().unwrap()],
+    ] {
+        let mut full = vec!["--lock-timeout", "0"];
+        full.extend(&args);
+        let out = fx.run(&full);
+        assert_eq!(out.status.code(), Some(0), "{args:?}\n{}", render(&out));
+    }
+
+    let out = fx.run(&["--lock-timeout", "0", "verify"]);
+    assert!(
+        matches!(out.status.code(), Some(0 | 2)),
+        "verify must not need the lock\n{}",
+        render(&out)
+    );
+
+    let out = fx.run(&[
+        "--lock-timeout",
+        "0",
+        "context-pack",
+        "--native-session",
+        "pi:sess-pi-1",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", render(&out));
+    assert_pack(&out);
+
+    let doctor = fx.run(&["--json", "doctor"]);
+    let text = String::from_utf8_lossy(&doctor.stdout);
+    assert!(text.contains("vault_ok"), "{}", render(&doctor));
+}
+
+#[test]
+fn write_commands_exit_busy_while_another_process_holds_the_lock() {
+    let fx = Fixture::ingested();
+    let root = fx.pi_root();
+    let _writer = fx.hold_lock();
+    for args in [
+        vec!["ingest", "--root", root.to_str().unwrap()],
+        vec!["sync"],
+        vec!["watch", "--once"],
+        vec!["rebuild"],
+        vec!["config", "--set", "k", "--value", "v"],
+        vec!["tombstones", "--purge-expired"],
+    ] {
+        let mut full = vec!["--lock-timeout", "0"];
+        full.extend(&args);
+        let out = fx.run(&full);
+        assert_eq!(out.status.code(), Some(BUSY), "{args:?}\n{}", render(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("vault is busy"), "{args:?}\n{stderr}");
+        assert!(stderr.contains("--lock-timeout"), "{args:?}\n{stderr}");
+    }
+}
+
+#[test]
+fn write_command_waits_for_the_lock_holder() {
+    let fx = Fixture::ingested();
+    let writer = fx.hold_lock();
+    let child = fx
+        .command(&[
+            "--lock-timeout",
+            "120",
+            "config",
+            "--set",
+            "k",
+            "--value",
+            "v",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(writer);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", render(&out));
+    let get = fx.run(&["config", "--get", "k"]);
+    assert!(
+        String::from_utf8_lossy(&get.stdout).contains("k=v"),
+        "{}",
+        render(&get)
+    );
+}
+
+#[test]
+fn context_pack_refresh_builds_the_pack_when_the_vault_is_busy() {
+    let fx = Fixture::ingested();
+    let _writer = fx.hold_lock();
+    let out = fx.run(&[
+        "--lock-timeout",
+        "0",
+        "context-pack",
+        "--refresh",
+        "--native-session",
+        "pi:sess-pi-1",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", render(&out));
+    assert_pack(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("warn: refresh skipped"), "{stderr}");
+    assert!(stderr.contains("vault is busy"), "{stderr}");
+}
+
+/// A refresh that fails for a reason other than a busy lock (here the
+/// writer open cannot create `vault.lock`) is a warning too. Per-source ingest
+/// errors were already warnings; this is the path that used to exit 1.
+#[test]
+fn context_pack_refresh_builds_the_pack_when_the_refresh_fails() {
+    let fx = Fixture::ingested();
+    let lock = fx.vault.path().join("vault.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    let out = fx.run(&[
+        "context-pack",
+        "--refresh",
+        "--native-session",
+        "pi:sess-pi-1",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", render(&out));
+    assert_pack(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("warn: refresh skipped"), "{stderr}");
+
+    // Without --refresh nothing needs vault.lock at all.
+    let out = fx.run(&["context-pack", "--native-session", "pi:sess-pi-1"]);
+    assert_eq!(out.status.code(), Some(0), "{}", render(&out));
+    assert_pack(&out);
+}
+
+#[test]
+fn read_command_on_a_missing_vault_says_how_to_create_one() {
+    let home = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let missing = vault.path().join("nope");
+    let out = Command::new(env!("CARGO_BIN_EXE_trace-vault"))
+        .env("HOME", home.path())
+        .env_remove("TRACE_VAULT_DIR")
+        .arg("--vault")
+        .arg(&missing)
+        .arg("sessions")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", render(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("trace-vault init"),
+        "{}",
+        render(&out)
+    );
+    assert!(!missing.exists(), "a read must not create the vault");
+}

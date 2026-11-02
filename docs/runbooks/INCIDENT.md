@@ -24,11 +24,13 @@ All playbooks assume **native sources are never modified**. Collect redacted sup
 3. Attempt `rebuild`; if still failing, restore backup to new path and compare.
 4. If blob missing after restore, ensure backup included `blobs-<id>/` sibling.
 
-## IR-4 — Stuck vault.lock
+## IR-4 — Vault busy (exit 75)
 
-1. Ensure no other `trace-vault` process: `pgrep -fl trace-vault`.
-2. Only if process is dead: remove `~/.trace-vault/vault.lock`.
-3. Re-open with `status` / `verify`.
+1. Another process holds `vault.lock`, usually `sync`, `watch` or the enrolled job. Read commands (`status`, `verify`, `sessions`, `context-pack`) still work.
+2. Find the holder: `lsof ~/.trace-vault/vault.lock`, or `pgrep -fl trace-vault`.
+3. Let it finish, or stop it. The kernel releases the lock when the process exits, even after `kill -9`.
+4. Do **not** delete `vault.lock`. A new writer would lock a fresh file while the old holder is still writing.
+5. Retry the command, or raise `--lock-timeout`.
 
 ## IR-5 — Encryption key loss
 
@@ -52,6 +54,6 @@ All playbooks assume **native sources are never modified**. Collect redacted sup
 
 | Sev | Example | Response |
 |-----|---------|----------|
-| P0 | Widespread data loss, source mutation | Stop ingest, backup, escalate to Joseph |
+| P0 | Widespread data loss, source mutation | Stop ingest, backup, escalate to the maintainers |
 | P1 | Verify fail, key compromise | Same-day fix + regression fixture |
 | P2 | Single-provider parse bug | Adapter patch + fixture |
