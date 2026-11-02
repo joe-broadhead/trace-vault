@@ -1,4 +1,5 @@
 # Development commands (does not hide toolchain; rust-toolchain.toml pins the compiler)
+# `just ci` and `make ci` run the same gate set.
 
 default:
     @just --list
@@ -25,25 +26,35 @@ conformance:
     cargo run --locked -p tv-cli -- conformance
 
 smoke:
-    cargo build --locked -p tv-cli
-    rm -rf /tmp/tv-smoke-vault
-    cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault init
-    cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault status
-    cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault ingest --root fixtures
-    cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault verify
-    cargo run --locked -p tv-cli -- conformance
+    ./scripts/smoke.sh
+
+version-check:
+    ./scripts/version_check.sh
+
+pins:
+    ./scripts/check_action_pins.sh
+
+deps:
+    ./scripts/check_deps.sh
+
+regression:
+    ./scripts/regression-jsonl-rewrite.sh
+
+tooling-test:
+    ./scripts/test-release-tooling.sh
 
 deny:
     cargo deny check licenses bans sources advisories
 
-ci: fmt-check clippy test smoke deny
+ci: fmt-check clippy test version-check pins deps tooling-test smoke regression deny
 
 
-# Private RC artifacts (never changes GitHub visibility)
+# Release archive for this host (unsigned; .github/workflows/release.yml signs)
 release-candidate:
     ./scripts/release-candidate.sh
 
 sbom:
+    mkdir -p dist
     python3 scripts/generate-sbom.py > dist/sbom.spdx.json
 
 notices:
@@ -55,9 +66,6 @@ soak:
 dogfood:
     ./scripts/dogfood-qualify.sh
 
-sign:
-    ./scripts/sign-release.sh
-
 fault-kill:
     ./scripts/fault-kill-harness.sh
 
@@ -68,4 +76,4 @@ dual-build:
     ./scripts/dual-build-compare.sh
 
 qualify: test dogfood soak fault-kill fixture-accounting
-    @echo "qualification scripts complete (alpha; not RC)"
+    @echo "qualification scripts complete"

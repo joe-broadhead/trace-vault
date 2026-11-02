@@ -667,7 +667,7 @@ impl Vault {
                         // is enabled, store AES-GCM ciphertext on disk (identity hash remains
                         // plaintext SHA-256). Inline SQLite payload_json stays for small rows.
                         let hash = rec.content_hash.clone();
-                        let rel = format!("{}/{}", &hash.hex[..2], &hash.hex);
+                        let rel = format!("{}/{}", &hash.hex[..2], hash.hex);
                         let path = self.root.join("blobs").join(&rel);
                         if let Some(p) = path.parent() {
                             fs::create_dir_all(p).map_err(StoreError::from)?;

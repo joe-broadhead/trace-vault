@@ -39,7 +39,8 @@ All playbooks assume **native sources are never modified**. Collect redacted sup
 ## IR-6 — Compromised dependency / release artifact
 
 1. `cargo deny check` / re-run CI.
-2. Re-verify archive `.sha256` and `.sig` from `scripts/sign-release.sh`.
+2. Re-verify the archive against the release's cosign-signed `SHA256SUMS`
+   (see `docs/development/release.md`, "Verifying a download").
 3. Rebuild from known-good tag; revoke prior artifact hashes in release notes.
 
 ## IR-7 — Retention / GC mistake
@@ -52,6 +53,6 @@ All playbooks assume **native sources are never modified**. Collect redacted sup
 
 | Sev | Example | Response |
 |-----|---------|----------|
-| P0 | Widespread data loss, source mutation | Stop ingest, backup, escalate to Joseph |
+| P0 | Widespread data loss, source mutation | Stop ingest, backup, escalate to the maintainers |
 | P1 | Verify fail, key compromise | Same-day fix + regression fixture |
 | P2 | Single-provider parse bug | Adapter patch + fixture |

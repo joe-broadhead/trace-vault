@@ -6,12 +6,10 @@ repo_name: joe-broadhead/trace-vault
 edit_uri: edit/master/docs/
 strict: true
 
-# Private dogfood counts and the ship-track status page stay in the
-# repository. They are not part of the published site.
+# mkdocs copies every non-Markdown file under docs/ into the site. The docs
+# toolchain pin is a build input, not a page.
 exclude_docs: |
-  release/DOGFOOD_PRIVATE.md
-  release/STATUS.md
-  release/private-dogfood-report.json
+  requirements.txt
 
 theme:
   name: material
@@ -133,27 +131,8 @@ nav:
       - Privacy: runbooks/PRIVACY.md
       - Scheduler examples: runbooks/SCHEDULER_EXAMPLES.md
       - Disaster recovery: runbooks/DISASTER_RECOVERY.md
-      - Security: security/SECURITY.md
+      - Security policy: security/SECURITY.md
       - Threat model: security/THREAT_MODEL.md
-  - Release:
-      - RC gate: release/RC_GATE.md
-      - RC gate result: release/RC_GATE_RESULT.md
-      - Platform matrix: release/PLATFORM_MATRIX.md
-      - Soak: release/SOAK.md
-      - Soak progress: release/SOAK_PROGRESS.md
-      - Integrity residuals: release/V1_INTEGRITY_RESIDUALS.md
-      - Sole-archive decision: release/V1_SOLE_ARCHIVE_DECISION.md
-      - Joseph GO: release/V1_JOSEPH_GO.md
-      - Branch protection: release/BRANCH_PROTECTION.md
-      - Audit remediation: release/AUDIT_REMEDIATION_STATUS.md
-      - Publish evidence: release/evidence/PUBLISH_1.0.0.md
-      - Artifacts: release/evidence/ARTIFACTS_1.0.0.md
-      - Live backup/restore: release/evidence/LIVE_BACKUP_RESTORE.md
-      - Independent review: release/INDEPENDENT_REVIEW.md
-      - Independent re-review (20e0dea): release/INDEPENDENT_REREVIEW_20e0dea.md
-      - Independent re-review (9dca997): release/INDEPENDENT_REREVIEW_9dca997.md
-      - Re-audit reject (2026-08-02): release/REAUDIT_REJECT_2026-08-02.md
-      - Re-audit reject (2efb87f): release/REAUDIT_REJECT_2efb87f.md
   - Development:
       - Contributing: development/contributing.md
       - Agents (AGENTS.md): development/agents.md

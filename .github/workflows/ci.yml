@@ -14,19 +14,23 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Action SHAs pinned (immutable). Do not use floating major tags for supply-chain.
-# checkout@v4.2.2, rust-toolchain@v1, rust-cache@v2.7.8, cargo-deny-action@v2
+# Every third-party action is pinned to a full commit SHA, with the release it
+# corresponds to in a trailing comment (scripts/check_action_pins.sh enforces
+# the SHA; Dependabot bumps SHA and comment together). Checkouts do not keep
+# the job token in .git/config.
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: "1.93.0"
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -35,27 +39,19 @@ jobs:
         run: ./scripts/version_check.sh
       - name: action pin policy
         run: ./scripts/check_action_pins.sh
+      - name: release tooling self-test
+        run: ./scripts/test-release-tooling.sh
       - name: dependency boundaries
         run: ./scripts/check_deps.sh
       - name: test
         run: cargo test --locked --workspace
       - name: smoke
-        run: |
-          cargo build --locked -p tv-cli
-          rm -rf /tmp/tv-smoke-vault
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault init
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault status
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault ingest --root fixtures
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault verify
-          cargo run --locked -p tv-cli -- conformance
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault support-bundle --out /tmp/tv-support
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault rebuild
+        run: ./scripts/smoke.sh
       - name: sbom generate
         run: python3 scripts/generate-sbom.py > /tmp/sbom.json && test -s /tmp/sbom.json
       - name: cargo-deny (licenses/bans/sources/advisories)
         uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
         with:
-          # Advisories were missing from CI (static audit finding); include them.
           command: check licenses bans sources advisories
           arguments: --all-features
       - name: accelerated soak
@@ -81,7 +77,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -94,14 +90,16 @@ jobs:
         run: mkdocs build --strict
 
   msrv:
-    # Declared MSRV check (audit re-P0-19). Keep in sync with workspace rust-version.
+    # Declared MSRV check. Keep in sync with workspace rust-version.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: "1.85.0"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: MSRV cargo check
         run: cargo check --locked --workspace
 
@@ -109,10 +107,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: "1.93.0"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: dual release build compare
         run: ./scripts/dual-build-compare.sh /tmp/dual-build-report.json
 
@@ -120,11 +120,13 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: "1.93.0"
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: test
         run: cargo test --locked --workspace
       - name: build release
@@ -139,10 +141,12 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: "1.93.0"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: test (experimental)
         run: cargo test --locked --workspace
       - name: build release (experimental)

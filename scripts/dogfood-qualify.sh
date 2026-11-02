@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Private dogfood / upgrade / defect-escape qualification (synthetic fixtures).
-# Produces redacted evidence only — no live user traces.
+# End-to-end qualification over the repository fixtures: ingest, verify,
+# search, rebuild, backup, re-ingest, restore and a short soak.
+# Produces a JSON report of counts only — no real agent history is read.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -35,7 +36,7 @@ import json,sys
 out,s1,s2,soak_path=sys.argv[1:5]
 soak=json.load(open(soak_path))
 report={
-  "kind":"private_dogfood_qualification",
+  "kind":"dogfood_qualification",
   "passed": bool(soak.get("passed")),
   "environments": ["synthetic-fixtures"],
   "steps": [
@@ -46,7 +47,7 @@ report={
   "soak": soak,
   "privacy": "no live user traces; fixtures only",
   "defects_escaped": [],
-  "note": "Automated dogfood gate complete; multi-week human dogfood optional.",
+  "note": "Fixture-backed qualification; not a substitute for running on real history.",
 }
 with open(out,"w") as f:
   json.dump(report,f,indent=2)

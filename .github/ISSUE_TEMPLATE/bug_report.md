@@ -4,6 +4,9 @@ about: Something behaves differently from how it is documented
 labels: bug
 ---
 
+**Security problem? Do not file it here** — report it privately as described
+in `SECURITY.md`.
+
 **Never paste real session data, a vault database, secrets, or raw trace
 payloads.** A `trace-vault verify`/`status`/`doctor` summary is safe to share;
 `support-bundle` output is designed to exclude raw payloads (still skim it).
@@ -16,7 +19,8 @@ Attach a *synthetic* fixture if you can.
 ## Reproduction
 
 The smallest sequence that shows it, and which provider(s) are involved
-(`pi`, `claude-code`, `codex`, `grok`, `opencode`, `hermes`, `openclaw`).
+(`pi`, `claude-code`, `codex`, `grok`, `opencode`, `hermes`, `openclaw`,
+`goose`, `prime`, `pi-durable`, `dsh`).
 
 ## Environment
 

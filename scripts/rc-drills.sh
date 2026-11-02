@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Private RC drills: backup/restore + schema upgrade path (fixture-backed).
-# Does not change GitHub visibility or publish packages.
+# Release drills (fixture-backed): backup -> restore -> verify -> rebuild, then a
+# second ingest over the original vault.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"

@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/tv-domain",
     "crates/tv-store",
@@ -38,9 +38,9 @@ walkdir = "2"
 regex = "1"
 aes-gcm = "0.10"
 rand = "0.10"
-base64 = "0.22"
+base64 = "0.23"
 zstd = "0.14"
-directories = "5"
+directories = "6"
 
 [profile.release]
 lto = true

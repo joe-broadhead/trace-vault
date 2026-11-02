@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Process-kill fault harness: kill -9 mid-ingest, reopen vault, verify integrity + cursor safety.
+# The vault lock is an flock, which the kernel drops when its holder dies, so the
+# reopen must work without anyone deleting vault.lock.
 # Does not require live user traces — uses fixtures only.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,21 +35,17 @@ kill -9 "$CHILD" 2>/dev/null || true
 pkill -9 -f "$VAULT" 2>/dev/null || true
 wait "$CHILD" 2>/dev/null || true
 sleep 0.3
-# Stale exclusive lock file after SIGKILL is safe to remove if no live process.
-if [[ -f "$VAULT/vault.lock" ]]; then
-  rm -f "$VAULT/vault.lock"
-fi
 
 # Reopen after kill: must not panic; verify structural integrity.
 set +e
-STATUS_JSON=$("$BIN" --json --vault "$VAULT" status 2>/tmp/tv-fault-status.err)
+STATUS_JSON=$("$BIN" --json --vault "$VAULT" status 2>"$WORKDIR/status.err")
 STATUS_EC=$?
-VERIFY_OUT=$("$BIN" --json --vault "$VAULT" verify 2>/tmp/tv-fault-verify.err)
+VERIFY_OUT=$("$BIN" --json --vault "$VAULT" verify 2>"$WORKDIR/verify.err")
 VERIFY_EC=$?
 # Re-ingest must be safe (replay from committed cursor)
-"$BIN" --vault "$VAULT" ingest --root fixtures/providers >/dev/null 2>/tmp/tv-fault-ingest.err
+"$BIN" --vault "$VAULT" ingest --root fixtures/providers >/dev/null 2>"$WORKDIR/ingest.err"
 REINGEST_EC=$?
-VERIFY2_OUT=$("$BIN" --json --vault "$VAULT" verify 2>/tmp/tv-fault-verify2.err)
+VERIFY2_OUT=$("$BIN" --json --vault "$VAULT" verify 2>"$WORKDIR/verify2.err")
 VERIFY2_EC=$?
 set -e
 
@@ -81,7 +79,7 @@ out={
   "verify_after_kill": ver1,
   "verify_after_reingest": ver2,
   "passed": ok,
-  "note": "Kill -9 mid-loop; remove stale vault.lock; reopen; replay ingest; final verify must pass.",
+  "note": "Kill -9 mid-loop; reopen with vault.lock left in place; replay ingest; final verify must pass.",
 }
 json.dump(out, open(report,"w"), indent=2)
 print(json.dumps(out, indent=2))

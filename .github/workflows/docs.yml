@@ -3,15 +3,11 @@ name: docs
 # Builds the MkDocs Material site and publishes it to GitHub Pages (matching
 # `mkdocs.yml`'s `site_url`). `ci.yml` has a `docs` job that runs the same
 # `mkdocs build --strict` gate on every push/PR; this workflow additionally
-# deploys on every non-PR push to master and rebuilds (without deploying)
-# on docs PRs.
+# rebuilds (without deploying) on docs PRs.
 #
-# `public:` deploys once more if the repository is made public. It does not
-# change repository visibility, and it is not what first populates Pages.
-# Private dogfood counts and the ship-track status page are excluded in
-# `mkdocs.yml`.
+# Only a push to `master` (or a manual run on `master`) deploys. There is no
+# visibility trigger: whatever is on `master` is what the site shows.
 on:
-  public:
   pull_request:
     branches: [master]
     paths:
@@ -23,6 +19,7 @@ on:
       - "CONTRIBUTING.md"
       - "CODE_OF_CONDUCT.md"
       - "GOVERNANCE.md"
+      - "SUPPORT.md"
       - ".github/workflows/docs.yml"
   push:
     branches: [master]
@@ -35,13 +32,14 @@ on:
       - "CONTRIBUTING.md"
       - "CODE_OF_CONDUCT.md"
       - "GOVERNANCE.md"
+      - "SUPPORT.md"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 
+# The build job installs third-party Python packages, so it gets read-only
+# contents. Only the deploy job can write to Pages.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # Not cancel-in-progress: cancelling a Pages deploy can leave the site serving a
 # partial artifact. A superseded docs build is cheap to let finish.
@@ -58,7 +56,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -72,10 +70,6 @@ jobs:
       - name: Build MkDocs site
         run: mkdocs build --strict
 
-      - name: Configure GitHub Pages
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
-        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-
       - name: Upload Pages artifact
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
@@ -87,10 +81,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: build
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

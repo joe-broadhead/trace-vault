@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Encrypted-backup qualification drill (audit re-P0-15).
-# Fixture-only; does not touch live dogfood vaults.
+# Encrypted-backup drill: an encrypted vault with at least one AES-GCM blob
+# survives backup -> restore -> verify. Fixture-only; touches no real vault.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -48,7 +48,7 @@ blobs=list((vault/"blobs").rglob("*"))
 assert any(p.is_file() for p in blobs), "no blob files"
 print("manifest_ok", h[:16], "enc", enc, "blob_files", sum(1 for p in blobs if p.is_file()))
 PY
-# Key must travel with encrypted backup recovery (audit re-P1-2).
+# A backup does not carry the key; recovery must supply it.
 export TRACE_VAULT_KEY_FILE="$V1/keys/master.key"
 test -f "$TRACE_VAULT_KEY_FILE"
 "$BIN" --vault "$V1" restore --from "$FROM" --to "$V2"
