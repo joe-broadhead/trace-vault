@@ -229,6 +229,11 @@ pub(crate) fn current_home() -> Result<PathBuf> {
     tv_domain::source::home_dir().context("HOME is not set")
 }
 
+/// An interactive command found a vault that needs its one-time schema
+/// upgrade while another process holds the writer lock.
+const BUSY_UPGRADE_HINT: &str = "error: the vault needs a one-time schema upgrade and another \
+     trace-vault process (sync, watch, or an enrolled job) is writing; retry, or raise --lock-timeout";
+
 pub(crate) fn command_enroll(
     home: &Path,
     vault_dir: &Path,
@@ -240,7 +245,7 @@ pub(crate) fn command_enroll(
     let prepared = preflight(args, &home)?;
     let policy = match read_policy(vault_dir, false, args.lock_timeout)? {
         PolicyRead::Locked => {
-            eprintln!("event=lock_busy");
+            eprintln!("{BUSY_UPGRADE_HINT}");
             return Ok(crate::exit::BUSY);
         }
         other => other,
@@ -329,7 +334,7 @@ pub(crate) fn command_show(
     // mistaken for "not enrolled".
     let policy = match read_policy(vault_dir, true, lock_timeout)? {
         PolicyRead::Locked => {
-            eprintln!("event=lock_busy");
+            eprintln!("{BUSY_UPGRADE_HINT}");
             return Ok(crate::exit::BUSY);
         }
         other => other,

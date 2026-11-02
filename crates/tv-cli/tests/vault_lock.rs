@@ -346,6 +346,15 @@ fn read_command_upgrades_an_older_schema_once() {
             .unwrap();
         let out = fx.run(&["--lock-timeout", "0", "sessions"]);
         assert_eq!(out.status.code(), Some(BUSY), "{}", render(&out));
+        for args in [["enrollment"].as_slice(), &["enroll"]] {
+            let mut full = vec!["--lock-timeout", "0"];
+            full.extend(args);
+            let out = fx.run(&full);
+            assert_eq!(out.status.code(), Some(BUSY), "{args:?}\n{}", render(&out));
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("schema upgrade"), "{args:?}\n{stderr}");
+            assert!(stderr.contains("--lock-timeout"), "{args:?}\n{stderr}");
+        }
     }
     assert!(matches!(
         tv_store::Vault::open_read_only(fx.vault.path()),
