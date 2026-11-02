@@ -108,10 +108,8 @@ fn dsh_tree(path_l: &str, cfg: &IngestConfig) -> bool {
 fn dsh_generation(name: &str) -> Option<(u32, bool)> {
     let (base, zstd) = if let Some(base) = name.strip_suffix(".jsonl.zstd") {
         (base, true)
-    } else if let Some(base) = name.strip_suffix(".jsonl") {
-        (base, false)
     } else {
-        return None;
+        (name.strip_suffix(".jsonl")?, false)
     };
     if base == "session" {
         return Some((0, zstd));

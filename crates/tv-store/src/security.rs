@@ -271,7 +271,7 @@ impl Vault {
         };
         // hash is always of plaintext for identity
         let hash = ContentHash::sha256_bytes(bytes);
-        let rel = format!("{}/{}", &hash.hex[..2], &hash.hex);
+        let rel = format!("{}/{}", &hash.hex[..2], hash.hex);
         let path = self.root.join("blobs").join(&rel);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
