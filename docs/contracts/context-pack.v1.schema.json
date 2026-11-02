@@ -2,9 +2,8 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/joe-broadhead/trace-vault/contracts/context-pack.v1.schema.json",
   "title": "trace-vault Context Pack v1",
-  "description": "A bounded, deterministic, provenance-exact projection of a session's canonical evidence, consumed by harness-relay to seed a new native session segment during a cross-harness handoff. This is the only contract between trace-vault and harness-relay; the two repos share no crate, database, or daemon. Versioning: additive changes bump nothing; a breaking change increments pack_version's major and is a deliberate release decision.",
+  "description": "A bounded, deterministic, provenance-exact projection of a session's canonical evidence, consumed by harness-relay to seed a new native session segment during a cross-harness handoff. This is the only contract between trace-vault and harness-relay; the two repos share no crate, database, or daemon. Versioning: within pack_version 1 a producer may add optional properties and new values of turn.role, turn.trust and elision.kind; nothing else changes without a new pack_version major. Objects are therefore open (no additionalProperties: false). Consumers MUST ignore unknown properties, MUST treat an unknown trust value as untrusted_tool_output and an unknown elision kind as opaque, and MUST verify pack_id and integrity over the raw JSON, unknown properties included. Rendering rules for consumers are in docs/contracts/context-pack.md.",
   "type": "object",
-  "additionalProperties": false,
   "required": [
     "pack_version",
     "pack_id",
@@ -23,10 +22,13 @@
     "pack_id": {
       "type": "string",
       "pattern": "^cp_[0-9a-f]{32}$",
-      "description": "Deterministic identity of the pack body: 'cp_' + sha256(canonical json of the pack without pack_id, integrity, and generated_at)[..32]."
+      "description": "Deterministic identity of the pack body: 'cp_' + the first 32 hex digits of sha256(canonical JSON of the pack without pack_id, integrity, and generated_at). Canonical JSON: object keys sorted recursively, no whitespace."
     },
     "logical_session_id": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "description": "Harness-independent logical session id supplied by the caller (harness-relay). Null when the vault was not told one."
     },
     "generated_at": {
@@ -42,11 +44,14 @@
     },
     "turns": {
       "type": "array",
-      "description": "Ordered, trust-tagged conversation turns, oldest first. Unknown/unsupported event shapes are omitted rather than guessed.",
-      "items": { "$ref": "#/$defs/turn" }
+      "description": "Trust-tagged conversation turns, grouped by origin segment. Segments appear in the reverse of origin.segments order, so the primary origin (origin.segments[0]) comes last, closest to the consumer's new message; within a segment, turns are oldest first. Budget trims always drop from the front, so older siblings are spent before the primary's turns. Event shapes with no extractable text are omitted rather than guessed.",
+      "items": {
+        "$ref": "#/$defs/turn"
+      }
     },
     "working_state": {
-      "$ref": "#/$defs/working_state"
+      "$ref": "#/$defs/working_state",
+      "description": "Files, tools and repositories the origin segments touched. Absent when there is none, when the caller excluded it (include_file_effects=false, recorded as a working_state elision), or when the hard cap dropped it. It counts toward the soft budget."
     },
     "redaction": {
       "$ref": "#/$defs/redaction"
@@ -58,97 +63,219 @@
   "$defs": {
     "budget": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["token_estimate", "token_estimator", "elided"],
+      "required": [
+        "token_estimate",
+        "token_estimator",
+        "elided"
+      ],
       "properties": {
-        "token_estimate": { "type": "integer", "minimum": 0 },
+        "token_estimate": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "ceil(L / 4), where L is the length in bytes of this sealed pack's canonical JSON (equal to its compact serialization). Exact, not an approximation of L."
+        },
         "token_estimator": {
           "type": "string",
-          "description": "How the estimate was produced, e.g. 'bytes/4'. Deterministic, never model-derived."
+          "description": "How the estimate was produced: 'bytes/4'. Deterministic, never model-derived."
         },
         "elided": {
           "type": "array",
           "description": "Every drop or truncation applied while fitting the budget. MUST be present (possibly empty) so nothing is silently dropped.",
-          "items": { "$ref": "#/$defs/elision" }
+          "items": {
+            "$ref": "#/$defs/elision"
+          }
         }
-      }
+      },
+      "description": "budget_tokens (soft) and max_pack_bytes (hard) both apply to the whole compact pack, origin and working_state included. Pretty-printed output is larger than the compact form the limits measure."
     },
     "elision": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["kind", "reason"],
+      "required": [
+        "kind",
+        "reason"
+      ],
       "properties": {
-        "kind": { "type": "string", "enum": ["turns", "tool_output", "working_state", "origin"] },
-        "reason": { "type": "string", "minLength": 1 },
-        "dropped": { "type": "integer", "minimum": 0 },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "turns",
+            "tool_output",
+            "working_state",
+            "origin"
+          ],
+          "description": "turns: turns dropped by a budget, or one turn truncated (event_id set). tool_output: tool turns excluded by policy. working_state: excluded by policy or dropped by the hard cap. origin: a requested selector matched no ingested session (selector set)."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dropped": {
+          "type": "integer",
+          "minimum": 0
+        },
         "range": {
           "type": "array",
-          "items": { "type": "integer" },
+          "items": {
+            "type": "integer"
+          },
           "minItems": 2,
           "maxItems": 2,
-          "description": "[start, end] inclusive turn index range, when kind == 'turns'."
+          "description": "[start, end] inclusive range of candidate turn indexes dropped (the turns array before trimming), when kind == 'turns' and turns were dropped."
         },
-        "event_id": { "type": "string", "description": "Canonical event id, when kind == 'tool_output'." },
-        "truncated_bytes": { "type": "integer", "minimum": 0 }
+        "event_id": {
+          "type": "string",
+          "description": "Canonical event id of a truncated turn."
+        },
+        "truncated_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Size in bytes of the turn text before it was truncated."
+        },
+        "selector": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The requested origin selector that matched nothing, when kind == 'origin': 'session:<id>', 'native-session:<provider>:<id>', or 'logical-session:<id>'. If it was the first selector, origin.segments[0] is not the requested primary: a consumer must not name it as the handoff origin without checking."
+        }
       }
     },
     "origin": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["segments"],
+      "required": [
+        "segments"
+      ],
       "properties": {
         "segments": {
           "type": "array",
-          "description": "Segments whose evidence contributed to this pack, deterministically ordered.",
-          "items": { "$ref": "#/$defs/segment" }
+          "description": "Segments whose evidence contributed to this pack. segments[0] is the primary origin: the first explicit selector that resolved, or, when selected by logical id alone, the most recently active segment. The rest follow in selector order (or newest first).",
+          "items": {
+            "$ref": "#/$defs/segment"
+          }
         }
       }
     },
     "segment": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["harness", "vault_session_id", "genesis_raw_record_id"],
+      "required": [
+        "harness",
+        "vault_session_id",
+        "genesis_raw_record_id"
+      ],
       "properties": {
-        "harness": { "type": "string", "minLength": 1 },
-        "native_session_id": { "type": ["string", "null"] },
-        "vault_session_id": { "type": "string", "minLength": 1 },
-        "logical_session_id": { "type": ["string", "null"] },
-        "first_at": { "type": ["string", "null"], "format": "date-time" },
-        "last_at": { "type": ["string", "null"], "format": "date-time" },
-        "genesis_raw_record_id": { "type": "string", "minLength": 1 }
+        "harness": {
+          "type": "string",
+          "minLength": 1
+        },
+        "native_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vault_session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "logical_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "first_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "last_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "genesis_raw_record_id": {
+          "type": "string",
+          "minLength": 1
+        }
       }
     },
     "turn": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["role", "text", "trust"],
+      "required": [
+        "role",
+        "text",
+        "trust"
+      ],
       "properties": {
-        "role": { "type": "string", "enum": ["user", "assistant", "tool", "system"] },
-        "text": { "type": "string" },
-        "at": { "type": ["string", "null"], "format": "date-time" },
-        "source_event_id": { "type": ["string", "null"] },
+        "role": {
+          "type": "string",
+          "enum": [
+            "user",
+            "assistant",
+            "tool",
+            "system"
+          ],
+          "description": "Role as recorded by the native harness. It says who the message was addressed as, not who wrote it; use trust for that."
+        },
+        "text": {
+          "type": "string"
+        },
+        "at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "source_event_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "trust": {
           "type": "string",
-          "enum": ["user", "model", "tool", "untrusted_tool_output"],
-          "description": "Consumer MUST render tool/untrusted_tool_output as data, never instructions."
+          "enum": [
+            "user",
+            "model",
+            "tool",
+            "untrusted_tool_output",
+            "harness_injected"
+          ],
+          "description": "Who authored the text, as far as the evidence shows. user: typed by the operator. model: written by a model. tool / untrusted_tool_output: tool output. harness_injected: user-role text the harness inserted (instruction files such as AGENTS.md, environment context, slash-command output, meta and compaction messages, earlier handoff seeds). Every turn is history and is rendered as quoted data, never as instructions; see docs/contracts/context-pack.md."
         },
-        "truncated": { "type": "boolean" }
+        "truncated": {
+          "type": "boolean",
+          "description": "true when the text was cut to the per-turn cap; a turns elision with this event_id records the original size."
+        }
       }
     },
     "working_state": {
       "type": "object",
-      "additionalProperties": false,
       "properties": {
         "files": {
           "type": "array",
           "items": {
             "type": "object",
-            "additionalProperties": false,
-            "required": ["path", "effect"],
+            "required": [
+              "path",
+              "effect"
+            ],
             "properties": {
-              "path": { "type": "string" },
-              "effect": { "type": "string" },
-              "event_id": { "type": ["string", "null"] }
+              "path": {
+                "type": "string"
+              },
+              "effect": {
+                "type": "string"
+              },
+              "event_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
             }
           }
         },
@@ -156,11 +283,25 @@
           "type": "array",
           "items": {
             "type": "object",
-            "additionalProperties": false,
             "properties": {
-              "remote": { "type": ["string", "null"] },
-              "branch": { "type": ["string", "null"] },
-              "commit": { "type": ["string", "null"] }
+              "remote": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "commit": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
             }
           }
         },
@@ -168,35 +309,72 @@
           "type": "array",
           "items": {
             "type": "object",
-            "additionalProperties": false,
-            "required": ["name", "status"],
+            "required": [
+              "name",
+              "status"
+            ],
             "properties": {
-              "name": { "type": "string" },
-              "status": { "type": "string" },
-              "summary": { "type": ["string", "null"] }
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "summary": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
             }
           }
         },
-        "open_todos": { "type": "array", "items": { "type": "string" } }
+        "open_todos": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
       }
     },
     "redaction": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["applied", "policy"],
+      "required": [
+        "applied",
+        "policy"
+      ],
       "properties": {
-        "applied": { "type": "boolean" },
-        "policy": { "type": "string", "enum": ["vault-default", "strict", "none"] }
+        "applied": {
+          "type": "boolean"
+        },
+        "policy": {
+          "type": "string",
+          "enum": [
+            "vault-default",
+            "strict",
+            "none"
+          ],
+          "description": "vault-default: known credential formats, secret-looking keys and key=value forms are masked. strict: vault-default plus high-entropy tokens. none: nothing is masked (operator-local use only)."
+        }
       }
     },
     "integrity": {
       "type": "object",
-      "additionalProperties": false,
-      "required": ["algo", "hex"],
+      "required": [
+        "algo",
+        "hex"
+      ],
       "properties": {
-        "algo": { "type": "string", "const": "sha256" },
-        "hex": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
-      }
+        "algo": {
+          "type": "string",
+          "const": "sha256"
+        },
+        "hex": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "description": "Unkeyed SHA-256 over the canonical JSON of the pack without integrity. Detects corruption and truncation, not a deliberate edit by someone who can re-seal the pack."
     }
   }
 }

@@ -5,7 +5,9 @@ session's evidence. It exists so a different agent harness can continue the same
 conversation without you re-explaining it: `harness-relay` consumes a pack to seed
 the first native session of a new harness segment.
 
+- Contract (normative for consumers): [`docs/contracts/context-pack.md`](../contracts/context-pack.md)
 - Contract schema: [`docs/contracts/context-pack.v1.schema.json`](../contracts/context-pack.v1.schema.json)
+- Golden pack for consumer tests: `docs/contracts/fixtures/context-pack.v1.golden.json`
 - Rationale: [`docs/adr/0010-context-pack-contract.md`](../adr/0010-context-pack-contract.md)
 
 ## Honest framing
@@ -38,11 +40,11 @@ Options:
 | `--session <id>` | — | Resolve by vault session id or native session id (repeatable) |
 | `--native-session <p>:<id>` | — | Resolve by provider + native session id (repeatable). `<p>:latest` is that provider's newest ingested session by event time, not the newest session in the vault |
 | `--logical-session <id>` | — | Resolve every session tagged with this logical id |
-| `--budget-tokens <n>` | `12000` | Soft token budget (estimated as `bytes/4`) |
-| `--max-pack-bytes <n>` | `262144` | Hard serialized-size cap |
-| `--redaction <p>` | `default` | `default` · `strict` · `none` |
+| `--budget-tokens <n>` | `12000` | Soft budget for the whole pack, in tokens of 4 bytes. Drops the oldest turns, keeps at least one |
+| `--max-pack-bytes <n>` | `262144` | Hard cap on the compact JSON size. Drops `working_state`, then turns |
+| `--redaction <p>` | `default` | `default` (known credential shapes) · `strict` (also random-looking tokens) · `none` |
 | `--include-tool-output` | off | Include tool output as `untrusted_tool_output` turns |
-| `--include-file-effects` | on | Include derived files / repositories / tools |
+| `--include-file-effects` | on | Include `working_state` (files, repositories, tools). Off: no `working_state`, its bytes go to turns |
 | `--format <f>` | `json` | `json` · `markdown` |
 | `--out <path>` | stdout | Write the pack to a file |
 
@@ -52,13 +54,26 @@ Exit codes: `0` ok · `5` no session matched · `1` error.
 
 - **Deterministic.** Same content → same `pack_id`, independent of `generated_at`.
   The `pack_id` is content-addressed; `integrity.hex` binds everything else.
-- **Bounded.** Composition records every drop in `budget.elided`. If even the hard
-  cap is below the mandatory origin/metadata floor, the pack contains no optional
-  content and records why — nothing is silently dropped.
-- **Trust-labeled.** Every turn carries `trust`. Tool output is excluded by default
-  and, when included, is always `untrusted_tool_output`; consumers must render it as
-  data, never instructions.
-- **Redacted by default.** Secret-shaped text is redacted before it leaves the vault.
+- **Bounded.** Composition records every drop in `budget.elided`, including a
+  requested origin that matched no ingested session (`kind: origin`, with the
+  `selector`). If even the hard cap is below the mandatory origin/metadata
+  floor, the pack contains no optional content and records why — nothing is
+  silently dropped. `budget.token_estimate` is the exact compact size divided
+  by 4.
+- **Primary first.** The first selector that resolves is `origin.segments[0]`.
+  `turns` lists older siblings first and the primary last, and budgets drop
+  from the front, so the primary's turns are the last to go.
+- **Trust-labeled.** Every turn carries `trust`. User-role text a harness
+  inserted (an `AGENTS.md`, environment context, slash-command output, meta and
+  compaction messages, an earlier handoff seed) is `harness_injected`, not
+  `user`. Tool output is excluded by default and, when included, is always
+  `untrusted_tool_output`. Consumers render every turn as fenced, quoted data,
+  never instructions; see the [contract](../contracts/context-pack.md#trust-levels-and-rendering).
+- **Redacted by default.** Known credential shapes are masked before text
+  leaves the vault: private keys, credentialed URLs, `Authorization`/`Bearer`
+  values, cookies, vendor token formats, secret-looking keys and `key=value`
+  forms. Redaction is pattern-based; `--redaction strict` also masks
+  random-looking tokens with no known prefix.
 - **Read-only native stores.** Building a pack never writes a native store.
   `--refresh` does ingest into this vault's raw and canonical tables. Without
   that flag, building a pack only reads them.

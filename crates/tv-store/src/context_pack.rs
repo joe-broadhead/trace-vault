@@ -2,16 +2,30 @@
 //!
 //! See `tv_domain::context_pack` for the wire contract and
 //! `docs/contracts/context-pack.v1.schema.json` for the frozen schema. This
-//! module is read-only: it never mutates canonical or raw tables.
+//! module is read-only: it never mutates canonical or raw tables. Event
+//! payloads are read only through [`Vault::pack_session_events`].
+//!
+//! Composition:
+//! 1. Resolve selectors to origin segments; a selector that resolves to
+//!    nothing is an `origin` elision. `origin.segments[0]` is the primary.
+//! 2. Collect each segment's turns. `turns` lists the lowest-priority segment
+//!    first and the primary last, each oldest first, so every budget trim
+//!    (which drops from the front) spends older siblings before the primary.
+//! 3. Soft budget (`budget_tokens`): drop the fewest oldest turns that fit,
+//!    keeping at least one.
+//! 4. Hard cap (`max_pack_bytes`): drop `working_state`, then more turns.
+//!
+//! Every size is the exact compact serialization of the sealed pack, and
+//! `budget.token_estimate` is that size divided by 4, rounded up.
 
 use crate::redact::{redact, RedactionLevel};
 use crate::vault::{StoreError, Vault};
 use rusqlite::{params, ToSql};
 use serde_json::Value;
 use tv_domain::context_pack::{
-    event_role, extract_event_text, ContextPack, ContextPackSpec, Elision, ElisionKind, FileEffect,
-    OriginSegment, PackOrigin, PackRedaction, PackTurn, RedactionInfo, RepoRef, ToolRef, TurnRole,
-    TurnTrust, WorkingState,
+    event_role, extract_event_text, is_harness_injected, ContextPack, ContextPackSpec, Elision,
+    ElisionKind, FileEffect, OriginSegment, PackOrigin, PackRedaction, PackTurn, RedactionInfo,
+    RepoRef, ToolRef, TurnRole, TurnTrust, WorkingState,
 };
 use tv_domain::time::now_utc;
 
@@ -49,13 +63,48 @@ fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
     })
 }
 
+/// One canonical event of a session, as the pack builder reads it.
+pub(crate) struct PackEvent {
+    pub(crate) id: String,
+    pub(crate) event_type: String,
+    pub(crate) native_type: String,
+    pub(crate) occurred_at: Option<String>,
+    pub(crate) payload_json: String,
+}
+
+/// A turn before budgeting, with the truncation record it brings along. The
+/// record is emitted only if the turn is kept.
+struct Candidate {
+    turn: PackTurn,
+    truncation: Option<Elision>,
+}
+
+/// What the budget passes decided. Turns `[soft_drop + hard_drop..]` are kept.
+#[derive(Clone, Copy)]
+struct Trim {
+    soft_drop: usize,
+    hard_drop: usize,
+    working_dropped: bool,
+}
+
+/// Everything fixed before budgeting.
+struct Draft<'a> {
+    spec: &'a ContextPackSpec,
+    generated_at: String,
+    sessions: Vec<SessionRow>,
+    /// Origin, tool-output and working-state policy elisions.
+    policy: Vec<Elision>,
+    candidates: Vec<Candidate>,
+    working: Option<WorkingState>,
+}
+
 impl Vault {
     /// Build a bounded, deterministic, provenance-exact Context Pack.
     ///
     /// Returns a pack with an empty `origin.segments` when no selector matched;
     /// callers decide whether that is an error (the CLI exits 5).
     pub fn build_context_pack(&self, spec: &ContextPackSpec) -> Result<ContextPack, StoreError> {
-        let sessions = self.resolve_context_sessions(spec)?;
+        let (sessions, mut policy) = self.resolve_context_sessions(spec)?;
         // Fixed-width timestamp: chrono's default `to_rfc3339()` prints a
         // variable number of fractional-second digits, so the serialized length
         // (and therefore `budget.token_estimate`, and therefore the
@@ -63,195 +112,112 @@ impl Vault {
         // same evidence. Millisecond precision is fixed-width.
         let generated_at = now_utc().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
-        let mut turns: Vec<PackTurn> = Vec::new();
-        let mut elided: Vec<Elision> = Vec::new();
-        let mut tool_skipped: usize = 0;
+        let mut tool_skipped = 0usize;
+        let mut segments = Vec::with_capacity(sessions.len());
         for s in &sessions {
-            self.collect_session_turns(spec, s, &mut turns, &mut elided, &mut tool_skipped)?;
+            segments.push(self.collect_session_turns(spec, s, &mut tool_skipped)?);
         }
         if tool_skipped > 0 {
-            elided.push(Elision {
-                kind: ElisionKind::ToolOutput,
-                reason: "policy: tool output excluded (include_tool_output=false)".into(),
+            policy.push(Elision {
                 dropped: Some(tool_skipped),
-                range: None,
-                event_id: None,
-                truncated_bytes: None,
+                ..Elision::new(
+                    ElisionKind::ToolOutput,
+                    "policy: tool output excluded (include_tool_output=false)",
+                )
             });
         }
+        // Lowest priority first, primary last: see the module docs.
+        let candidates: Vec<Candidate> = segments.into_iter().rev().flatten().collect();
 
-        let working = self.build_working_state(spec, &sessions)?;
-
-        // --- Soft budget: keep the most recent contiguous suffix of turns. ---
-        let budget_bytes = spec.budget_tokens.saturating_mul(4);
-        let overhead = serialized_len(&self.assemble(
-            spec,
-            &generated_at,
-            &sessions,
-            &[],
-            working.clone(),
-            elided.clone(),
-        )?)?;
-        let allowance = budget_bytes.saturating_sub(overhead);
-        let mut keep_from = turns.len();
-        let mut acc = 0usize;
-        for i in (0..turns.len()).rev() {
-            let sz = turn_size(&turns[i]);
-            if keep_from != turns.len() && acc.saturating_add(sz) > allowance {
-                break;
-            }
-            acc = acc.saturating_add(sz);
-            keep_from = i;
-        }
-        let kept: Vec<PackTurn> = if keep_from > 0 {
-            elided.push(Elision {
-                kind: ElisionKind::Turns,
-                reason: "budget: oldest turns dropped".into(),
-                dropped: Some(keep_from),
-                range: Some([0, keep_from as i64 - 1]),
-                event_id: None,
-                truncated_bytes: None,
-            });
-            turns[keep_from..].to_vec()
+        let working = if spec.include_file_effects {
+            self.build_working_state(spec, &sessions)?
         } else {
-            turns
+            if !sessions.is_empty() {
+                policy.push(Elision::new(
+                    ElisionKind::WorkingState,
+                    "policy: working_state excluded (include_file_effects=false)",
+                ));
+            }
+            None
         };
 
-        // --- Hard cap: trim optional content, then turns, to meet max_pack_bytes.
-        // Origin + metadata are mandatory, so a pathological cap below that floor
-        // cannot be met; every trim actually applied is recorded.
-        let mut cap_working = working;
-        let mut cap_turns = kept;
-        let mut dropped_turns = 0usize;
-        let mut dropped_working = false;
-        loop {
-            // Measure the pack with the elisions the current decisions *will*
-            // produce, so a trim can never push the final pack back over the cap.
-            let mut provisional = elided.clone();
-            if dropped_working {
-                provisional.push(Elision {
-                    kind: ElisionKind::WorkingState,
-                    reason: "hard max_pack_bytes: working_state dropped".into(),
-                    dropped: None,
-                    range: None,
-                    event_id: None,
-                    truncated_bytes: None,
-                });
-            }
-            if dropped_turns > 0 {
-                provisional.push(Elision {
-                    kind: ElisionKind::Turns,
-                    reason: "hard max_pack_bytes: oldest turns dropped".into(),
-                    dropped: Some(dropped_turns),
-                    range: None,
-                    event_id: None,
-                    truncated_bytes: None,
-                });
-            }
-            let candidate = self.assemble(
-                spec,
-                &generated_at,
-                &sessions,
-                &cap_turns,
-                cap_working.clone(),
-                provisional.clone(),
-            )?;
-            if sealed_len(&candidate)? <= spec.max_pack_bytes {
-                elided = provisional;
-                break;
-            }
-            if cap_working.is_some() && !dropped_working {
-                cap_working = None;
-                dropped_working = true;
-                continue;
-            }
-            if !cap_turns.is_empty() {
-                cap_turns.remove(0);
-                dropped_turns += 1;
-                continue;
-            }
-            // Floor: mandatory origin/metadata alone exceed the cap.
-            elided = provisional;
-            break;
-        }
-        let mut pack = self.assemble(
+        let draft = Draft {
             spec,
-            &generated_at,
-            &sessions,
-            &cap_turns,
-            cap_working,
-            elided,
-        )?;
+            generated_at,
+            sessions,
+            policy,
+            candidates,
+            working,
+        };
+        let n = draft.candidates.len();
+
+        // Soft budget: the fewest oldest turns dropped that fit, keeping one.
+        let budget_bytes = spec.budget_tokens.saturating_mul(4);
+        let mut trim = Trim {
+            soft_drop: 0,
+            hard_drop: 0,
+            working_dropped: false,
+        };
+        trim.soft_drop = draft.fewest_drops(budget_bytes, n.saturating_sub(1), |k| Trim {
+            soft_drop: k,
+            ..trim
+        })?;
+
+        // Hard cap: working_state first, then turns down to none. Origin and
+        // metadata are mandatory, so a cap below that floor cannot be met;
+        // the pack then holds no optional content and records every trim.
+        if draft.size(trim)? > spec.max_pack_bytes && draft.working.is_some() {
+            trim.working_dropped = true;
+        }
+        trim.hard_drop = draft.fewest_drops(spec.max_pack_bytes, n - trim.soft_drop, |k| Trim {
+            hard_drop: k,
+            ..trim
+        })?;
+
+        let mut pack = draft.assemble(trim)?;
         pack.seal()
             .map_err(|e| StoreError::Invalid(format!("context pack seal: {e}")))?;
         Ok(pack)
     }
 
-    /// Build (but do not seal) a pack from already-composed pieces.
-    fn assemble(
-        &self,
-        spec: &ContextPackSpec,
-        generated_at: &str,
-        sessions: &[SessionRow],
-        turns: &[PackTurn],
-        working: Option<WorkingState>,
-        elided: Vec<Elision>,
-    ) -> Result<ContextPack, StoreError> {
-        let mut pack = ContextPack::new_empty(generated_at.to_string());
-        pack.logical_session_id = spec.logical_session_id.clone();
-        pack.redaction = RedactionInfo {
-            applied: spec.redaction.applied(),
-            policy: spec.redaction.as_policy_str().to_string(),
-        };
-        pack.origin = PackOrigin {
-            segments: sessions
-                .iter()
-                .map(|s| OriginSegment {
-                    harness: s.provider.clone(),
-                    native_session_id: s.native_session_id.clone(),
-                    vault_session_id: s.id.clone(),
-                    logical_session_id: logical_from_metadata(&s.metadata_json),
-                    first_at: s.started_at.clone(),
-                    last_at: s.ended_at.clone(),
-                    genesis_raw_record_id: s.raw_record_id.clone(),
-                })
-                .collect(),
-        };
-        pack.turns = turns.to_vec();
-        pack.working_state = working;
-        pack.budget.elided = elided;
-        pack.budget.token_estimate = 0;
-        let len = serialized_len(&pack)?;
-        pack.budget.token_estimate = len.div_ceil(4);
-        Ok(pack)
-    }
-
+    /// Resolve the spec's selectors, primary first. A selector that matches
+    /// no session is returned as an `origin` elision, never dropped silently.
     fn resolve_context_sessions(
         &self,
         spec: &ContextPackSpec,
-    ) -> Result<Vec<SessionRow>, StoreError> {
+    ) -> Result<(Vec<SessionRow>, Vec<Elision>), StoreError> {
         let mut out: Vec<SessionRow> = Vec::new();
+        let mut unresolved: Vec<Elision> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut keep =
+            |row: Option<SessionRow>, selector: String, out: &mut Vec<SessionRow>| match row {
+                Some(row) => {
+                    if seen.insert(row.id.clone()) {
+                        out.push(row);
+                    }
+                }
+                None => unresolved.push(origin_unresolved(selector)),
+            };
 
         for sid in &spec.session_ids {
             let sql = format!(
-                "SELECT {SESSION_COLUMNS} FROM sessions WHERE id=?1 OR native_session_id=?1"
+                "SELECT {SESSION_COLUMNS} FROM sessions WHERE id=?1 OR native_session_id=?1
+                 ORDER BY id != ?1, id LIMIT 1"
             );
-            if let Some(row) = self.fetch_session(&sql, &[sid as &dyn ToSql])? {
-                if seen.insert(row.id.clone()) {
-                    out.push(row);
-                }
-            }
+            let row = self.fetch_session(&sql, &[sid as &dyn ToSql])?;
+            keep(row, format!("session:{sid}"), &mut out);
         }
         for n in &spec.native_sessions {
             let sql = format!(
-                "SELECT {SESSION_COLUMNS} FROM sessions WHERE provider=?1 AND native_session_id=?2"
+                "SELECT {SESSION_COLUMNS} FROM sessions WHERE provider=?1 AND native_session_id=?2
+                 ORDER BY id LIMIT 1"
             );
-            if let Some(row) = self.fetch_session(&sql, &[&n.provider, &n.native_session_id])? {
-                if seen.insert(row.id.clone()) {
-                    out.push(row);
-                }
-            }
+            let row = self.fetch_session(&sql, &[&n.provider, &n.native_session_id])?;
+            keep(
+                row,
+                format!("native-session:{}:{}", n.provider, n.native_session_id),
+                &mut out,
+            );
         }
         // `--logical-session` is the identity recorded on the pack. It only
         // *selects* sessions when no explicit selector was given; otherwise it
@@ -273,28 +239,37 @@ impl Vault {
             );
             let mut stmt = self.conn().prepare(&sql)?;
             let rows = stmt.query_map(params![ls], row_to_session)?;
+            let before = out.len();
             for row in rows {
                 let row = row?;
                 if seen.insert(row.id.clone()) {
                     out.push(row);
                 }
             }
-        }
-
-        // Preserve the caller's explicit selector order when one was given: the
-        // first `--session`/`--native-session` is the primary origin (the segment
-        // being handed off from), and the marker names `origin.segments.first()`.
-        // Re-sorting here would let a content-hash id tiebreak pick an arbitrary
-        // sibling instead (observed live on the Telegram chain). Only sort when
-        // selection was by the logical id alone, to stay deterministic.
-        if !has_explicit_selector {
+            if out.len() == before {
+                unresolved.push(origin_unresolved(format!("logical-session:{ls}")));
+            }
+            // No caller order to keep: the most recently active segment is the
+            // primary (the one being continued), then older ones; the id breaks
+            // ties and undated segments sort last, so the order is
+            // deterministic.
             out.sort_by(|a, b| {
-                a.started_at
-                    .cmp(&b.started_at)
-                    .then_with(|| a.id.cmp(&b.id))
+                let last = |s: &SessionRow| s.ended_at.clone().or_else(|| s.started_at.clone());
+                match (last(a), last(b)) {
+                    (Some(x), Some(y)) => y.cmp(&x),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                }
+                .then_with(|| a.id.cmp(&b.id))
             });
         }
-        Ok(out)
+        // With explicit selectors the caller's order is kept: the first
+        // `--session`/`--native-session` is the primary origin (the segment
+        // being handed off from), and the marker names `origin.segments[0]`.
+        // Re-sorting would let a content-hash id tiebreak pick an arbitrary
+        // sibling instead (observed live on the Telegram chain).
+        Ok((out, unresolved))
     }
 
     fn fetch_session(
@@ -310,14 +285,13 @@ impl Vault {
         }
     }
 
-    fn collect_session_turns(
+    /// A session's live canonical events in order: tombstoned, excluded and
+    /// redacted records are skipped. The only read of event payloads for
+    /// packs.
+    pub(crate) fn pack_session_events(
         &self,
-        spec: &ContextPackSpec,
-        s: &SessionRow,
-        turns: &mut Vec<PackTurn>,
-        elided: &mut Vec<Elision>,
-        tool_skipped: &mut usize,
-    ) -> Result<(), StoreError> {
+        session_id: &str,
+    ) -> Result<Vec<PackEvent>, StoreError> {
         let mut stmt = self.conn().prepare(
             "SELECT e.id, e.event_type, e.native_type, e.occurred_at, e.payload_json
              FROM events e
@@ -331,65 +305,75 @@ impl Vault {
                )
              ORDER BY COALESCE(e.sequence, 0), e.id",
         )?;
-        let rows = stmt.query_map(params![s.id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, String>(4)?,
-            ))
+        let rows = stmt.query_map(params![session_id], |r| {
+            Ok(PackEvent {
+                id: r.get(0)?,
+                event_type: r.get(1)?,
+                native_type: r.get(2)?,
+                occurred_at: r.get(3)?,
+                payload_json: r.get(4)?,
+            })
         })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
 
-        for row in rows {
-            let (eid, etype, native, occurred, payload_s) = row?;
-            let payload: Value = serde_json::from_str(&payload_s).unwrap_or(Value::Null);
-            let Some(role) = event_role(&etype, &native, &payload) else {
+    fn collect_session_turns(
+        &self,
+        spec: &ContextPackSpec,
+        s: &SessionRow,
+        tool_skipped: &mut usize,
+    ) -> Result<Vec<Candidate>, StoreError> {
+        let mut out = Vec::new();
+        for ev in self.pack_session_events(&s.id)? {
+            let payload: Value = serde_json::from_str(&ev.payload_json).unwrap_or(Value::Null);
+            let Some(role) = event_role(&ev.event_type, &ev.native_type, &payload) else {
+                continue;
+            };
+            if role == TurnRole::System {
+                continue;
+            }
+            if role == TurnRole::Tool && !spec.include_tool_output {
+                *tool_skipped += 1;
+                continue;
+            }
+            let Some(raw_text) = extract_event_text(&payload) else {
                 continue;
             };
             let trust = match role {
+                TurnRole::User if is_harness_injected(&payload, &raw_text) => {
+                    TurnTrust::HarnessInjected
+                }
                 TurnRole::User => TurnTrust::User,
                 TurnRole::Assistant => TurnTrust::Model,
-                TurnRole::Tool => {
-                    if !spec.include_tool_output {
-                        *tool_skipped += 1;
-                        continue;
-                    }
-                    TurnTrust::UntrustedToolOutput
-                }
-                TurnRole::System => continue,
+                TurnRole::Tool | TurnRole::System => TurnTrust::UntrustedToolOutput,
             };
-            let Some(text) = extract_event_text(&payload) else {
-                continue;
-            };
-            let mut text = redact_opt(spec, &text);
+            let mut text = redact_opt(spec, &raw_text);
             if text.trim().is_empty() {
                 continue;
             }
-            let mut truncated = false;
+            let mut truncation = None;
             if text.len() > MAX_TURN_BYTES {
                 let original = text.len();
                 truncate_utf8(&mut text, MAX_TURN_BYTES);
-                truncated = true;
-                elided.push(Elision {
-                    kind: ElisionKind::Turns,
-                    reason: "turn truncated to max bytes".into(),
-                    dropped: None,
-                    range: None,
-                    event_id: Some(eid.clone()),
+                truncation = Some(Elision {
+                    event_id: Some(ev.id.clone()),
                     truncated_bytes: Some(original),
+                    ..Elision::new(ElisionKind::Turns, "turn truncated to max bytes")
                 });
             }
-            turns.push(PackTurn {
-                role,
-                text,
-                at: occurred,
-                source_event_id: Some(eid),
-                trust,
-                truncated: truncated.then_some(true),
+            out.push(Candidate {
+                turn: PackTurn {
+                    role,
+                    text,
+                    at: pack_time(ev.occurred_at),
+                    source_event_id: Some(ev.id),
+                    trust,
+                    truncated: truncation.is_some().then_some(true),
+                },
+                truncation,
             });
         }
-        Ok(())
+        Ok(out)
     }
 
     fn build_working_state(
@@ -414,19 +398,17 @@ impl Vault {
         )> = std::collections::HashSet::new();
 
         for s in sessions {
-            if spec.include_file_effects {
-                // Read canonical events for this session, not the global derived
-                // `file_effects` table: a pack's working state is then fresh
-                // without a full derived rebuild (which scans every event).
-                for (event_id, path, effect) in self.file_effects_for_session(&s.id, MAX_FILES)? {
-                    let path = redact_opt(spec, &path);
-                    if seen_files.insert((path.clone(), effect.clone())) {
-                        files.push(FileEffect {
-                            path,
-                            effect,
-                            event_id,
-                        });
-                    }
+            // Read canonical events for this session, not the global derived
+            // `file_effects` table: a pack's working state is then fresh
+            // without a full derived rebuild (which scans every event).
+            for (event_id, path, effect) in self.file_effects_for_session(&s.id, MAX_FILES)? {
+                let path = redact_opt(spec, &path);
+                if seen_files.insert((path.clone(), effect.clone())) {
+                    files.push(FileEffect {
+                        path,
+                        effect,
+                        event_id,
+                    });
                 }
             }
 
@@ -467,6 +449,11 @@ impl Vault {
                 })?;
                 for row in rows {
                     let (remote, branch, commit) = row?;
+                    // A row with no remote, branch or commit says nothing; it
+                    // would only spend budget as `{}`.
+                    if remote.is_none() && branch.is_none() && commit.is_none() {
+                        continue;
+                    }
                     let remote = remote.map(|x| redact_opt(spec, &x));
                     if seen_repos.insert((remote.clone(), branch.clone(), commit.clone())) {
                         repos.push(RepoRef {
@@ -517,24 +504,162 @@ impl Vault {
     }
 }
 
+impl Draft<'_> {
+    /// Smallest `k` in `0..=max_k` whose pack fits `limit`, or `max_k` when
+    /// none does. `trim_with(k)` is the trim with `k` turns dropped by the
+    /// pass being fitted.
+    ///
+    /// The size falls strictly as `k` grows from 1 (each turn is far larger
+    /// than the digits its elision record gains), so a binary search over
+    /// `1..=max_k` is exact. `k = 0` is tested on its own: it carries no
+    /// elision record and can be smaller than `k = 1`.
+    fn fewest_drops(
+        &self,
+        limit: usize,
+        max_k: usize,
+        trim_with: impl Fn(usize) -> Trim,
+    ) -> Result<usize, StoreError> {
+        if max_k == 0 || self.size(trim_with(0))? <= limit {
+            return Ok(0);
+        }
+        let (mut lo, mut hi) = (1, max_k);
+        if self.size(trim_with(hi))? > limit {
+            return Ok(hi);
+        }
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.size(trim_with(mid))? <= limit {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        Ok(lo)
+    }
+
+    /// Exact size in bytes of the sealed pack for `trim`.
+    fn size(&self, trim: Trim) -> Result<usize, StoreError> {
+        serialized_len(&self.assemble(trim)?)
+    }
+
+    /// The unsealed pack for `trim`, with an exact `token_estimate`.
+    fn assemble(&self, trim: Trim) -> Result<ContextPack, StoreError> {
+        let first_kept = trim.soft_drop + trim.hard_drop;
+        let kept = &self.candidates[first_kept..];
+
+        let mut elided = self.policy.clone();
+        elided.extend(kept.iter().filter_map(|c| c.truncation.clone()));
+        if trim.soft_drop > 0 {
+            elided.push(Elision {
+                dropped: Some(trim.soft_drop),
+                range: Some([0, trim.soft_drop as i64 - 1]),
+                ..Elision::new(ElisionKind::Turns, "budget: oldest turns dropped")
+            });
+        }
+        if trim.working_dropped {
+            elided.push(Elision::new(
+                ElisionKind::WorkingState,
+                "hard max_pack_bytes: working_state dropped",
+            ));
+        }
+        if trim.hard_drop > 0 {
+            elided.push(Elision {
+                dropped: Some(trim.hard_drop),
+                range: Some([trim.soft_drop as i64, first_kept as i64 - 1]),
+                ..Elision::new(
+                    ElisionKind::Turns,
+                    "hard max_pack_bytes: oldest turns dropped",
+                )
+            });
+        }
+
+        let mut pack = ContextPack::new_empty(self.generated_at.clone());
+        pack.logical_session_id = self.spec.logical_session_id.clone();
+        pack.redaction = RedactionInfo {
+            applied: self.spec.redaction.applied(),
+            policy: self.spec.redaction.as_policy_str().to_string(),
+        };
+        pack.origin = PackOrigin {
+            segments: self
+                .sessions
+                .iter()
+                .map(|s| OriginSegment {
+                    harness: s.provider.clone(),
+                    native_session_id: s.native_session_id.clone(),
+                    vault_session_id: s.id.clone(),
+                    logical_session_id: logical_from_metadata(&s.metadata_json),
+                    first_at: pack_time(s.started_at.clone()),
+                    last_at: pack_time(s.ended_at.clone()),
+                    genesis_raw_record_id: s.raw_record_id.clone(),
+                })
+                .collect(),
+        };
+        pack.turns = kept.iter().map(|c| c.turn.clone()).collect();
+        pack.working_state = if trim.working_dropped {
+            None
+        } else {
+            self.working.clone()
+        };
+        pack.budget.elided = elided;
+        // `pack_id` and `integrity.hex` have fixed widths, so placeholders
+        // measure the sealed size exactly; `seal` overwrites them.
+        pack.pack_id = format!("cp_{}", "0".repeat(32));
+        pack.integrity.hex = "0".repeat(64);
+        set_exact_token_estimate(&mut pack)?;
+        Ok(pack)
+    }
+}
+
+fn origin_unresolved(selector: String) -> Elision {
+    Elision {
+        dropped: Some(1),
+        reason: format!("origin selector {selector} matched no ingested session"),
+        selector: Some(selector),
+        ..Elision::new(ElisionKind::Origin, "")
+    }
+}
+
+/// `token_estimate = ceil(len / 4)`, where `len` includes the estimate's own
+/// digits. Converges in at most two steps: the estimate only grows, and one
+/// more digit adds one byte.
+fn set_exact_token_estimate(pack: &mut ContextPack) -> Result<(), StoreError> {
+    pack.budget.token_estimate = 0;
+    for _ in 0..4 {
+        let est = serialized_len(pack)?.div_ceil(4);
+        if est == pack.budget.token_estimate {
+            return Ok(());
+        }
+        pack.budget.token_estimate = est;
+    }
+    Ok(())
+}
+
+/// Timestamps as the schema promises them (RFC 3339). Native stores differ:
+/// dsh records epoch milliseconds. RFC 3339 passes through unchanged; an
+/// all-digit value is epoch seconds (10 digits or fewer) or milliseconds;
+/// anything else is left out rather than guessed.
+fn pack_time(at: Option<String>) -> Option<String> {
+    let at = at?;
+    if at.contains('T') && chrono::DateTime::parse_from_rfc3339(&at).is_ok() {
+        return Some(at);
+    }
+    if at.is_empty() || at.len() > 16 || !at.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i64 = at.parse().ok()?;
+    let ms = if at.len() <= 10 {
+        n.checked_mul(1000)?
+    } else {
+        n
+    };
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
 fn serialized_len(pack: &ContextPack) -> Result<usize, StoreError> {
     serde_json::to_vec(pack)
         .map(|b| b.len())
         .map_err(|e| StoreError::Invalid(format!("context pack serialize: {e}")))
-}
-
-/// Size of the pack as it will actually ship (sealed). Used for the hard cap so
-/// `pack_id`/`integrity` bytes are accounted for.
-fn sealed_len(pack: &ContextPack) -> Result<usize, StoreError> {
-    let mut sealed = pack.clone();
-    sealed
-        .seal()
-        .map_err(|e| StoreError::Invalid(format!("context pack seal: {e}")))?;
-    serialized_len(&sealed)
-}
-
-fn turn_size(turn: &PackTurn) -> usize {
-    serde_json::to_vec(turn).map(|b| b.len()).unwrap_or(0) + 1
 }
 
 fn truncate_utf8(s: &mut String, max: usize) {
@@ -575,4 +700,30 @@ fn session_cwd(metadata_json: &str) -> Option<String> {
         .and_then(|x| x.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pack_time;
+
+    #[test]
+    fn pack_times_are_rfc3339_or_absent() {
+        let t = |s: &str| pack_time(Some(s.to_string()));
+        assert_eq!(
+            t("2026-07-01T12:00:00.000Z").as_deref(),
+            Some("2026-07-01T12:00:00.000Z")
+        );
+        assert_eq!(
+            t("2026-07-01T14:00:00+02:00").as_deref(),
+            Some("2026-07-01T14:00:00+02:00")
+        );
+        assert_eq!(
+            t("1710000000000").as_deref(),
+            Some("2024-03-09T16:00:00.000Z")
+        );
+        assert_eq!(t("1710000000").as_deref(), Some("2024-03-09T16:00:00.000Z"));
+        assert_eq!(t("yesterday"), None);
+        assert_eq!(t(""), None);
+        assert_eq!(pack_time(None), None);
+    }
 }
