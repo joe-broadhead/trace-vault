@@ -39,9 +39,9 @@ updates:
     ignore:
       - dependency-name: dtolnay/rust-toolchain
 
-  # `docs/requirements.txt` pins the MkDocs toolchain exactly, so the docs
-  # build is reproducible -- which also means it only moves when something
-  # bumps it.
+  # `docs/requirements.txt` sets minimum versions for the MkDocs toolchain.
+  # CI installs the newest release that satisfies them; these PRs raise the
+  # floors so a local `make docs` cannot fall behind what CI builds with.
   - package-ecosystem: pip
     directory: /docs
     schedule:
