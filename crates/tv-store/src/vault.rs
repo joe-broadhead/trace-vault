@@ -1185,29 +1185,16 @@ impl Vault {
             && !cursor_after.position.starts_with("done:");
         if advanced {
             let gen = cursor_after.generation.max(1);
-            let has: i64 = self
+            let present: i64 = self
                 .conn
                 .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='source_observation_manifests'",
-                    [],
+                    "SELECT COUNT(*) FROM source_observation_manifests
+                     WHERE source_id=?1 AND generation=?2",
+                    params![source_id, gen as i64],
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
-            let missing = if has == 0 {
-                true
-            } else {
-                let n: i64 = self
-                    .conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM source_observation_manifests
-                         WHERE source_id=?1 AND generation=?2",
-                        params![source_id, gen as i64],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                n == 0
-            };
-            if missing {
+            if present == 0 {
                 let raw_count: i64 = self
                     .conn
                     .query_row(
@@ -1244,7 +1231,7 @@ impl Vault {
     }
 
     /// Persist a source-observation manifest for restore-grade accounting.
-    /// Soft-creates the table so older vaults upgrade without a schema bump.
+    /// The table comes from the v4 migration.
     pub fn record_source_observation_manifest(
         &self,
         source_id: &str,
@@ -1252,19 +1239,6 @@ impl Vault {
         kind: &str,
         manifest: &serde_json::Value,
     ) -> Result<(), StoreError> {
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS source_observation_manifests (
-                id TEXT PRIMARY KEY NOT NULL,
-                source_id TEXT NOT NULL,
-                generation INTEGER NOT NULL,
-                kind TEXT NOT NULL,
-                manifest_json TEXT NOT NULL,
-                content_hash_hex TEXT NOT NULL,
-                observed_at TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_src_obs_manifest
-               ON source_observation_manifests(source_id, generation);",
-        )?;
         let body = manifest.to_string();
         let hash = ContentHash::sha256_bytes(body.as_bytes());
         // Stable id per (source_id, generation) so re-ingest *replaces* the prior
