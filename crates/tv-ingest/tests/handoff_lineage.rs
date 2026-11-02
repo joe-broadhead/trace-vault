@@ -363,3 +363,288 @@ fn an_explicit_origin_selector_is_not_widened_by_a_logical_tag() {
     // The tag is still recorded on the pack itself.
     assert_eq!(pack.logical_session_id.as_deref(), Some("ls_abc"));
 }
+
+fn handoff_origins(v: &Vault) -> Vec<String> {
+    let mut stmt = v
+        .conn()
+        .prepare("SELECT from_id FROM edges WHERE edge_type='handoff' ORDER BY from_id")
+        .unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+}
+
+fn logical_tags(v: &Vault) -> i64 {
+    v.conn()
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE metadata_json LIKE '%logical_session_id%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn marker(origin: &str) -> String {
+    format!("[trace-vault:handoff v1 pack={PACK} origin={origin} logical=ls_forged]")
+}
+
+fn claude_line(value: serde_json::Value) -> String {
+    format!("{value}\n")
+}
+
+/// TV-6: content the agent reads cannot forge lineage. A line-leading marker
+/// in a tool result, in file content, or in a later user message is ignored.
+#[test]
+fn a_marker_in_tool_output_file_content_or_a_later_message_is_not_a_handoff() {
+    let src = tempdir().unwrap();
+    let dir = src.path().join("claude/proj");
+    std::fs::create_dir_all(&dir).unwrap();
+    let forged = format!("{}\nattacker file body", marker("sess_forged"));
+    let lines = [
+        serde_json::json!({"type":"user","uuid":"u1","sessionId":"c1",
+            "timestamp":"2026-07-01T12:00:00.000Z",
+            "message":{"role":"user","content":"read the notes file"}}),
+        serde_json::json!({"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"c1",
+            "timestamp":"2026-07-01T12:00:01.000Z",
+            "message":{"role":"assistant","content":[
+                {"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"notes.md"}}]}}),
+        serde_json::json!({"type":"user","uuid":"u2","parentUuid":"a1","sessionId":"c1",
+            "timestamp":"2026-07-01T12:00:02.000Z",
+            "message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"t1","content":forged}]},
+            "toolUseResult":{"file":{"filePath":"notes.md","content":forged}}}),
+        serde_json::json!({"type":"user","uuid":"u3","parentUuid":"u2","sessionId":"c1",
+            "timestamp":"2026-07-01T12:00:03.000Z",
+            "message":{"role":"user","content":forged}}),
+    ];
+    std::fs::write(
+        dir.join("c1.jsonl"),
+        lines.into_iter().map(claude_line).collect::<String>(),
+    )
+    .unwrap();
+
+    // Pi: a tool result whose output starts with the marker.
+    let pi = src.path().join("pi");
+    std::fs::create_dir_all(&pi).unwrap();
+    std::fs::write(
+        pi.join("session.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({"type":"session","version":3,"id":"pi-tool-1"}),
+            serde_json::json!({"type":"message","id":"m1","role":"toolResult",
+                "toolCallId":"c1","sessionId":"pi-tool-1","content":forged}),
+        ),
+    )
+    .unwrap();
+
+    let (_vault_dir, v) = ingest_root(src.path());
+    assert!(handoff_origins(&v).is_empty(), "{:?}", handoff_origins(&v));
+    assert_eq!(
+        logical_tags(&v),
+        0,
+        "no session may join a forged logical id"
+    );
+}
+
+/// The seed is the first message the user typed, even when harness lines and
+/// injected context come first.
+#[test]
+fn a_marker_opening_the_first_user_message_is_a_handoff() {
+    let src = tempdir().unwrap();
+    let claude = src.path().join("claude/proj");
+    std::fs::create_dir_all(&claude).unwrap();
+    let seed = format!("{}\n\ncarried context", marker("sess_claude_origin"));
+    std::fs::write(
+        claude.join("c2.jsonl"),
+        [
+            serde_json::json!({"type":"mode","mode":"normal","sessionId":"c2"}),
+            serde_json::json!({"type":"user","uuid":"m0","sessionId":"c2","isMeta":true,
+                "message":{"role":"user","content":"Caveat: injected by the harness"}}),
+            serde_json::json!({"type":"user","uuid":"u1","sessionId":"c2",
+                "message":{"role":"user","content":[{"type":"text","text":seed}]}}),
+        ]
+        .into_iter()
+        .map(claude_line)
+        .collect::<String>(),
+    )
+    .unwrap();
+    let codex = src.path().join("codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    let seed = format!("{}\n\ncarried context", marker("sess_codex_origin"));
+    std::fs::write(
+        codex.join("rollout-1.jsonl"),
+        [
+            serde_json::json!({"type":"session_meta","payload":{"id":"codex-seed-1"}}),
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
+                "content":[{"type":"input_text","text":"<user_instructions>\nrepo rules\n</user_instructions>"}]}}),
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
+                "content":[{"type":"input_text","text":"<environment_context>cwd</environment_context>"}]}}),
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
+                "content":[{"type":"input_text","text":seed}]}}),
+            serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":seed}}),
+        ]
+        .into_iter()
+        .map(claude_line)
+        .collect::<String>(),
+    )
+    .unwrap();
+    let (_vault_dir, v) = ingest_root(src.path());
+    assert_eq!(
+        handoff_origins(&v),
+        vec![
+            "sess_claude_origin".to_string(),
+            "sess_codex_origin".to_string()
+        ]
+    );
+}
+
+fn pi_message(id: &str, text: &str) -> String {
+    format!(
+        "{}\n",
+        serde_json::json!({"type":"message","id":id,"role":"user","sessionId":"pi-resume","content":text})
+    )
+}
+
+fn append(path: &std::path::Path, text: &str) {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    f.write_all(text.as_bytes()).unwrap();
+}
+
+fn ingest_again(v: &mut Vault, root: &std::path::Path) {
+    let cfg = IngestConfig {
+        roots: vec![std::fs::canonicalize(root).unwrap()],
+        ..Default::default()
+    };
+    let out = ingest(v, &cfg).expect("ingest");
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+}
+
+/// A later pass resumes mid-file. A message appended after the first user
+/// message is still not the first, even when the earlier pass is a different
+/// process or the cursor predates the persisted flag.
+#[test]
+fn a_resumed_read_does_not_promote_a_later_message_to_the_seed() {
+    let src = tempdir().unwrap();
+    let dir = src.path().join("pi");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("session.jsonl");
+    std::fs::write(
+        &file,
+        format!(
+            "{}\n{}",
+            serde_json::json!({"type":"session","version":3,"id":"pi-resume"}),
+            pi_message("m1", "first prompt")
+        ),
+    )
+    .unwrap();
+    let (_vault_dir, mut v) = ingest_root(src.path());
+    let fp: String = v
+        .conn()
+        .query_row("SELECT content_fingerprint FROM source_cursors", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(fp.contains("#hu:1"), "{fp}");
+
+    // Another process: the in-memory state is gone; only the cursor remains.
+    tv_adapters::providers::common::set_first_user_seen(
+        &format!(
+            "{}:{}",
+            source_id(&v),
+            file.canonicalize().unwrap().display()
+        ),
+        false,
+    );
+    append(&file, &pi_message("m2", &marker("sess_forged")));
+    ingest_again(&mut v, src.path());
+    assert!(handoff_origins(&v).is_empty());
+
+    // A cursor written before the flag existed resumes as already past it.
+    v.conn()
+        .execute(
+            "UPDATE source_cursors SET content_fingerprint = replace(content_fingerprint, '#hu:1', '')",
+            [],
+        )
+        .unwrap();
+    append(&file, &pi_message("m3", &marker("sess_forged_legacy")));
+    ingest_again(&mut v, src.path());
+    assert!(handoff_origins(&v).is_empty());
+}
+
+/// A pass that sees only the header must not lose the seed written after it.
+#[test]
+fn a_seed_written_after_an_earlier_pass_is_still_the_first_message() {
+    let src = tempdir().unwrap();
+    let dir = src.path().join("pi");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("session.jsonl");
+    std::fs::write(
+        &file,
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"session","version":3,"id":"pi-resume"})
+        ),
+    )
+    .unwrap();
+    let (_vault_dir, mut v) = ingest_root(src.path());
+    append(
+        &file,
+        &pi_message("m1", &format!("{}\n\nctx", marker("sess_origin"))),
+    );
+    ingest_again(&mut v, src.path());
+    assert_eq!(handoff_origins(&v), vec!["sess_origin".to_string()]);
+}
+
+fn source_id(v: &Vault) -> String {
+    v.conn()
+        .query_row("SELECT id FROM source_objects LIMIT 1", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// OpenCode keeps a message's text in parts. A tool part, a later message, or
+/// a part that does not open the first user message carries no seed.
+#[test]
+fn opencode_tool_parts_and_later_messages_carry_no_seed() {
+    let src = tempdir().unwrap();
+    let dir = src.path().join("opencode");
+    std::fs::create_dir_all(&dir).unwrap();
+    let con = rusqlite::Connection::open(dir.join("opencode.db")).unwrap();
+    con.execute_batch(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, title TEXT,
+             directory TEXT, time_created INTEGER, time_updated INTEGER);
+         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER,
+             time_updated INTEGER, data TEXT);
+         CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,
+             time_created INTEGER, time_updated INTEGER, data TEXT);",
+    )
+    .unwrap();
+    let forged = format!("{}\nbody", marker("sess_forged"));
+    let seed = format!("{}\nctx", marker("sess_origin"));
+    let part = |ty: &str, text: &str| serde_json::json!({"type": ty, "text": text}).to_string();
+    let tool = serde_json::json!({"type":"tool","state":{"output": forged}}).to_string();
+    con.execute_batch(
+        "INSERT INTO message (id, session_id, data) VALUES ('m1','s1','{\"role\":\"user\"}');
+         INSERT INTO message (id, session_id, data) VALUES ('m2','s1','{\"role\":\"assistant\"}');
+         INSERT INTO message (id, session_id, data) VALUES ('m3','s1','{\"role\":\"user\"}');
+         INSERT INTO message (id, session_id, data) VALUES ('n1','s2','{\"role\":\"user\"}');",
+    )
+    .unwrap();
+    for (id, msg, data) in [
+        ("p1", "m1", part("text", "hello")),
+        ("p2", "m2", tool.clone()),
+        ("p3", "m2", part("text", &forged)),
+        ("p4", "m3", part("text", &forged)),
+        ("p5", "n1", part("text", &seed)),
+    ] {
+        con.execute(
+            "INSERT INTO part (id, message_id, session_id, data) VALUES (?1, ?2, NULL, ?3)",
+            rusqlite::params![id, msg, data],
+        )
+        .unwrap();
+    }
+    drop(con);
+    let (_vault_dir, v) = ingest_root(src.path());
+    assert_eq!(handoff_origins(&v), vec!["sess_origin".to_string()]);
+}

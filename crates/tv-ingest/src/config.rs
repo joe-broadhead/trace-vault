@@ -764,6 +764,9 @@ pub struct IngestConfig {
     pub batch_size: usize,
     pub inline_threshold: usize,
     pub fail_fast: bool,
+    /// Longest JSONL line read into memory. A longer line is quarantined as a
+    /// hash stub and the cursor moves past it. Zero, the default, uses each
+    /// adapter's declared `max_record_bytes` (16 MiB, or 32 MiB for Codex).
     pub max_record_bytes: usize,
     /// Reset source cursors to start. Also lifts active tombstones for re-observed
     /// raw ids (explicit privacy override — JOE-1422).
@@ -794,7 +797,7 @@ impl Default for IngestConfig {
             batch_size: 64,
             inline_threshold: 64 * 1024,
             fail_fast: false,
-            max_record_bytes: 16 * 1024 * 1024,
+            max_record_bytes: 0,
             force_rescan: false,
             exclude_providers: vec![],
             exclude_path_substrings: vec![],

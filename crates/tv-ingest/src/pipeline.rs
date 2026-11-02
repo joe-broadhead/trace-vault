@@ -1,11 +1,12 @@
 use crate::config::IngestConfig;
 use crate::discover::discover_sources;
-use crate::jsonl::{file_fingerprint, JsonlReader};
+use crate::jsonl::{file_fingerprint, JsonlItem, JsonlReader};
 use crate::sqlite_snap::{
     cleanup_snapshot, compose_content_fingerprint, compose_fp_full, extract_tag,
     hwm_sample_mutated, scavenge_stale_snapshots, snapshot_sqlite, split_content_fingerprint,
     sqlite_hwm_content_parts, sqlite_observation_manifest, sqlite_store_fingerprint,
 };
+use tv_adapters::providers::common::{first_user_seen, set_first_user_seen};
 use tv_adapters::{registry, AdapterContext, JsonlLine};
 use tv_domain::raw::ParseState;
 use tv_domain::source::{DiscoveryDecision, IngestStats, RunState, SourceCursor, SourceKind};
@@ -161,6 +162,68 @@ fn file_identity(file_part: &str) -> &str {
         .unwrap_or(file_part)
 }
 
+/// Replace (or append) the `#tag:value` segment of a stored fingerprint.
+fn set_tag(fp: &str, tag: &str, value: &str) -> String {
+    let needle = format!("#{tag}:");
+    let mut out = match fp.split_once(&needle) {
+        Some((head, rest)) => {
+            let tail = rest.find('#').map(|i| &rest[i..]).unwrap_or("");
+            format!("{head}{tail}")
+        }
+        None => fp.to_string(),
+    };
+    out.push_str(&needle);
+    out.push_str(value);
+    out
+}
+
+/// `1` once the source's first user-authored message was read. Persisted as
+/// `#hu:` so a resumed read cannot treat a later message as the first.
+fn first_user_flag(source_key: &str) -> &'static str {
+    if first_user_seen(source_key) {
+        "1"
+    } else {
+        "0"
+    }
+}
+
+/// Longest JSONL line read into memory for this adapter.
+fn record_limit(cfg: &IngestConfig, adapter: &dyn tv_adapters::sdk::Adapter) -> usize {
+    match cfg.max_record_bytes {
+        0 => usize::try_from(adapter.capabilities().max_record_bytes).unwrap_or(usize::MAX),
+        n => n,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_OPEN: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn open_reader(
+    path: &std::path::Path,
+    cursor: &SourceCursor,
+    max_record_bytes: usize,
+) -> Result<JsonlReader, crate::jsonl::JsonlError> {
+    #[cfg(test)]
+    if FAIL_OPEN.with(|slot| slot.borrow().as_deref() == Some(path)) {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotFound).into());
+    }
+    JsonlReader::open(path, cursor, max_record_bytes)
+}
+
+/// A `v3:{pos}:…` prefix digest is valid only for the position it covers.
+fn boundary_covers(cb: &str, pos: u64) -> bool {
+    if pos == 0 {
+        return cb.is_empty();
+    }
+    cb.strip_prefix("v3:")
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|p| p.parse::<u64>().ok())
+        == Some(pos)
+}
+
 pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, String> {
     // Stable install UUID (independent of root set / order).
     let install_uuid = vault.ensure_install_uuid().map_err(|e| e.to_string())?;
@@ -238,6 +301,50 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             }
         };
 
+        // Always load last *committed* cursor from the vault. Never advance past
+        // a failed batch (silent-loss fix).
+        let mut cursor = if cfg.force_rescan {
+            SourceCursor::start()
+        } else {
+            match vault.get_cursor(&src.id) {
+                Ok(cursor) => cursor,
+                Err(e) => {
+                    errors.push(format!("cursor {}: {e}", src.path.display()));
+                    sources_failed += 1;
+                    if cfg.fail_fast {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        };
+
+        // A JSONL source whose file identity is unchanged since a clean pass
+        // has nothing new. Skip it before decoding or hashing anything, as the
+        // SQLite settled skip below does. A kill mid-source never writes `#sq:1`.
+        if src.kind == SourceKind::JsonlFile && !cfg.force_rescan {
+            let prev = cursor.content_fingerprint.as_deref().unwrap_or("");
+            let (prev_file, _) = split_content_fingerprint(prev);
+            let settled = extract_tag(prev, "sq").as_deref() == Some("1")
+                && !prev_file.is_empty()
+                && file_fingerprint(&src.path).is_ok_and(|fp| fp == prev_file);
+            if settled {
+                // `upsert_source` above reset these from discovery defaults.
+                src.generation = cursor.generation.max(1);
+                let ctx = AdapterContext {
+                    installation_id: report.installation.id.clone(),
+                    source: src.clone(),
+                    ingest_run_id: run_id.clone(),
+                    parser_version: adapter.parser_version().to_string(),
+                    read_path: src.path.clone(),
+                };
+                src.schema_fingerprint = adapter.schema_fingerprint(&ctx).ok();
+                let _ = vault.upsert_source(&src);
+                sources_processed += 1;
+                continue;
+            }
+        }
+
         // dsh logs are concatenated zstd frames. Decode complete frames once and
         // read that plaintext so cursors stay byte offsets into JSONL.
         let zstd_snap =
@@ -262,14 +369,6 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             .as_ref()
             .map(|snap| snap.path().to_path_buf())
             .unwrap_or_else(|| src.path.clone());
-
-        // Always load last *committed* cursor from the vault. Never advance past
-        // a failed batch (silent-loss fix).
-        let mut cursor = if cfg.force_rescan {
-            SourceCursor::start()
-        } else {
-            vault.get_cursor(&src.id).map_err(|e| e.to_string())?
-        };
 
         // Capture prior session tag BEFORE rebuilding fingerprint (audit re-P1-2).
         let prior_sess = cursor
@@ -466,15 +565,20 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             // When the file is byte-identical and this source was not reset, the
             // stored digest is still valid — reuse it. Recomputing re-reads the
             // entire consumed prefix on every pass (seconds on large files).
-            let cb = if !source_reset && jsonl_fp_unchanged {
-                extract_tag(&prev_fp_full, "cb").unwrap_or_else(|| {
-                    crate::jsonl::cursor_boundary_digest(&jsonl_path, pos).unwrap_or_default()
-                })
-            } else {
-                crate::jsonl::cursor_boundary_digest(&jsonl_path, pos).unwrap_or_default()
+            let cb = match extract_tag(&prev_fp_full, "cb") {
+                Some(cb) if !source_reset && jsonl_fp_unchanged && boundary_covers(&cb, pos) => cb,
+                _ => crate::jsonl::cursor_boundary_digest(&jsonl_path, pos).unwrap_or_default(),
             };
             let sess = prior_sess.clone().unwrap_or_default();
-            cursor.content_fingerprint = Some(compose_fp_full(file_fp, "", &cb, &sess));
+            // A handoff marker counts only on the first user-authored message in
+            // the source. A read from byte 0 starts fresh. A resumed read keeps
+            // the persisted flag; a cursor written before the flag existed is
+            // treated as past it, so a later message cannot become a seed.
+            let sk = format!("{}:{}", src.id, src.path.display());
+            let seen = pos > 0 && extract_tag(&prev_fp_full, "hu").as_deref() != Some("0");
+            set_first_user_seen(&sk, seen);
+            let fp = compose_fp_full(file_fp, "", &cb, &sess);
+            cursor.content_fingerprint = Some(set_tag(&fp, "hu", first_user_flag(&sk)));
         }
 
         let read_path = snap_path.as_ref().unwrap_or(&jsonl_path);
@@ -508,18 +612,54 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         let mut source_error = false;
         match src.kind {
             SourceKind::JsonlFile => {
+                let sk = format!("{}:{}", src.id, src.path.display());
+                let max_record_bytes = record_limit(cfg, adapter);
                 // Re-open reader from committed cursor on every successful batch.
                 // On failure: stop this source (do not skip ahead).
                 loop {
-                    let mut reader = JsonlReader::open(read_path, &cursor, cfg.max_record_bytes)
-                        .map_err(|e| e.to_string())?;
+                    let mut reader = match open_reader(read_path, &cursor, max_record_bytes) {
+                        Ok(reader) => reader,
+                        Err(e) => {
+                            errors.push(format!("open {}: {e}", src.path.display()));
+                            source_error = true;
+                            break;
+                        }
+                    };
                     let mut records = Vec::new();
                     let mut emissions = Vec::new();
                     let before = cursor.clone();
                     let mut proposed = before.clone();
                     for _ in 0..cfg.batch_size {
-                        match reader.next_record() {
-                            Ok(Some(rec)) => {
+                        match reader.next_item() {
+                            Ok(Some(JsonlItem::Oversized(big))) => {
+                                // Keep the range accounted for without the bytes:
+                                // a quarantined stub carrying the line's hash.
+                                let len = big.byte_end - big.byte_start;
+                                let stub = serde_json::to_vec(&serde_json::json!({
+                                    "oversized_record": {
+                                        "bytes": len,
+                                        "sha256": big.sha256,
+                                        "max_record_bytes": max_record_bytes,
+                                    }
+                                }))
+                                .unwrap_or_default();
+                                let line = JsonlLine {
+                                    byte_start: big.byte_start,
+                                    byte_end: big.byte_end,
+                                    content_hash: tv_domain::hash::ContentHash::sha256_bytes(&stub),
+                                    line_bytes: stub,
+                                };
+                                records.push(tv_adapters::quarantine_record(
+                                    &ctx,
+                                    &line,
+                                    format!(
+                                        "record of {len} bytes exceeds max_record_bytes \
+                                         {max_record_bytes}; stored as a hash stub"
+                                    ),
+                                ));
+                                proposed.position = reader.position().to_string();
+                            }
+                            Ok(Some(JsonlItem::Record(rec))) => {
                                 let line = JsonlLine {
                                     byte_start: rec.byte_start,
                                     byte_end: rec.byte_end,
@@ -553,6 +693,10 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                     }
                     if records.is_empty() {
                         break;
+                    }
+                    if let Some(fp) = proposed.content_fingerprint.as_deref() {
+                        proposed.content_fingerprint =
+                            Some(set_tag(fp, "hu", first_user_flag(&sk)));
                     }
                     match vault.commit_batch_with_opts(
                         &run_id,
@@ -670,6 +814,10 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
 
         // Persist fingerprint / session context from the exact snapshot (or JSONL path)
         // that was ingested — never re-sample the live SQLite path (audit re-P0-1).
+        // The JSONL prefix digest is computed at most once here and reused by the
+        // manifest. With no batch committed the position did not move, so the
+        // digest composed before the read loop still covers it.
+        let mut jsonl_boundary: Option<String> = None;
         if !source_error {
             let file_fp = cursor
                 .content_fingerprint
@@ -686,7 +834,18 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 };
                 let cb = if matches!(src.kind, SourceKind::JsonlFile) {
                     let pos: u64 = cursor.position.parse().unwrap_or(0);
-                    crate::jsonl::cursor_boundary_digest(&jsonl_path, pos).unwrap_or_default()
+                    let composed = cursor
+                        .content_fingerprint
+                        .as_deref()
+                        .and_then(|fp| extract_tag(fp, "cb"))
+                        .filter(|cb| batch_index == 0 && boundary_covers(cb, pos));
+                    let cb = match composed {
+                        Some(cb) => Some(cb),
+                        None if pos == 0 => Some(String::new()),
+                        None => crate::jsonl::cursor_boundary_digest(&jsonl_path, pos).ok(),
+                    };
+                    jsonl_boundary = cb.clone();
+                    cb.unwrap_or_default()
                 } else {
                     String::new()
                 };
@@ -694,11 +853,13 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 let sess =
                     tv_adapters::providers::common::recall_file_session(&sk).unwrap_or_default();
                 let mut composed = compose_fp_full(&file_fp, &row_parts, &cb, &sess);
+                if matches!(src.kind, SourceKind::JsonlFile) {
+                    let sk = format!("{}:{}", src.id, src.path.display());
+                    composed = set_tag(&composed, "hu", first_user_flag(&sk));
+                }
                 // Settled only after this clean source. The tag is absent when
                 // the process dies inside the read loop.
-                if matches!(src.kind, SourceKind::SqliteDb) {
-                    composed.push_str("#sq:1");
-                }
+                composed.push_str("#sq:1");
                 if cursor.content_fingerprint.as_deref() != Some(composed.as_str()) {
                     let mut after = cursor.clone();
                     after.content_fingerprint = Some(composed);
@@ -782,7 +943,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                     "cursor_byte": pos,
                     "raw_count": raw_count,
                     "file_fp": file_fp_opt,
-                    "boundary": crate::jsonl::cursor_boundary_digest(&jsonl_path, pos).ok(),
+                    "boundary": jsonl_boundary,
                     "coordinates_hash": coords_hash,
                     "coordinates_truncated": coords_truncated,
                     "coordinates": if !coords_truncated && coords.len() <= 2000 {
@@ -957,5 +1118,309 @@ mod tests {
         let forced = ingest_dir(&mut vault, store.path(), true);
         assert!(forced.errors.is_empty(), "{:?}", forced.errors);
         assert!(snapshot_calls() > after_grow, "force_rescan must snapshot");
+    }
+
+    fn pi_store(dir: &std::path::Path) -> std::path::PathBuf {
+        let pi = dir.join("pi");
+        std::fs::create_dir_all(&pi).unwrap();
+        let path = pi.join("session.jsonl");
+        std::fs::write(
+            &path,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"pi-1\"}\n\
+             {\"type\":\"message\",\"id\":\"m1\",\"role\":\"user\",\"sessionId\":\"pi-1\",\"content\":\"hi\"}\n",
+        )
+        .unwrap();
+        path
+    }
+
+    fn append(path: &std::path::Path, text: &str) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// The manifest row is replaced in place; its timestamp shows a write.
+    fn manifest_written_at(vault: &Vault) -> String {
+        vault
+            .conn()
+            .query_row(
+                "SELECT group_concat(observed_at) FROM source_observation_manifests",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// TV-12 M1: an unchanged JSONL history is skipped once a clean pass
+    /// settled it: no prefix digest, no fingerprint commit, no new manifest.
+    #[test]
+    fn unchanged_jsonl_is_settled_and_not_rehashed() {
+        let store = tempfile::tempdir().unwrap();
+        let file = pi_store(store.path());
+        let vault_dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::init(vault_dir.path()).unwrap();
+
+        let first = ingest_dir(&mut vault, store.path(), false);
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert!(first.stats.inserted > 0);
+        let (_, fp) = cursor_fp(&vault);
+        assert!(fp.contains("#sq:1"), "{fp}");
+
+        let digests = crate::jsonl::prefix_digests();
+        let manifests = manifest_written_at(&vault);
+        let again = ingest_dir(&mut vault, store.path(), false);
+        assert!(again.errors.is_empty(), "{:?}", again.errors);
+        assert_eq!(again.stats.inserted, 0);
+        assert_eq!(again.sources_processed, 1);
+        assert_eq!(crate::jsonl::prefix_digests(), digests, "no-op pass hashed");
+        assert_eq!(
+            manifest_written_at(&vault),
+            manifests,
+            "no-op pass wrote a manifest"
+        );
+        assert_eq!(cursor_fp(&vault).1, fp);
+
+        // New data is read and settles again.
+        append(
+            &file,
+            "{\"type\":\"message\",\"id\":\"m2\",\"role\":\"assistant\",\"sessionId\":\"pi-1\",\"content\":\"ok\"}\n",
+        );
+        let grown = ingest_dir(&mut vault, store.path(), false);
+        assert!(grown.stats.inserted > 0);
+        assert!(cursor_fp(&vault).1.contains("#sq:1"));
+
+        // A cursor without the settled tag (a killed pass) is read again.
+        vault
+            .conn()
+            .execute(
+                "UPDATE source_cursors SET content_fingerprint = replace(content_fingerprint, '#sq:1', '')",
+                [],
+            )
+            .unwrap();
+        let manifests = manifest_written_at(&vault);
+        let resumed = ingest_dir(&mut vault, store.path(), false);
+        assert!(resumed.errors.is_empty(), "{:?}", resumed.errors);
+        assert_ne!(
+            manifest_written_at(&vault),
+            manifests,
+            "an unsettled source was skipped"
+        );
+        assert!(cursor_fp(&vault).1.contains("#sq:1"));
+    }
+
+    /// The settled skip keeps the source's generation, so verify still
+    /// reconciles it with the cursor after a rewrite.
+    #[test]
+    fn settled_skip_keeps_a_bumped_generation() {
+        let store = tempfile::tempdir().unwrap();
+        let file = pi_store(store.path());
+        let vault_dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::init(vault_dir.path()).unwrap();
+        ingest_dir(&mut vault, store.path(), false);
+        // A rewrite (not an append) resets to generation 2.
+        std::fs::write(
+            &file,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"pi-2\"}\n",
+        )
+        .unwrap();
+        let rewritten = ingest_dir(&mut vault, store.path(), false);
+        assert!(rewritten.errors.is_empty(), "{:?}", rewritten.errors);
+        let skipped = ingest_dir(&mut vault, store.path(), false);
+        assert_eq!(skipped.stats.inserted, 0);
+        let (cursor_gen, source_gen): (i64, i64) = vault
+            .conn()
+            .query_row(
+                "SELECT c.generation, s.generation FROM source_cursors c
+                 JOIN source_objects s ON s.id = c.source_id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cursor_gen, 2);
+        assert_eq!(source_gen, cursor_gen);
+        let report = vault.verify().unwrap();
+        assert_eq!(report.cursor_generation_mismatches, 0, "{report:?}");
+    }
+
+    /// TV-12 M5: a line over the record limit is quarantined as a hash stub,
+    /// the cursor moves past it, and the next line is ingested.
+    #[test]
+    fn oversized_line_is_quarantined_and_the_source_moves_on() {
+        let store = tempfile::tempdir().unwrap();
+        let file = pi_store(store.path());
+        let big = format!(
+            "{{\"type\":\"message\",\"id\":\"big\",\"role\":\"assistant\",\"content\":\"{}\"}}",
+            "x".repeat(4096)
+        );
+        append(&file, &format!("{big}\n"));
+        append(
+            &file,
+            "{\"type\":\"message\",\"id\":\"after\",\"role\":\"assistant\",\"sessionId\":\"pi-1\",\"content\":\"after\"}\n",
+        );
+        let vault_dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::init(vault_dir.path()).unwrap();
+        let cfg = IngestConfig {
+            roots: vec![store.path().to_path_buf()],
+            max_record_bytes: 1024,
+            ..IngestConfig::default()
+        };
+        let out = ingest(&mut vault, &cfg).unwrap();
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(out.stats.quarantined, 1);
+
+        let (reason, payload): (String, String) = vault
+            .conn()
+            .query_row(
+                "SELECT parse_reason, native_type FROM raw_records WHERE parse_state='quarantined'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(reason.contains("exceeds max_record_bytes"), "{reason}");
+        assert_eq!(payload, "quarantine");
+        let stub: String = vault
+            .conn()
+            .query_row(
+                "SELECT payload_json FROM raw_records WHERE parse_state='quarantined'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !stub.contains(&"x".repeat(64)),
+            "the oversized bytes were stored"
+        );
+
+        let after: i64 = vault
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM raw_records WHERE native_id='after'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(after, 1, "the line after the oversized one was not read");
+        let (position, _) = cursor_fp(&vault);
+        assert_eq!(
+            position,
+            std::fs::metadata(&file).unwrap().len().to_string()
+        );
+        let report = vault.verify().unwrap();
+        assert!(report.ok, "{report:?}");
+    }
+
+    #[test]
+    fn record_limit_defaults_to_the_adapter() {
+        let cfg = IngestConfig::default();
+        let codex = registry::get("codex").unwrap();
+        let pi = registry::get("pi").unwrap();
+        assert_eq!(record_limit(&cfg, codex), 32 * 1024 * 1024);
+        assert_eq!(record_limit(&cfg, pi), 16 * 1024 * 1024);
+        let set = IngestConfig {
+            max_record_bytes: 1024,
+            ..IngestConfig::default()
+        };
+        assert_eq!(record_limit(&set, codex), 1024);
+    }
+
+    fn run_state(vault: &Vault, run_id: &str) -> String {
+        vault
+            .conn()
+            .query_row("SELECT state FROM ingest_runs WHERE id=?1", [run_id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    /// TV-12 M6: a file that cannot be opened is that source's error. The
+    /// other sources are ingested and the run is finished.
+    #[test]
+    fn unopenable_file_is_a_source_error_and_the_run_finishes() {
+        let store = tempfile::tempdir().unwrap();
+        pi_store(store.path());
+        let other = store.path().join("grok/sess-1");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("events.jsonl"),
+            "{\"type\":\"user_message\",\"session_id\":\"g1\",\"text\":\"hi\"}\n",
+        )
+        .unwrap();
+        let vanished = store.path().join("pi/session.jsonl");
+        FAIL_OPEN.with(|slot| *slot.borrow_mut() = Some(vanished.clone()));
+        let vault_dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::init(vault_dir.path()).unwrap();
+        let out = ingest(
+            &mut vault,
+            &IngestConfig {
+                roots: vec![store.path().to_path_buf()],
+                ..IngestConfig::default()
+            },
+        );
+        FAIL_OPEN.with(|slot| *slot.borrow_mut() = None);
+        let out = out.expect("one bad file must not abort the run");
+        assert!(
+            out.errors.iter().any(|e| e.contains("open")),
+            "{:?}",
+            out.errors
+        );
+        assert_eq!(out.sources_processed, 1);
+        assert!(out.stats.inserted > 0, "the readable source was dropped");
+        assert_eq!(run_state(&vault, &out.run_id), "completedwitherrors");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_file_does_not_stop_the_other_sources() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = tempfile::tempdir().unwrap();
+        let file = pi_store(store.path());
+        let other = store.path().join("grok/sess-1");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join("events.jsonl"),
+            "{\"type\":\"user_message\",\"session_id\":\"g1\",\"text\":\"hi\"}\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&file).is_ok() {
+            // Running as root: permissions do not apply.
+            return;
+        }
+        let vault_dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::init(vault_dir.path()).unwrap();
+        let out = ingest_dir(&mut vault, store.path(), false);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!out.errors.is_empty());
+        assert!(out.stats.inserted > 0);
+        assert_eq!(run_state(&vault, &out.run_id), "completedwitherrors");
+    }
+
+    /// An unchanged dsh `.jsonl.zstd` log is not decoded again.
+    #[test]
+    fn unchanged_zstd_log_is_not_decoded_again() {
+        let store = tempfile::tempdir().unwrap();
+        let dir = store.path().join(".dsh/sessions/proj/sess-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut enc = zstd::stream::Encoder::new(Vec::new(), 3).unwrap();
+        enc.include_checksum(true).unwrap();
+        std::io::Write::write_all(
+            &mut enc,
+            b"{\"type\":\"user/message\",\"seq\":1,\"data\":{\"message\":{\"role\":\"user\",\"content\":\"hi\"}}}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("session.jsonl.zstd"), enc.finish().unwrap()).unwrap();
+        let vault_dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::init(vault_dir.path()).unwrap();
+        let first = ingest_dir(&mut vault, store.path(), false);
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert!(first.stats.inserted > 0);
+        let decoded = crate::zstd_jsonl::decodes();
+        let again = ingest_dir(&mut vault, store.path(), false);
+        assert!(again.errors.is_empty(), "{:?}", again.errors);
+        assert_eq!(
+            crate::zstd_jsonl::decodes(),
+            decoded,
+            "unchanged log decoded"
+        );
     }
 }
