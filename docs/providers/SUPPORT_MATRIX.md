@@ -1,9 +1,9 @@
-# Provider support matrix (v1.0.0)
+# Providers
 
-Capability rows are hand-curated from the adapter manifests. **GA** is the frozen
-v1.0.0 class: Pi, Claude Code, Grok, and OpenCode. **Supported** is a production
-contract against a named installed version. It is not that class. Do not advertise
-every provider as GA.
+trace-vault reads eleven agent harnesses. Each has an adapter with its own
+parser version and schema fingerprints; `trace-vault adapters` prints them,
+along with the test-only `reference` adapters. The two classes are defined
+[below](#classes).
 
 | Provider | Adapter | Source kinds | Fingerprints | Parser | Class |
 |----------|---------|--------------|--------------|--------|-------|
@@ -13,30 +13,28 @@ every provider as GA.
 | OpenCode | `opencode` | sqlite_db | opencode-sqlite-v1:* | 0.2.2 | **GA** (parts depth may quarantine unresolved rows; reads v1 tables and the OpenCode 2 `session_v2`/`session_message` tables, which may be the only tables in a harness-relay bot database; `session_v2.parent_id` is the session parent) |
 | Codex | `codex` | jsonl_file | codex-rollout-v1 | 0.2.2 | **Supported** (shallow session model; also pairs `custom_tool_call` and `tool_search_call`; `forked_from_id` stays unlinked) |
 | Hermes | `hermes` | sqlite_db | hermes-state-v1:schema=* | 0.2.2 | **Supported** (sessions/messages only; REAL clocks; FTS never ingested) |
-| OpenClaw | `openclaw` | sqlite_db, jsonl_file | openclaw-sqlite-v1, openclaw-jsonl-v3 | 0.2.1 | **Supported** (fixture contract; no session store was present under `~/.openclaw` on 2026-10-20) |
+| OpenClaw | `openclaw` | sqlite_db, jsonl_file | openclaw-sqlite-v1:schema=*, openclaw-jsonl-v3 | 0.2.1 | **Supported** (fixture contract only: no live OpenClaw store has been checked) |
 | Goose | `goose` | sqlite_db | goose-sessions-v1 | 0.2.2 | **Supported** (sessions/messages only; `toolCall.value.name`; `toolResult.status`; unix-second clocks; recipe JSON is not read; `sub_agent` is not a parent) |
 | Prime | `prime` | jsonl_file | prime-jsonl-v1 | 0.2.1 | **Supported** (`parentId` is an event parent; tool status is `message.details.status`; sessions and sessions-archive only) |
 | Pi Durable | `pi-durable` | sqlite_db | pi-durable-sqlite-v1 | 0.2.2 | **Supported** (numeric conversation ids; root native id is the source file stem; `parent.conversationId` is the branch; `owner` is not a subagent) |
 | dsh | `dsh` | jsonl_file | dsh-session-jsonl-v3 | 0.2.1 | **Supported** (writer format v4; fingerprint name stays `dsh-session-jsonl-v3`; highest generation only; checksummed `.jsonl.zstd` decoded; `.zst` and gzip skipped; header `parentSession` is not `parent_session_id`) |
 
-> StarTrace support was removed after v1.0.0. Historical release/audit docs that
-> mention it, or that still say Experimental for a provider, describe the code
-> as it was then and are not rewritten.
-
-## Class definitions
+## Classes
 
 | Class | Meaning |
 |-------|---------|
-| **GA** | Frozen v1.0.0 class: Pi, Claude Code, Grok, and OpenCode. The 2026-10-15 live dogfood stamps are Pi 1.0.2 print JSON and Grok 1.0.52 headless JSON. Claude Code and OpenCode stay in this class and were not re-qualified on 2026-10-20. Suitable for default examples. A later parser bump does not move this stamp. |
-| **Supported** | Production contract for the named installed version: fixture conformance, a schema check (column and key names only), and the limits in the class column. Not the GA dogfood set. A `--version` line alone is not this check. |
+| **GA** | Fixture conformance, plus an ingest of a live store of the provider when the class was set, plus later schema checks against named versions. Suitable for default examples. Pi, Claude Code, Grok and OpenCode. |
+| **Supported** | Fixture conformance and a schema check (column and key names only) against a named installed version, with the limits in the table. Not checked end to end against a live store. |
 
-The Experimental provider class is retired. Historical v1.0.0 release notes still
-use that word for the freeze as it stood then.
+A schema check reads names, not session content, and is not an end-to-end
+check. The versions checked are on each provider's page and in
+[Harness parity](HARNESS_PARITY.md#schema-checked-versions). `enroll` prints
+each root's class.
 
 ## Conventional discovery roots
 
 `enroll` and `context-pack --refresh` walk these directories, not whole
-provider homes. Each enrolled root is read only by its own provider's adapter.
+provider homes, and read each one only with its own provider's adapter.
 
 | Provider | Typical paths |
 |----------|----------------|
@@ -52,10 +50,9 @@ provider homes. Each enrolled root is read only by its own provider's adapter.
 | Pi Durable | `~/.harness-relay/pi-durable/sessions/*.sqlite`, plus `<assistant_root>/.harness-relay/pi-durable/sessions` when a harness-relay bot profile names that root and the directory exists |
 | dsh | `~/.dsh/sessions/<project>/<session>/session.jsonl` or `session.vN.jsonl`, plain or `.jsonl.zstd`, highest generation only. Also `<home>/sessions` when a bot profile's `[dsh] home` exists and that `sessions` directory exists. |
 
-Earlier releases enrolled the whole `~/.pi`, `~/.claude`, and `~/.codex`.
-`enroll` no longer adds those as tracked roots. A root you passed to `ingest`
-yourself stays tracked for `sync`; `sync --root ~/.claude/projects` and similar
-narrow it.
+Earlier versions enrolled the whole `~/.pi`, `~/.claude` and `~/.codex`.
+Run `enroll --commit` again to enroll the session directories instead. A root
+you passed to `ingest` yourself stays tracked for `sync` as it is.
 
 ## How discovery classifies a file
 
@@ -93,12 +90,9 @@ conformance and tests; their sessions carry provider `reference`.
 
 Fixtures under `fixtures/providers/` are synthetic. Live ingest may contain secrets — never commit real sessions. Hermes FTS tables are never ingested as content.
 
-## Honesty
+## Aliases
 
-A schema check is not live dogfood. Supported providers carry the limits in this
-table. They are not the GA class and must not be described as the v1.0.0 dogfood
-set. The gateway map names the same eleven harness ids, with `claude` as an
-alias of `claude-code`. `generic_cli` is not a provider. The installed
-gateway process is unchanged until that binary is replaced, and it does not
-call trace-vault unless `[context]` is enabled. Named versions and what each
-check saw are in [Harness parity](HARNESS_PARITY.md).
+`claude` is accepted for `claude-code`, and `opencode2` for `opencode`, by
+`enroll --provider` and `context-pack --native-session`. A generic CLI harness
+has no session store of its own and is not a provider; when it launches one of
+the agents above, that agent's provider applies.

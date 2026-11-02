@@ -4,10 +4,13 @@
 - Local single-user CLI on **macOS** and **Linux** (primary).
 - The providers, and how far each one is supported, are listed in
   `docs/providers/SUPPORT_MATRIX.md`. Each provider page lists its limits.
+- What trace-vault does not claim: `docs/concepts/limitations.md`.
+- Troubleshooting: `docs/guides/troubleshooting.md`.
 
 ## Not supported
 - Hosted multi-tenant deployments
-- Windows first-class guarantees (experimental)
+- Windows first-class guarantees (experimental: no scheduled job from
+  `enroll`, no restricted file permissions)
 - Sole-archive use / recovery after deleting native provider stores
 - Invoice-grade usage/cost accounting
 - Guarantees that redaction finds every secret
@@ -21,4 +24,7 @@
    an issue.
 
 ## Compatibility
-Provider support is fingerprint-based. Newer native schemas may report partial/unknown until fixtures are updated.
+Each adapter records the schema fingerprint of every source it reads. A newer
+version of an agent can change its format; records the adapter cannot read are
+quarantined and counted by `verify`, not dropped, until the adapter is
+updated.

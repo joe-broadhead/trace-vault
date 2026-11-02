@@ -7,9 +7,9 @@
 | Fingerprint | `pi-durable-sqlite-v1` |
 | Parser | `0.2.2` |
 | Fixture | `fixtures/providers/pi-durable/hr-fixture.sqlite` |
-| Support state | **Supported** |
+| Class | **Supported** |
 
-This is not the `pi` adapter. `@earendil-works/pi-durable` 1.3.0 writes its own SQLite file. The schema check on 2026-10-20 read column names and id types only. The package still reported 1.3.0 on 2026-10-21. This is not the GA dogfood set.
+This is not the `pi` adapter. `@earendil-works/pi-durable` writes its own SQLite file. Schema-checked against version 1.3.0 (column names and id types).
 
 ## Discovery
 

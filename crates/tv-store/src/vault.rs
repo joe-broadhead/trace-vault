@@ -867,7 +867,7 @@ impl Vault {
         }
 
         // Preload tombstoned raw ids for this batch so emissions cannot resurrect graph.
-        // force_rescan lifts tombstones (JOE-1422 explicit override).
+        // force_rescan lifts tombstones (an explicit privacy override).
         let mut tombstoned_raws: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut lifted = 0usize;

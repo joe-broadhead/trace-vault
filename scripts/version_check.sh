@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Ensure VERSION, the workspace Cargo.toml, every crate manifest, Cargo.lock,
-# CHANGELOG and (optionally) a release tag agree.
+# CHANGELOG and (optionally) a release tag agree. Without --tag, VERSION may be
+# a version still in progress whose entries are under ## [Unreleased].
 #
 # Usage: version_check.sh [--tag vX.Y.Z[-alpha|beta|rc.N]]
 #
@@ -64,8 +65,15 @@ if [ -n "${lock_mismatch}" ]; then
   exit 1
 fi
 
-if ! grep -qE "^## \[${version//./\\.}\]" CHANGELOG.md; then
-  echo "CHANGELOG.md missing ## [${version}] entry"
+# A tagged release needs its own section. Between releases the changes sit
+# under [Unreleased] until the maintainer names the version.
+if [ -n "${tag}" ]; then
+  if ! grep -qE "^## \[${version//./\\.}\]" CHANGELOG.md; then
+    echo "CHANGELOG.md missing ## [${version}] entry (rename ## [Unreleased] before tagging)"
+    exit 1
+  fi
+elif ! grep -qE "^## \[(${version//./\\.}|Unreleased)\]" CHANGELOG.md; then
+  echo "CHANGELOG.md has neither a ## [${version}] nor a ## [Unreleased] section"
   exit 1
 fi
 

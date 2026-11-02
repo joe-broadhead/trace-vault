@@ -14,9 +14,11 @@ use tv_store::vault::StoreError;
 use tv_store::verify::VerifyOptions;
 use tv_store::Vault;
 
+#[cfg(test)]
+mod docs_drift;
 mod enroll;
 
-/// Process exit codes. `docs/man/trace-vault.1.md` documents the same table.
+/// Process exit codes. `docs/reference/exit-codes.md` documents the same table.
 pub(crate) mod exit {
     /// Success.
     pub(crate) const OK: i32 = 0;
@@ -58,7 +60,8 @@ Read-only commands (status, verify, search, sessions, context-pack without
 
 Environment:
   TRACE_VAULT_DIR       default for --vault
-  TRACE_VAULT_KEY_FILE  encryption key file, instead of <vault>/keys/master.key";
+  TRACE_VAULT_KEY_FILE  encryption key file for this run, instead of the vault's
+                        configured key source; must match the pinned key";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -299,11 +302,11 @@ enum Command {
         /// Include tool output as untrusted turns (default: excluded)
         #[arg(long, default_value_t = false)]
         include_tool_output: bool,
-        /// List the files each session touched in `working_state.files`
-        /// (the default)
+        /// Include `working_state`: the files, tools and repositories the
+        /// sessions touched (the default)
         #[arg(long, overrides_with = "no_file_effects")]
         include_file_effects: bool,
-        /// Leave `working_state.files` empty
+        /// Leave out `working_state`; its bytes go to turns
         #[arg(long, overrides_with = "include_file_effects")]
         no_file_effects: bool,
         #[arg(long, value_enum, default_value = "json")]

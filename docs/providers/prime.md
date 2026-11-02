@@ -7,9 +7,9 @@
 | Fingerprint | `prime-jsonl-v1` |
 | Parser | `0.2.1` |
 | Fixture | `fixtures/providers/prime/sess-prime-1.jsonl` |
-| Support state | **Supported** |
+| Class | **Supported** |
 
-Schema check on 2026-10-20 against `prime-agent` 0.10.0. `--version` still printed 0.10.0 on 2026-10-21. That check read key names only. It is not the GA dogfood set. The CLI on disk is `prime-agent`. harness-relay's agent name is `prime`.
+Schema-checked against `prime-agent` 0.10.0 (key names). The CLI on disk is `prime-agent`; harness-relay's agent name is `prime`.
 
 ## Discovery
 

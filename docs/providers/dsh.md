@@ -7,9 +7,9 @@
 | Fingerprint | `dsh-session-jsonl-v3` |
 | Parser | `0.2.1` |
 | Fixture | `fixtures/providers/dsh/sess-dsh-1/session.v3.jsonl` |
-| Support state | **Supported** |
+| Class | **Supported** |
 
-Schema check on 2026-10-20 against `@deepseek-ai/dsh` 0.2.1-rc.2. `--version` still printed 0.2.1-rc.2 on 2026-10-21. The writer session format is version 4. The fingerprint string names this parser and stays `dsh-session-jsonl-v3`. This is not the GA dogfood set.
+Schema-checked against `@deepseek-ai/dsh` 0.2.1-rc.2. The writer session format is version 4; the fingerprint string names this parser and stays `dsh-session-jsonl-v3`.
 
 harness-relay dispatches `dsh` from its agent factory. The on-disk log is `@deepseek-ai/dsh-session-persistence-jsonl`.
 

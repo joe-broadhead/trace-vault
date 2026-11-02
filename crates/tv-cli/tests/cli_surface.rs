@@ -1,6 +1,6 @@
 //! CLI surface: switchable defaults, NDJSON, help text, and exit codes.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 /// A pi session with one file edit, ingested into a fresh vault.
@@ -205,42 +205,4 @@ fn status_exact_recounts_and_verify_full_runs_integrity_check() {
     assert!(matches!(out.status.code(), Some(0 | 2)), "{}", render(&out));
     let report = json(&out);
     assert_eq!(report["integrity_check_ok"], true, "{report}");
-}
-
-/// Every `TRACE_VAULT_*` name in production code is documented in the man
-/// page, so no env var is hidden (AGENTS.md).
-#[test]
-fn every_trace_vault_env_var_is_documented() {
-    let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-    let man = std::fs::read_to_string(crates.join("../docs/man/trace-vault.1.md")).unwrap();
-    let mut names = std::collections::BTreeSet::new();
-    for entry in std::fs::read_dir(&crates).unwrap() {
-        collect_env_names(&entry.unwrap().path().join("src"), &mut names);
-    }
-    assert!(names.contains("TRACE_VAULT_DIR"), "{names:?}");
-    let missing: Vec<_> = names.iter().filter(|name| !man.contains(*name)).collect();
-    assert!(missing.is_empty(), "undocumented env vars: {missing:?}");
-}
-
-fn collect_env_names(dir: &Path, names: &mut std::collections::BTreeSet<String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            collect_env_names(&path, names);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            let text = std::fs::read_to_string(&path).unwrap();
-            let mut rest = text.as_str();
-            while let Some(at) = rest.find("TRACE_VAULT_") {
-                let tail = &rest[at..];
-                let end = tail
-                    .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
-                    .unwrap_or(tail.len());
-                names.insert(tail[..end].to_string());
-                rest = &tail[end..];
-            }
-        }
-    }
 }

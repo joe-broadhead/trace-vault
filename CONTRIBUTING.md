@@ -23,7 +23,8 @@ Everyone taking part follows the
 3. Run the gate: `make ci` (or `just ci`). It runs fmt, clippy, the tests, the
    version, action-pin and dependency checks, the release-tooling self-test,
    the CLI smoke, the JSONL regression and `cargo deny`
-   (`cargo install --locked cargo-deny`).
+   (`cargo install --locked cargo-deny`). The tests include a check that the
+   CLI reference, exit codes, environment page and claim matrix match the code.
 4. If you changed `docs/`, `mkdocs.yml` or a page the site includes, run
    `make docs` (`mkdocs build --strict`).
 5. Add a `CHANGELOG.md` entry under `## [Unreleased]` for anything a user would
@@ -31,19 +32,20 @@ Everyone taking part follows the
 6. Open a pull request and fill in the template. `master` requires the `test`,
    `msrv`, `dual-build` and `macos` CI checks.
 
-## Evidence gates
-- Claim matrix: `docs/architecture/CLAIM_MATRIX.md`
-- CI jobs and the scripts behind them (soak, dogfood qualification, kill
-  harness, drills): `docs/development/ci.md`
-
-## Adding a provider
-See [`docs/providers/ADAPTER_AUTHORING.md`](https://github.com/joe-broadhead/trace-vault/blob/master/docs/providers/ADAPTER_AUTHORING.md).
-
-## Architecture decisions
-Record ADRs under `docs/adr/`.
+## Where things are
+- Building, testing, CI and the scripts behind it:
+  [`docs/contributing/development.md`](https://github.com/joe-broadhead/trace-vault/blob/master/docs/contributing/development.md)
+- Adding a provider:
+  [`docs/contributing/adapter-authoring.md`](https://github.com/joe-broadhead/trace-vault/blob/master/docs/contributing/adapter-authoring.md)
+- What the project claims, and the tests behind each claim:
+  [`docs/concepts/claim-matrix.md`](https://github.com/joe-broadhead/trace-vault/blob/master/docs/concepts/claim-matrix.md)
+- Architecture decisions: ADRs under `docs/adr/`. A change that reverses or
+  extends one adds a new ADR that supersedes or amends it.
+- Rules for coding agents working in this repository: `AGENTS.md`.
 
 ## Releases
-Maintainers cut releases as described in `docs/development/release.md`.
+Maintainers cut releases as described in
+[`docs/contributing/releasing.md`](https://github.com/joe-broadhead/trace-vault/blob/master/docs/contributing/releasing.md).
 
 ## License
 Unless you explicitly state otherwise, any contribution you intentionally submit

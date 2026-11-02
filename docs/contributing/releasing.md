@@ -1,4 +1,4 @@
-# Release process
+# Releasing
 
 No script or workflow in this repository changes repository settings or
 visibility.
@@ -11,10 +11,14 @@ visibility.
 - The workspace `Cargo.toml` `version` must equal `VERSION`, so
   `trace-vault --version` reports exactly the version being released.
   `Cargo.lock` must agree too.
-- `CHANGELOG.md` must have a `## [<VERSION>]` section. The GitHub release body
-  is generated from it (`scripts/release-notes.sh`).
-- `scripts/version_check.sh` enforces all of the above. With `--tag <tag>` it
-  also checks that the tag is exactly `v` + `VERSION`.
+- Between releases, user-visible changes collect under `## [Unreleased]` in
+  `CHANGELOG.md` ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/)).
+  A release needs a `## [<VERSION>]` section; the GitHub release body is
+  generated from it (`scripts/release-notes.sh`).
+- `scripts/version_check.sh` checks that `VERSION`, the manifests and
+  `Cargo.lock` agree, and that `CHANGELOG.md` has a section for `VERSION` or
+  an `[Unreleased]` section. With `--tag <tag>` (the release workflow) it
+  requires the `## [<VERSION>]` section and a tag of exactly `v` + `VERSION`.
 - The workspace `rust-version` is the declared MSRV; CI checks it in the `msrv` job.
 
 ## Tag scheme
@@ -39,8 +43,9 @@ A tag is always `v` followed by `VERSION`.
     cargo update --workspace       # rewrites only the workspace crates in Cargo.lock
     ```
 
-2. In `CHANGELOG.md`, move the `## [Unreleased]` entries under
-   `## [<version>] — <YYYY-MM-DD>`.
+2. In `CHANGELOG.md`, rename `## [Unreleased]` to
+   `## [<version>] — <YYYY-MM-DD>` and start a new, empty `## [Unreleased]`
+   above it.
 3. Run `./scripts/version_check.sh`, open a pull request, and merge it once CI
    is green.
 4. Tag the merge commit and push the tag:
@@ -50,9 +55,9 @@ A tag is always `v` followed by `VERSION`.
     git push origin "v$v"
     ```
 
-5. [`.github/workflows/release.yml`](https://github.com/joe-broadhead/trace-vault/blob/master/.github/workflows/release.yml)
-   then, on Linux and macOS:
-    - refuses a tag that does not match `VERSION`;
+5. `.github/workflows/release.yml` then, on Linux and macOS:
+    - refuses a tag that does not match `VERSION`, or a `SECURITY.md` or
+      `CODE_OF_CONDUCT.md` that still has a `MAINTAINER-CONTACT` placeholder;
     - runs `scripts/release-candidate.sh` (tests, clippy, fmt, release build,
       smoke, fixture soak, SBOM, provenance, checksums);
     - runs `scripts/clean-install-smoke.sh`, which also fails if the archive
@@ -87,39 +92,12 @@ The GitHub release attaches, per platform, the archive, its `.sha256`, and its
 cosign `.bundle`. It also attaches `SOURCE_SHA` (the commit built), and
 `SHA256SUMS` with `SHA256SUMS.bundle`, which cover every other asset.
 
-## Platforms
+## Platforms and verification
 
-| Platform | Target | Release archive | Status |
-|----------|--------|-----------------|--------|
-| macOS | `aarch64-apple-darwin` | yes | supported |
-| Linux | `x86_64-unknown-linux-gnu` | yes | supported |
-| macOS | `x86_64-apple-darwin` | no; build from source | supported |
-| Windows | `x86_64-pc-windows-msvc` | no; CI test job only | experimental |
-
-The Linux binary links against the glibc of the `ubuntu-latest` runner that
-built it. On an older distribution, build from source.
-
-## Verifying a download
-
-Install [cosign](https://docs.sigstore.dev/cosign/system_config/installation/),
-download the archive, `SHA256SUMS` and `SHA256SUMS.bundle` from the release,
-then:
-
-```sh
-v=1.2.3-beta.1
-cosign verify-blob \
-  --bundle SHA256SUMS.bundle \
-  --certificate-identity "https://github.com/joe-broadhead/trace-vault/.github/workflows/release.yml@refs/tags/v$v" \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  SHA256SUMS
-shasum -a 256 --ignore-missing -c SHA256SUMS      # Linux: sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf "trace-vault-$v-<target>.tar.gz"
-./"trace-vault-$v"/bin/trace-vault --version
-```
-
-The certificate identity pins the signature to this repository's release
-workflow running for that exact tag. Only releases built by `release.yml` are
-signed this way. Detached `.sig` files on older pre-releases were made with a
+Release archives are built for `aarch64-apple-darwin` and
+`x86_64-unknown-linux-gnu`. The platform table and the steps users follow to
+verify a download are in [Install](../getting-started/install.md#verifying-a-download).
+Detached `.sig` files on releases made before cosign signing were made with a
 key that was never published, so they cannot be verified.
 
 ## Building locally
@@ -135,6 +113,5 @@ testing, not for distribution.
 
 ## Documentation site
 
-[`docs.yml`](https://github.com/joe-broadhead/trace-vault/blob/master/.github/workflows/docs.yml)
-deploys the site to GitHub Pages on every push to `master` that touches the
+`.github/workflows/docs.yml` deploys the site to GitHub Pages on every push to `master` that touches the
 docs. Nothing else deploys it.

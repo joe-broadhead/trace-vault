@@ -6,7 +6,7 @@ trace-vault is maintained by [@joe-broadhead](https://github.com/joe-broadhead).
 
 ## Decisions
 - Maintainers review and merge pull requests, and decide on scope
-  (`docs/VISION.md`) and on releases.
+  (`docs/concepts/vision.md`) and on releases.
 - Architecture decisions are recorded as ADRs in `docs/adr/`.
 - Disagreements are worked through in the relevant issue or pull request; the
   maintainers make the final call.
@@ -18,7 +18,7 @@ trace-vault is maintained by [@joe-broadhead](https://github.com/joe-broadhead).
    a draft GitHub release.
 4. A maintainer reviews the draft and publishes it.
 
-The details are in `docs/development/release.md`.
+The details are in `docs/contributing/releasing.md`.
 
 ## Bots and agents
 Automation (CI, Dependabot, coding agents) may build, test, open pull requests

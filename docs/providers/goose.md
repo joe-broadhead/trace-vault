@@ -7,9 +7,9 @@
 | Fingerprint | `goose-sessions-v1` |
 | Parser | `0.2.2` |
 | Fixture | `fixtures/providers/goose/sessions.db` |
-| Support state | **Supported** |
+| Class | **Supported** (sessions and messages only) |
 
-Schema check on 2026-10-20 against Goose 1.54.0. `--version` still printed 1.54.0 on 2026-10-21. That check read column and key names only. It is not the GA dogfood set.
+Schema-checked against Goose 1.54.0 (column and key names).
 
 ## Discovery
 

@@ -1,7 +1,10 @@
-# ADR 0012 — Encryption at rest for oversized records
+# ADR 0012: Encryption at rest for oversized records
 
-Supersedes the encryption half of [ADR 0006](0006-redaction-encryption.md). The
-redaction decisions in ADR 0006 stand.
+## Status
+
+Accepted. Supersedes the encryption half of
+[ADR 0006](0006-redaction-encryption.md); the redaction decisions in ADR 0006
+stand.
 
 ## Context
 
@@ -125,7 +128,8 @@ ciphertext only against someone without the key.
 - Projections derived from sealed payloads: turn structure, token counts,
   models, costs, and touched file paths.
 - Search text of sealed records when `index_sealed_payloads` is on.
-- SQLite snapshots of native stores under `$VAULT/snapshots/`.
+- Temporary SQLite snapshots of native stores under `$VAULT/snapshots/`,
+  for the length of one ingest pass.
 - Anything the operator writes out: exports, Context Packs, support bundles.
 - Backups taken before encryption was enabled, and filesystem remnants of
   overwritten plaintext.

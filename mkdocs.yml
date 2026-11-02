@@ -1,5 +1,5 @@
 site_name: trace-vault
-site_description: "The local evidence plane for agent work."
+site_description: "A local, searchable, verifiable copy of your coding agents' session history."
 site_url: https://joe-broadhead.github.io/trace-vault/
 repo_url: https://github.com/joe-broadhead/trace-vault
 repo_name: joe-broadhead/trace-vault
@@ -10,6 +10,12 @@ strict: true
 # toolchain pin is a build input, not a page.
 exclude_docs: |
   requirements.txt
+
+validation:
+  omitted_files: warn
+  absolute_links: info
+  unrecognized_links: warn
+  anchors: warn
 
 theme:
   name: material
@@ -96,62 +102,66 @@ extra_css:
 nav:
   - Home: index.md
   - Getting started:
-      - Quickstart: user/QUICKSTART.md
-      - Context Packs: user/CONTEXT_PACK.md
+      - Install: getting-started/install.md
+      - Quickstart: getting-started/quickstart.md
+  - Guides:
+      - Keeping the vault fresh: guides/keeping-fresh.md
+      - Context Packs: guides/context-packs.md
+      - Backup and restore: guides/backup-and-restore.md
+      - Encryption: guides/encryption.md
+      - Deleting data: guides/deleting-data.md
+      - Troubleshooting: guides/troubleshooting.md
+  - Reference:
+      - CLI: reference/cli.md
+      - Exit codes: reference/exit-codes.md
+      - Environment: reference/environment.md
+      - Vault directory: reference/vault-directory.md
+      - Data model: reference/data-model.md
       - Context Pack contract: contracts/context-pack.md
-      - CLI manual: man/trace-vault.1.md
+      - Providers:
+          - Overview: providers/SUPPORT_MATRIX.md
+          - Harness parity: providers/HARNESS_PARITY.md
+          - Pi: providers/pi.md
+          - Claude Code: providers/claude-code.md
+          - Grok: providers/grok.md
+          - OpenCode: providers/opencode.md
+          - Codex: providers/codex.md
+          - Hermes: providers/hermes.md
+          - OpenClaw: providers/openclaw.md
+          - Goose: providers/goose.md
+          - Prime: providers/prime.md
+          - Pi Durable: providers/pi-durable.md
+          - dsh: providers/dsh.md
   - Concepts:
-      - Overview: concepts/OVERVIEW.md
-      - Glossary: GLOSSARY.md
-      - Vision: VISION.md
-  - Providers:
-      - Support matrix: providers/SUPPORT_MATRIX.md
-      - Harness parity: providers/HARNESS_PARITY.md
-      - Pi: providers/pi.md
-      - Claude Code: providers/claude-code.md
-      - Grok: providers/grok.md
-      - OpenCode: providers/opencode.md
-      - Codex: providers/codex.md
-      - Hermes: providers/hermes.md
-      - OpenClaw: providers/openclaw.md
-      - Goose: providers/goose.md
-      - Prime: providers/prime.md
-      - Pi Durable: providers/pi-durable.md
-      - dsh: providers/dsh.md
-      - Adapter authoring: providers/ADAPTER_AUTHORING.md
-  - Architecture:
-      - Layers: architecture/LAYERS.md
-      - Data model: architecture/DATA_MODEL.md
-      - Compatibility: architecture/COMPATIBILITY.md
-      - Scale budgets: architecture/SCALE_BUDGETS.md
-      - Testing: architecture/TESTING.md
-      - Claim matrix: architecture/CLAIM_MATRIX.md
-  - Operations:
-      - Operations: runbooks/OPERATIONS.md
-      - Incident response: runbooks/INCIDENT.md
-      - Privacy: runbooks/PRIVACY.md
-      - Scheduler examples: runbooks/SCHEDULER_EXAMPLES.md
-      - Disaster recovery: runbooks/DISASTER_RECOVERY.md
-      - Security policy: security/SECURITY.md
+      - How it works: concepts/overview.md
+      - Limitations: concepts/limitations.md
+      - Claim matrix: concepts/claim-matrix.md
+      - Glossary: concepts/glossary.md
+      - Vision: concepts/vision.md
+  - Security:
       - Threat model: security/THREAT_MODEL.md
-  - Development:
-      - Contributing: development/contributing.md
-      - Agents (AGENTS.md): development/agents.md
-      - CI: development/ci.md
-      - Release process: development/release.md
-      - Changelog: development/changelog.md
-      - Support: development/support.md
-      - Code of Conduct: development/code-of-conduct.md
-      - Governance: development/governance.md
+      - Privacy: security/privacy.md
+      - Security policy: security/SECURITY.md
+  - Contributing:
+      - Contributing: contributing/contributing.md
+      - Development: contributing/development.md
+      - Adapter authoring: contributing/adapter-authoring.md
+      - Releasing: contributing/releasing.md
+      - Changelog: contributing/changelog.md
+      - Support: contributing/support.md
+      - Governance: contributing/governance.md
+      - Code of Conduct: contributing/code-of-conduct.md
+  - Decisions:
       - ADR 0001 SQLite canonical store: adr/0001-sqlite-canonical-store.md
       - ADR 0002 Deterministic IDs: adr/0002-deterministic-ids.md
       - ADR 0003 Read-only collection: adr/0003-read-only-collection.md
       - ADR 0004 Adapter isolation: adr/0004-adapter-isolation.md
       - ADR 0005 Schema migration: adr/0005-schema-migration.md
-      - ADR 0006 Redaction & encryption: adr/0006-redaction-encryption.md
+      - ADR 0006 Redaction and encryption: adr/0006-redaction-encryption.md
       - ADR 0007 CLI stability: adr/0007-cli-stability.md
-      - ADR 0008 No daemon: adr/0008-no-daemon.md
+      - ADR 0008 No resident process: adr/0008-no-daemon.md
       - ADR 0009 Raw blob policy: adr/0009-raw-blob-policy.md
       - ADR 0010 Context Pack contract: adr/0010-context-pack-contract.md
       - ADR 0011 Optional external supervisor: adr/0011-optional-external-supervisor.md
       - ADR 0012 Encryption at rest: adr/0012-encryption-at-rest.md
+      - ADR 0013 Lock model: adr/0013-lock-model.md

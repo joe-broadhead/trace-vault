@@ -4,10 +4,10 @@
 |-------|--------|
 | Adapter | `openclaw` |
 | Source kinds | `sqlite_db`, `jsonl_file` |
-| Fingerprints | `openclaw-sqlite-v1`, `openclaw-jsonl-v3` |
+| Fingerprints | `openclaw-sqlite-v1:schema=*`, `openclaw-jsonl-v3` |
 | Parser | `0.2.1` |
 | Fixtures | `fixtures/providers/openclaw/openclaw.sqlite`, `sessions/sess.jsonl` |
-| Support state | **Supported** (fixture contract) |
+| Class | **Supported** (fixture contract only) |
 
 ## Discovery
 
@@ -16,7 +16,7 @@ Paths are matched below the walk root, never as an absolute path. See
 
 `~/.openclaw/**/*.sqlite`, `**/sessions/*.jsonl`.
 
-OpenClaw 2026.9.9 (`bcfc888`) was installed on 2026-10-20. `~/.openclaw` held an install and an empty `state/`. No sqlite or JSONL was there to check, so this page does not describe a live schema beyond the fixture contract.
+No live OpenClaw session store has been checked (OpenClaw 2026.9.9 had written none), so this page describes the fixture contract, not a live schema.
 
 ## Semantics
 Legacy JSONL and current SQLite may coexist — both ingested with distinct source objects; no silent preference that drops either.

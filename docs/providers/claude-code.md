@@ -7,7 +7,7 @@
 | Fingerprint | `claude-code-jsonl-v1` |
 | Parser | `0.3.0` |
 | Fixture | `fixtures/providers/claude-code/session.jsonl` |
-| Support state | **tested** |
+| Class | **GA** |
 
 ## Discovery
 `~/.claude/projects/**/*.jsonl`, including subagent logs under
@@ -15,7 +15,7 @@
 walk root that contains `claude` (see [How discovery classifies a file](SUPPORT_MATRIX.md#how-discovery-classifies-a-file)).
 
 ## Semantics
-- Claude Code 2.1.296 on 2026-10-20 matched the existing fixture shape. The GA class was not re-qualified.
+- Schema-checked against Claude Code 2.1.296: the same shape as the fixture.
 - UUID / sessionId / type-driven normalization
 - A subagent (`isSidechain: true`) is its own session, linked by `parent_session_id`
   to the `sessionId` session. Its native id is `<sessionId>/agent/<agentId>`, the

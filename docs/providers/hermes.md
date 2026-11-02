@@ -7,7 +7,7 @@
 | Fingerprint | `hermes-state-v1:schema=*` |
 | Parser | `0.2.2` |
 | Fixture | `fixtures/providers/hermes/state.db` |
-| Support state | **Supported** (sessions/messages tables) |
+| Class | **Supported** (sessions and messages only) |
 
 ## Discovery
 
@@ -23,4 +23,4 @@ Hermes rewrites session rows in place (`ended_at`, counts). Each changed row is 
 
 The capability manifest claims branches only. `parent_session_id` is the session parent. Tool fields stay on the message payload. There is no paired tool row and no subagent table.
 
-Hermes v0.21.6 (local `f86276d2ebcc`, dirty) stores `started_at`, `ended_at`, and `messages.timestamp` as REAL. Unix seconds and milliseconds become RFC3339 UTC. Other numbers stay decimal. Text fixtures stay text. The session `started_at` and `ended_at` are also the vault session start and end. The schema check on 2026-10-20 is not the GA dogfood set.
+Hermes v0.21.6 (schema-checked) stores `started_at`, `ended_at`, and `messages.timestamp` as REAL. Unix seconds and milliseconds become RFC3339 UTC. Other numbers stay decimal. Text fixtures stay text. The session `started_at` and `ended_at` are also the vault session start and end.

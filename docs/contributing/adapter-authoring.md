@@ -1,17 +1,30 @@
-# Adapter authoring guide
+# Adapter authoring
+
+How to add support for a new agent harness. Read the
+[support matrix](../providers/SUPPORT_MATRIX.md) first: a new provider starts
+as **Supported**, with the limits it really has.
 
 ## Steps
 
 1. Implement `tv_adapters::sdk::Adapter` in `crates/tv-adapters/src/providers/<name>.rs`.
-2. Register in `registry.rs` and list in `SUPPORT_MATRIX.md` + `docs/providers/<name>.md`.
-3. Add sanitized fixtures under `fixtures/providers/<name>/` (no real secrets/PII).
-4. Add the store directory to `STORE_MARKERS` in `tv-ingest::discover`, and the
-   provider's session directory (not its whole home) to `CONVENTIONAL` in
-   `tv-ingest::config`.
-5. Add conformance coverage (JSONL normalize and/or SQLite batch). A SQLite
-   fixture is also listed in `SQLITE_FIXTURES` in `conformance.rs`, which embeds
-   it so an installed binary can run `trace-vault conformance`.
-6. Run: `cargo test -p tv-adapters --locked` and `trace-vault conformance`.
+2. Declare the module in `crates/tv-adapters/src/providers/mod.rs` and register
+   the adapter in `crates/tv-adapters/src/registry.rs`.
+3. Add a synthetic fixture under `fixtures/providers/<name>/` (no real
+   sessions, secrets or personal data).
+4. Teach discovery where the store lives:
+    - the store directory to `STORE_MARKERS` in `crates/tv-ingest/src/discover.rs`;
+    - the provider's session directory (not its whole home) and its class to
+      `CONVENTIONAL` in `crates/tv-ingest/src/config.rs`, so `enroll` and
+      `context-pack --refresh` find it.
+5. Add conformance coverage in `crates/tv-adapters/src/conformance.rs` (JSONL
+   normalize and/or SQLite batch). A SQLite fixture is also listed in
+   `SQLITE_FIXTURES`, which embeds it so an installed binary can run
+   `trace-vault conformance`.
+6. Document it: a row in [`docs/providers/SUPPORT_MATRIX.md`](../providers/SUPPORT_MATRIX.md),
+   a page `docs/providers/<name>.md` (copy an existing one), and its entry in
+   `mkdocs.yml`.
+7. Run `cargo test -p tv-adapters -p tv-ingest --locked` and
+   `cargo run -p tv-cli -- conformance`.
 
 ## SDK contract
 
