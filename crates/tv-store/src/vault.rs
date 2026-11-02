@@ -1273,29 +1273,6 @@ impl Vault {
         Ok(())
     }
 
-    pub fn record_schema_observation(
-        &self,
-        source_id: &str,
-        provider: &str,
-        fingerprint: &str,
-        details: &serde_json::Value,
-    ) -> Result<(), StoreError> {
-        let id = Uuid::new_v4().to_string();
-        self.conn.execute(
-            "INSERT OR IGNORE INTO schema_observations(id, source_id, fingerprint, provider, details_json, observed_at)
-             VALUES (?1,?2,?3,?4,?5,?6)",
-            params![
-                id,
-                source_id,
-                fingerprint,
-                provider,
-                details.to_string(),
-                now_utc().to_rfc3339()
-            ],
-        )?;
-        Ok(())
-    }
-
     pub fn put_blob(&self, bytes: &[u8], compress: bool) -> Result<ContentHash, StoreError> {
         // Always use the encryption-aware path, which handles encrypted and
         // plaintext (zstd/plain) storage alike.

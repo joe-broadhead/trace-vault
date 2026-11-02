@@ -1,4 +1,6 @@
-use crate::schema::{MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5};
+use crate::schema::{
+    MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5, MIGRATION_V9,
+};
 use rusqlite::Connection;
 use tv_domain::{CONTRACT_VERSION, SCHEMA_USER_VERSION};
 
@@ -37,6 +39,7 @@ pub fn migrate(conn: &Connection) -> Result<(), MigrateError> {
         (MIGRATION_V3, 3),
         (MIGRATION_V4, 4),
         (MIGRATION_V5, 5),
+        (MIGRATION_V9, 9),
     ] {
         let user_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if user_version >= ver {
@@ -131,6 +134,78 @@ mod tests {
             )
             .unwrap();
         assert_eq!(manifests, 1);
+    }
+
+    const DROPPED: [&str; 4] = [
+        "snapshots",
+        "process_locks",
+        "path_allowlist",
+        "schema_observations",
+    ];
+
+    fn has_table(conn: &Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            == 1
+    }
+
+    #[test]
+    fn fresh_vault_has_no_dead_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        for table in DROPPED {
+            assert!(!has_table(&conn, table), "{table} still exists");
+        }
+        assert!(has_table(&conn, "source_objects"));
+    }
+
+    #[test]
+    fn upgrade_drops_dead_tables_that_hold_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        for migration in [
+            MIGRATION_V1,
+            MIGRATION_V2,
+            MIGRATION_V3,
+            MIGRATION_V4,
+            MIGRATION_V5,
+        ] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 5;
+             INSERT INTO installations(id, fingerprint, roots_json, created_at)
+               VALUES ('i1', 'fp', '[]', '2026-01-01T00:00:00Z');
+             INSERT INTO source_objects(id, installation_id, provider, kind, path, portable_path, generation)
+               VALUES ('s1', 'i1', 'pi', 'jsonl_file', '/x', '~/x', 1);
+             INSERT INTO schema_observations(id, source_id, fingerprint, provider, details_json, observed_at)
+               VALUES ('o1', 's1', 'fp', 'pi', '{}', '2026-01-01T00:00:00Z');
+             INSERT INTO snapshots(id, source_id, kind, path, created_at)
+               VALUES ('n1', 's1', 'sqlite', '/snap', '2026-01-01T00:00:00Z');
+             INSERT INTO process_locks(name, holder, acquired_at)
+               VALUES ('vault', 'pid', '2026-01-01T00:00:00Z');
+             INSERT INTO path_allowlist(path_prefix, created_at)
+               VALUES ('/x', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        let v: i32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_USER_VERSION);
+        for table in DROPPED {
+            assert!(!has_table(&conn, table), "{table} still exists");
+        }
+        let sources: i64 = conn
+            .query_row("SELECT COUNT(*) FROM source_objects", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sources, 1, "the parent rows stay");
     }
 
     #[test]

@@ -1,8 +1,8 @@
 # Canonical data model (contract 0.3.1)
 
-## Core tables (schema user_version 5)
+## Core tables
 - installations, source_objects, source_cursors
-- ingest_runs, ingest_batches, snapshots, schema_observations
+- ingest_runs, ingest_batches
 - blobs, raw_records, quarantine
 - sessions, events, edges, tool_executions, occurrences
 - branches, correlations, turns

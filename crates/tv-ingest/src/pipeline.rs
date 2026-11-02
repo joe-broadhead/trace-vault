@@ -496,12 +496,6 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         if let Ok(fp) = adapter.schema_fingerprint(&ctx) {
             src.schema_fingerprint = Some(fp.clone());
             let _ = vault.upsert_source(&src);
-            let _ = vault.record_schema_observation(
-                &src.id,
-                &src.provider,
-                &fp,
-                &serde_json::json!({"adapter": adapter.name()}),
-            );
         }
 
         let mut batch_index = 0u32;
