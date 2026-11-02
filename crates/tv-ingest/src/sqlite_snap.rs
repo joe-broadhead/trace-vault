@@ -315,7 +315,7 @@ pub fn scavenge_stale_snapshots(snap_dir: &Path) {
 
 /// Cap for storing explicit native rowid lists in the observation manifest body.
 /// Above this, only the rowid set hash is stored.
-pub const NATIVE_ROWID_LIST_MAX: i64 = 100_000;
+const NATIVE_ROWID_LIST_MAX: i64 = 100_000;
 
 /// Double-quote a SQLite identifier. An embedded quote is escaped by doubling
 /// it, so a name taken from `sqlite_master` cannot close the identifier.
@@ -325,9 +325,7 @@ pub(crate) fn quote_ident(name: &str) -> String {
 
 /// Independent native snapshot inventory (audit re-P0-1).
 /// Enumerates **all** user tables — not only adapter cursor keys.
-pub fn sqlite_independent_source_inventory(
-    path: &Path,
-) -> Result<serde_json::Value, SnapshotError> {
+fn sqlite_independent_source_inventory(path: &Path) -> Result<serde_json::Value, SnapshotError> {
     let uri = tv_domain::encoding::sqlite_file_uri(path);
     let conn = Connection::open_with_flags(
         &uri,
@@ -344,29 +342,25 @@ pub fn sqlite_independent_source_inventory(
     let mut total: i64 = 0;
     let mut rid_parts: Vec<String> = Vec::new();
     for table in &table_names {
-        let max_rid: i64 = conn
-            .query_row(
-                &format!("SELECT COALESCE(MAX(rowid), 0) FROM {}", quote_ident(table)),
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let count: i64 = conn
-            .query_row(
-                &format!("SELECT COUNT(*) FROM {}", quote_ident(table)),
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let mut stmt = conn.prepare(&format!(
+        // A WITHOUT ROWID table (e.g. an FTS5 shadow table) has no rowid to
+        // account for. It is listed, not allowed to fail the whole inventory.
+        let Ok(mut stmt) = conn.prepare(&format!(
             "SELECT rowid FROM {} ORDER BY rowid",
             quote_ident(table)
-        ))?;
+        )) else {
+            tables.insert(
+                table.clone(),
+                serde_json::json!({ "rowids": null, "rowid_table": false }),
+            );
+            continue;
+        };
         let ids: Vec<i64> = stmt
             .query_map([], |r| r.get(0))?
             .filter_map(|x| x.ok())
             .collect();
-        total += ids.len() as i64;
+        let max_rid = ids.last().copied().unwrap_or(0);
+        let count = ids.len() as i64;
+        total += count;
         for id in &ids {
             rid_parts.push(format!("{table}:{id}"));
         }
@@ -602,5 +596,22 @@ mod tests {
         let tables = inv.get("tables").and_then(|t| t.as_object()).unwrap();
         assert!(tables.contains_key("a\"b"), "{inv}");
         assert!(inv.get("content_set_hash").is_none(), "{inv}");
+    }
+
+    #[test]
+    fn inventory_lists_a_without_rowid_table_instead_of_failing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("fts.sqlite3");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE kv (k PRIMARY KEY, v) WITHOUT ROWID; INSERT INTO kv VALUES (1, 2);
+                 CREATE TABLE t (x); INSERT INTO t VALUES (1), (2);",
+            )
+            .unwrap();
+        let inv = sqlite_independent_source_inventory(&path).unwrap();
+        assert_eq!(inv["tables"]["kv"]["rowid_table"], false, "{inv}");
+        assert_eq!(inv["tables"]["t"]["native_count"], 2, "{inv}");
+        assert_eq!(inv["total_native_rowids"], 2, "{inv}");
     }
 }
