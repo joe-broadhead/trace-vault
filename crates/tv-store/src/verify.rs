@@ -1660,12 +1660,15 @@ fn reconcile_source_cursors_and_ranges(
     }
 
     // One pass for coordinate content-hash conflicts (was N GROUP BY queries).
+    // A SQLite row updated in place is a new observation of its rowid
+    // coordinate, so several hashes there are its history, not a conflict.
     let mut conflict_by_source: HashMap<String, i64> = HashMap::new();
     {
         let mut stmt = conn
             .prepare(
                 "SELECT source_id, COUNT(*) FROM (
                    SELECT source_id, coordinate FROM raw_records
+                   WHERE coordinate NOT LIKE '%:rowid:%'
                    GROUP BY source_id, coordinate
                    HAVING COUNT(DISTINCT content_hash_hex) > 1
                  ) GROUP BY source_id",
@@ -1711,8 +1714,8 @@ fn reconcile_source_cursors_and_ranges(
             }
         }
 
-        // Conflicting content hashes at the same physical coordinate (JSONL range
-        // or SQLite rowid) are silent-loss vectors if only one is retained.
+        // Conflicting content hashes at the same JSONL byte range are a rewrite
+        // of sealed evidence.
         let coord_hash_conflicts = conflict_by_source.get(&source_id).copied().unwrap_or(0);
         if coord_hash_conflicts > 0 {
             jsonl_issues += coord_hash_conflicts;

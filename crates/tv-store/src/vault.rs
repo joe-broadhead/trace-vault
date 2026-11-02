@@ -886,7 +886,9 @@ impl Vault {
                          WHERE events.content_hash_hex IS NULL
                             OR events.content_hash_hex != excluded.content_hash_hex
                             OR events.payload_json != excluded.payload_json
-                            OR events.raw_record_id != excluded.raw_record_id",
+                            OR events.raw_record_id != excluded.raw_record_id
+                            -- A re-read row fills a time an older adapter left out.
+                            OR (events.occurred_at IS NULL AND excluded.occurred_at IS NOT NULL)",
                         params![
                             e.id,
                             e.session_id,
@@ -1066,8 +1068,8 @@ impl Vault {
                 run_id,
                 source_id,
                 batch_index as i64,
-                serde_json::to_string(cursor_before).unwrap(),
-                serde_json::to_string(cursor_after).unwrap(),
+                batch_cursor_json(cursor_before),
+                batch_cursor_json(cursor_after),
                 serde_json::to_string(&stats).unwrap(),
                 now_utc().to_rfc3339()
             ],
@@ -1248,6 +1250,17 @@ impl Vault {
         let expires = prov.get("expires_at").and_then(|x| x.as_str());
         Ok(crate::security::tombstone_not_expired(expires))
     }
+}
+
+/// Where the cursor stood for one batch. The fingerprint stays on
+/// `source_cursors`: copied into every batch row, it grew the never-pruned
+/// `ingest_batches` table with each pass.
+fn batch_cursor_json(cursor: &SourceCursor) -> String {
+    serde_json::json!({
+        "position": cursor.position,
+        "generation": cursor.generation,
+    })
+    .to_string()
 }
 
 fn source_kind_str(k: &tv_domain::source::SourceKind) -> &'static str {

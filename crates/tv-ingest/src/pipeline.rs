@@ -1,11 +1,15 @@
 use crate::config::IngestConfig;
 use crate::discover::discover_sources;
 use crate::jsonl::{file_fingerprint, JsonlReader};
-use crate::sqlite_snap::{
-    cleanup_snapshot, compose_content_fingerprint, compose_fp_full, extract_tag,
-    hwm_sample_mutated, scavenge_stale_snapshots, snapshot_sqlite, split_content_fingerprint,
-    sqlite_hwm_content_parts, sqlite_observation_manifest, sqlite_store_fingerprint,
+use crate::sqlite_rows::{
+    changed_runs, revisit_position, row_versions, scan_table, RowVersion, TableScan,
 };
+use crate::sqlite_snap::{
+    cleanup_snapshot, compose_fp_full, cursor_tables, extract_tag, fingerprint_file_part,
+    scavenge_stale_snapshots, snapshot_sqlite, sqlite_file_replaced, sqlite_observation_manifest,
+    sqlite_store_fingerprint,
+};
+use tv_adapters::sdk::Adapter;
 use tv_adapters::{registry, AdapterContext, JsonlLine};
 use tv_domain::raw::ParseState;
 use tv_domain::source::{DiscoveryDecision, IngestStats, RunState, SourceCursor, SourceKind};
@@ -34,7 +38,15 @@ pub struct IngestOutcome {
     pub sources_processed: usize,
     pub discoveries: Vec<DiscoverySummary>,
     pub errors: Vec<String>,
+    /// SQLite sources that used this pass's batch budget before reaching the
+    /// end of their snapshot. Everything read is committed, and the next pass
+    /// continues from the committed cursor. This is progress, not an error.
+    pub partial: Vec<String>,
 }
+
+/// Most batches one SQLite source commits in a pass. A large first ingest
+/// spans several passes instead of holding the vault lock until it is done.
+pub const MAX_BATCHES_PER_PASS: u32 = 10_000;
 
 #[derive(Debug, serde::Serialize)]
 pub struct DiscoverySummary {
@@ -73,9 +85,9 @@ impl IngestOutcome {
 /// cursor) or a replacement/rewrite (`false` → reset). Parses both v1
 /// (`size:mtime_s:head`) and v2 (`size:mtime_ns:dev:inode:head:tail`) formats.
 fn fingerprint_continuity(prev: &str, new: &str, kind: &SourceKind, cursor: &SourceCursor) -> bool {
-    // Strip optional `#rs:…` row-sample suffix before comparing file identity.
-    let (prev, _) = split_content_fingerprint(prev);
-    let (new, _) = split_content_fingerprint(new);
+    // Strip optional `#…` tags before comparing file identity.
+    let prev = fingerprint_file_part(prev);
+    let new = fingerprint_file_part(new);
     let prev_parts: Vec<&str> = prev.split(':').collect();
     let new_parts: Vec<&str> = new.split(':').collect();
     let prev_size: u64 = prev_parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -162,6 +174,15 @@ fn file_identity(file_part: &str) -> &str {
 }
 
 pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, String> {
+    ingest_within(vault, cfg, MAX_BATCHES_PER_PASS)
+}
+
+/// [`ingest`] with an explicit per-source batch budget for SQLite sources.
+fn ingest_within(
+    vault: &mut Vault,
+    cfg: &IngestConfig,
+    batch_budget: u32,
+) -> Result<IngestOutcome, String> {
     // Stable install UUID (independent of root set / order).
     let install_uuid = vault.ensure_install_uuid().map_err(|e| e.to_string())?;
     let mut report = discover_sources(cfg);
@@ -197,6 +218,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         .map_err(|e| e.to_string())?;
     let mut total = IngestStats::default();
     let mut errors = Vec::new();
+    let mut partial = Vec::new();
     let mut sources_processed = 0usize;
     let mut sources_failed = 0usize;
 
@@ -270,6 +292,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         } else {
             vault.get_cursor(&src.id).map_err(|e| e.to_string())?
         };
+        let loaded_generation = cursor.generation.max(1);
 
         // Capture prior session tag BEFORE rebuilding fingerprint (audit re-P1-2).
         let prior_sess = cursor
@@ -298,7 +321,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             };
             match fingerprinted {
                 Ok(file_fp) => {
-                    let (prev_file, _) = split_content_fingerprint(&prev_fp_full);
+                    let prev_file = fingerprint_file_part(&prev_fp_full);
                     // WAL growth is not a main-file rewrite. Reset only when
                     // the main identity changed in a non-append way.
                     let prev_ident = file_identity(prev_file);
@@ -316,16 +339,20 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                     } else {
                         &cursor
                     };
-                    if !prev_ident.is_empty()
-                        && prev_ident != new_ident
-                        && !fingerprint_continuity(
-                            prev_ident,
-                            new_ident,
-                            &src.kind,
-                            continuity_cursor,
-                        )
-                    {
-                        reset = true;
+                    if !prev_ident.is_empty() && prev_ident != new_ident {
+                        // A SQLite rewrite in place keeps its rowids; row
+                        // versions find what changed. Only a new file or a
+                        // shrink starts a new generation.
+                        reset = if matches!(src.kind, SourceKind::SqliteDb) {
+                            sqlite_file_replaced(prev_ident, new_ident)
+                        } else {
+                            !fingerprint_continuity(
+                                prev_ident,
+                                new_ident,
+                                &src.kind,
+                                continuity_cursor,
+                            )
+                        };
                     }
                     // JSONL append-only: full consumed-prefix commitment (audit
                     // re-P0-4). v3 root covers every byte in [0, cursor); a
@@ -370,7 +397,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                         cursor = SourceCursor {
                             position: reset_pos,
                             generation: cursor.generation.saturating_add(1),
-                            content_fingerprint: Some(compose_content_fingerprint(&file_fp, "")),
+                            content_fingerprint: Some(file_fp.clone()),
                         };
                         src.generation = cursor.generation;
                         let _ = vault.upsert_source(&src);
@@ -393,7 +420,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             && !cfg.force_rescan
             && !source_reset
             && file_fp_opt.as_ref().is_some_and(|file_fp| {
-                let (prev_file, _) = split_content_fingerprint(&prev_fp_full);
+                let prev_file = fingerprint_file_part(&prev_fp_full);
                 !prev_file.is_empty()
                     && prev_file == file_fp
                     && extract_tag(&prev_fp_full, "sq").as_deref() == Some("1")
@@ -423,41 +450,46 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             None
         };
 
-        // Mutable SQLite sample from SNAPSHOT only (audit re-P0-1).
+        // Row versions come from the SNAPSHOT only (audit re-P0-1). Rows
+        // whose version moved are re-read after the new rows; a table whose id
+        // space the provider reset starts a new generation.
+        let mut scans: Vec<TableScan> = Vec::new();
+        let mut snap_conn: Option<rusqlite::Connection> = None;
         if let (Some(snap), Some(file_fp)) = (snap_path.as_ref(), file_fp_opt.as_ref()) {
-            let prev_rs = cursor
-                .content_fingerprint
-                .as_deref()
-                .and_then(|fp| extract_tag(fp, "rs"));
-            match sqlite_hwm_content_parts(snap, &cursor.position) {
-                Ok(s) => {
-                    if let Some(prev) = prev_rs {
-                        if hwm_sample_mutated(&prev, &s) {
-                            cursor = SourceCursor {
-                                position: sqlite_reset_position(&cursor),
-                                generation: cursor.generation.saturating_add(1),
-                                content_fingerprint: Some(compose_content_fingerprint(file_fp, "")),
-                            };
-                            src.generation = cursor.generation;
-                            let _ = vault.upsert_source(&src);
-                        } else {
-                            cursor.content_fingerprint =
-                                Some(compose_content_fingerprint(file_fp, &s));
-                        }
+            let scanned = open_snapshot(snap).and_then(|conn| {
+                let found = scan_changed_rows(
+                    vault,
+                    &src.id,
+                    cursor.generation.max(1),
+                    &conn,
+                    &cursor.position,
+                )?;
+                Ok((conn, found))
+            });
+            match scanned {
+                Ok((conn, found)) => {
+                    if found.iter().any(|t| t.id_space_reset) {
+                        cursor = SourceCursor {
+                            position: sqlite_reset_position(&cursor),
+                            generation: cursor.generation.saturating_add(1),
+                            content_fingerprint: Some(file_fp.clone()),
+                        };
+                        src.generation = cursor.generation;
+                        let _ = vault.upsert_source(&src);
                     } else {
-                        cursor.content_fingerprint = Some(compose_content_fingerprint(file_fp, &s));
+                        cursor.content_fingerprint = Some(file_fp.clone());
+                        scans = found;
                     }
+                    snap_conn = Some(conn);
                 }
                 Err(e) => {
-                    // Cannot establish mutation state → conservative rescan.
-                    errors.push(format!("hwm sample (snapshot) {}: {e}", snap.display()));
-                    cursor = SourceCursor {
-                        position: sqlite_reset_position(&cursor),
-                        generation: cursor.generation.saturating_add(1),
-                        content_fingerprint: Some(compose_content_fingerprint(file_fp, "")),
-                    };
-                    src.generation = cursor.generation;
-                    let _ = vault.upsert_source(&src);
+                    errors.push(format!("row versions {}: {e}", src.path.display()));
+                    cleanup_snapshot(snap);
+                    sources_failed += 1;
+                    if cfg.fail_fast {
+                        break;
+                    }
+                    continue;
                 }
             }
         } else if let Some(file_fp) = &file_fp_opt {
@@ -474,7 +506,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 crate::jsonl::cursor_boundary_digest(&jsonl_path, pos).unwrap_or_default()
             };
             let sess = prior_sess.clone().unwrap_or_default();
-            cursor.content_fingerprint = Some(compose_fp_full(file_fp, "", &cb, &sess));
+            cursor.content_fingerprint = Some(compose_fp_full(file_fp, &cb, &sess));
         }
 
         let read_path = snap_path.as_ref().unwrap_or(&jsonl_path);
@@ -506,6 +538,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
 
         let mut batch_index = 0u32;
         let mut source_error = false;
+        let mut budget_spent = false;
         match src.kind {
             SourceKind::JsonlFile => {
                 // Re-open reader from committed cursor on every successful batch.
@@ -589,6 +622,23 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                         Ok((raws, ems, new_cursor)) => {
                             let stage_done = new_cursor.position.starts_with("done")
                                 || new_cursor.position == "done:0";
+                            let at_end = raws.is_empty() && new_cursor.position == cursor.position;
+                            if !at_end && batch_index >= batch_budget {
+                                // More remains; this read is dropped and the
+                                // next pass repeats it from the committed cursor.
+                                budget_spent = true;
+                                break;
+                            }
+                            if !raws.is_empty() && new_cursor.position == cursor.position {
+                                errors.push(format!(
+                                    "source {}: adapter {} returned rows without moving its cursor from {}; stopped this source so it cannot loop",
+                                    src.id,
+                                    adapter.name(),
+                                    cursor.position
+                                ));
+                                source_error = true;
+                                break;
+                            }
                             // Empty raws may still be a legitimate stage transition
                             // (e.g. session→message). Commit cursor-only advances.
                             if raws.is_empty() {
@@ -652,11 +702,6 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                                     break;
                                 }
                             }
-                            if batch_index > 10_000 {
-                                errors.push("sqlite batch safety cap reached".into());
-                                source_error = true;
-                                break;
-                            }
                         }
                         Err(e) => {
                             errors.push(e.to_string());
@@ -668,22 +713,55 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             }
         }
 
+        // Record versions for the rows just read, then re-read rows updated
+        // in place, each as a new observation of its coordinate.
+        if let Some(conn) = snap_conn.as_ref().filter(|_| !source_error) {
+            let gen = ctx.source.generation.max(1);
+            let synced = record_new_row_versions(vault, conn, &src.id, gen, &scans, &cursor)
+                .and_then(|()| {
+                    if gen != loaded_generation || cfg.force_rescan {
+                        vault
+                            .prune_sqlite_row_versions(&src.id, gen)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if budget_spent {
+                        return Ok(false);
+                    }
+                    Revisit {
+                        vault: &mut *vault,
+                        adapter,
+                        ctx: &ctx,
+                        cfg,
+                        run_id: &run_id,
+                    }
+                    .run(
+                        &scans,
+                        &cursor,
+                        &mut batch_index,
+                        batch_budget,
+                        &mut total,
+                    )
+                });
+            match synced {
+                Ok(complete) => budget_spent |= !complete,
+                Err(e) => {
+                    errors.push(format!("source {}: {e}", src.id));
+                    source_error = true;
+                }
+            }
+        }
+
         // Persist fingerprint / session context from the exact snapshot (or JSONL path)
         // that was ingested — never re-sample the live SQLite path (audit re-P0-1).
         if !source_error {
             let file_fp = cursor
                 .content_fingerprint
                 .as_deref()
-                .map(split_content_fingerprint)
-                .map(|(f, _)| f.to_string())
+                .map(fingerprint_file_part)
+                .map(str::to_string)
                 .or(file_fp_opt.clone())
                 .unwrap_or_default();
             if !file_fp.is_empty() {
-                let row_parts = if let Some(ref snap) = snap_path {
-                    sqlite_hwm_content_parts(snap, &cursor.position).unwrap_or_default()
-                } else {
-                    String::new()
-                };
                 let cb = if matches!(src.kind, SourceKind::JsonlFile) {
                     let pos: u64 = cursor.position.parse().unwrap_or(0);
                     crate::jsonl::cursor_boundary_digest(&jsonl_path, pos).unwrap_or_default()
@@ -693,16 +771,17 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 let sk = format!("{}:{}", src.id, src.path.display());
                 let sess =
                     tv_adapters::providers::common::recall_file_session(&sk).unwrap_or_default();
-                let mut composed = compose_fp_full(&file_fp, &row_parts, &cb, &sess);
-                // Settled only after this clean source. The tag is absent when
-                // the process dies inside the read loop.
-                if matches!(src.kind, SourceKind::SqliteDb) {
+                let mut composed = compose_fp_full(&file_fp, &cb, &sess);
+                // Settled only after this clean source read to its end. The
+                // tag is absent when the process dies inside the read loop or
+                // the batch budget ran out.
+                if matches!(src.kind, SourceKind::SqliteDb) && !budget_spent {
                     composed.push_str("#sq:1");
                 }
                 if cursor.content_fingerprint.as_deref() != Some(composed.as_str()) {
                     let mut after = cursor.clone();
                     after.content_fingerprint = Some(composed);
-                    let _ = vault.commit_batch_with_opts(
+                    match vault.commit_batch_with_opts(
                         &run_id,
                         &src.id,
                         batch_index,
@@ -712,8 +791,16 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                         &[],
                         cfg.inline_threshold,
                         cfg.force_rescan,
-                    );
-                    cursor = after;
+                    ) {
+                        Ok(_) => cursor = after,
+                        Err(e) => {
+                            errors.push(format!(
+                                "source {} final cursor commit failed (cursor stays at {}): {e}",
+                                src.id, cursor.position
+                            ));
+                            source_error = true;
+                        }
+                    }
                 }
             }
             // Source observation manifest for restore-grade accounting (audit re-P0-3).
@@ -803,6 +890,7 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
                 &manifest,
             );
         }
+        drop(snap_conn);
         if let Some(ref snap) = snap_path {
             cleanup_snapshot(snap);
         }
@@ -814,6 +902,12 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
             }
             // Continue with other sources only — not later ranges of this source.
             continue;
+        }
+        if budget_spent {
+            partial.push(format!(
+                "{}: read {batch_index} batches this pass; the next pass continues from the committed cursor",
+                src.path.display()
+            ));
         }
         sources_processed += 1;
     }
@@ -840,7 +934,221 @@ pub fn ingest(vault: &mut Vault, cfg: &IngestConfig) -> Result<IngestOutcome, St
         sources_processed,
         discoveries,
         errors,
+        partial,
     })
+}
+
+fn open_snapshot(snap: &std::path::Path) -> Result<rusqlite::Connection, String> {
+    let uri = tv_domain::encoding::sqlite_file_uri(snap);
+    rusqlite::Connection::open_with_flags(
+        &uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Version every cursor table of the snapshot and find rows at or below each
+/// high-water mark whose version moved since they were observed.
+fn scan_changed_rows(
+    vault: &Vault,
+    source_id: &str,
+    generation: u64,
+    conn: &rusqlite::Connection,
+    position: &str,
+) -> Result<Vec<TableScan>, String> {
+    let mut scans = Vec::new();
+    for table in cursor_tables(position).map_err(|e| e.to_string())? {
+        let stored = vault
+            .sqlite_row_versions(source_id, generation, table.table)
+            .map_err(|e| e.to_string())?;
+        scans.push(scan_table(conn, table, &stored).map_err(|e| e.to_string())?);
+    }
+    Ok(scans)
+}
+
+/// Record versions for rows first observed this pass: above each table's
+/// high-water mark when the pass began, up to the committed one. A version is
+/// written only after its row is committed, so a crash between the two reads
+/// that row again rather than skipping it.
+fn record_new_row_versions(
+    vault: &Vault,
+    conn: &rusqlite::Connection,
+    source_id: &str,
+    generation: u64,
+    scans: &[TableScan],
+    cursor: &SourceCursor,
+) -> Result<(), String> {
+    for table in cursor_tables(&cursor.position).map_err(|e| e.to_string())? {
+        let prior = scans.iter().find(|s| s.cursor.key == table.key);
+        let start = prior.map(|s| s.cursor.hwm).unwrap_or(0);
+        if table.hwm <= start {
+            continue;
+        }
+        let read;
+        let rows = match prior {
+            Some(scan) => &scan.rows,
+            None => {
+                read = row_versions(conn, table.table).map_err(|e| e.to_string())?;
+                &read
+            }
+        };
+        let fresh: Vec<(i64, RowVersion)> = rows
+            .iter()
+            .filter(|(rowid, _)| *rowid > start && *rowid <= table.hwm)
+            .copied()
+            .collect();
+        vault
+            .record_sqlite_row_versions(source_id, generation, table.table, &fresh)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Re-reads SQLite rows that were updated in place.
+struct Revisit<'a> {
+    vault: &'a mut Vault,
+    adapter: &'a dyn Adapter,
+    ctx: &'a AdapterContext,
+    cfg: &'a IngestConfig,
+    run_id: &'a str,
+}
+
+impl Revisit<'_> {
+    /// Commit every changed row as a new observation of its coordinate, then
+    /// record its version. `Ok(false)` means the batch budget ran out first;
+    /// the rows left keep their old version and are read on the next pass.
+    fn run(
+        &mut self,
+        scans: &[TableScan],
+        cursor: &SourceCursor,
+        batch_index: &mut u32,
+        batch_budget: u32,
+        total: &mut IngestStats,
+    ) -> Result<bool, String> {
+        let mut raws = Vec::new();
+        let mut ems = Vec::new();
+        let mut read: Vec<(&'static str, i64, RowVersion)> = Vec::new();
+        for scan in scans {
+            for run in changed_runs(scan, self.cfg.batch_size) {
+                let probe = SourceCursor {
+                    position: revisit_position(&cursor.position, &scan.cursor.key, run.after)
+                        .map_err(|e| e.to_string())?,
+                    generation: cursor.generation,
+                    content_fingerprint: None,
+                };
+                let (r, e, _) = self
+                    .adapter
+                    .read_sqlite_batch(self.ctx, &probe, run.len)
+                    .map_err(|e| e.to_string())?;
+                let rows = &scan.rows[run.rows.clone()];
+                let prefix = format!("{}:rowid:", scan.cursor.coordinate_prefix());
+                let got: Vec<i64> = r
+                    .iter()
+                    .filter_map(|raw| {
+                        raw.coordinate
+                            .coordinate
+                            .strip_prefix(&prefix)?
+                            .split(':')
+                            .next()?
+                            .parse()
+                            .ok()
+                    })
+                    .collect();
+                if got.len() != r.len() || got.iter().ne(rows.iter().map(|(rowid, _)| rowid)) {
+                    return Err(format!(
+                        "adapter {} did not return exactly rows {}..={} of `{}` when asked to re-read them; it must read each cursor key by rowid",
+                        self.adapter.name(),
+                        run.after + 1,
+                        rows.last().map(|(rowid, _)| *rowid).unwrap_or(run.after),
+                        scan.cursor.table
+                    ));
+                }
+                raws.extend(r);
+                ems.extend(e);
+                read.extend(
+                    rows.iter()
+                        .map(|(rowid, v)| (scan.cursor.table, *rowid, *v)),
+                );
+                if raws.len() >= self.cfg.batch_size
+                    && !self.commit(
+                        cursor,
+                        &mut raws,
+                        &mut ems,
+                        &mut read,
+                        batch_index,
+                        batch_budget,
+                        total,
+                    )?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        self.commit(
+            cursor,
+            &mut raws,
+            &mut ems,
+            &mut read,
+            batch_index,
+            batch_budget,
+            total,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit(
+        &mut self,
+        cursor: &SourceCursor,
+        raws: &mut Vec<tv_domain::raw::RawRecordEnvelope>,
+        ems: &mut Vec<tv_domain::canonical::CanonicalEmission>,
+        read: &mut Vec<(&'static str, i64, RowVersion)>,
+        batch_index: &mut u32,
+        batch_budget: u32,
+        total: &mut IngestStats,
+    ) -> Result<bool, String> {
+        if raws.is_empty() {
+            return Ok(true);
+        }
+        if *batch_index >= batch_budget {
+            return Ok(false);
+        }
+        let source_id = &self.ctx.source.id;
+        // The cursor does not move: these rows are at or below its marks.
+        let stats = self
+            .vault
+            .commit_batch_with_opts(
+                self.run_id,
+                source_id,
+                *batch_index,
+                cursor,
+                cursor,
+                raws,
+                ems,
+                self.cfg.inline_threshold,
+                self.cfg.force_rescan,
+            )
+            .map_err(|e| {
+                format!(
+                    "re-read batch {} failed (cursor stays at {}): {e}",
+                    batch_index, cursor.position
+                )
+            })?;
+        total.merge(&stats);
+        *batch_index += 1;
+        let generation = self.ctx.source.generation.max(1);
+        read.sort_by_key(|(table, rowid, _)| (*table, *rowid));
+        for chunk in read.chunk_by(|a, b| a.0 == b.0) {
+            let versions: Vec<(i64, RowVersion)> =
+                chunk.iter().map(|(_, rowid, v)| (*rowid, *v)).collect();
+            self.vault
+                .record_sqlite_row_versions(source_id, generation, chunk[0].0, &versions)
+                .map_err(|e| e.to_string())?;
+        }
+        raws.clear();
+        ems.clear();
+        read.clear();
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -879,6 +1187,87 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap()
+    }
+
+    fn hermes_db(dir: &std::path::Path, messages: usize) -> std::path::PathBuf {
+        let path = dir.join("state.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT, model TEXT,
+                 started_at TEXT, ended_at TEXT, title TEXT, cwd TEXT,
+                 message_count INTEGER, tool_call_count INTEGER);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT,
+                 content TEXT, tool_call_id TEXT, tool_calls TEXT, tool_name TEXT,
+                 timestamp TEXT, finish_reason TEXT, active INTEGER);
+             INSERT INTO sessions (id) VALUES ('h1');",
+        )
+        .unwrap();
+        for i in 0..messages {
+            conn.execute(
+                "INSERT INTO messages (session_id, role, content) VALUES ('h1', 'user', ?1)",
+                [format!("m{i}")],
+            )
+            .unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn a_spent_batch_budget_is_progress_and_the_next_pass_continues() {
+        let store = tempfile::tempdir().unwrap();
+        hermes_db(store.path(), 6);
+        let vault_dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::init(vault_dir.path()).unwrap();
+        let cfg = IngestConfig {
+            roots: vec![store.path().to_path_buf()],
+            batch_size: 2,
+            ..IngestConfig::default()
+        };
+        let first = ingest_within(&mut vault, &cfg, 2).unwrap();
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        assert_eq!(first.partial.len(), 1, "{:?}", first.partial);
+        assert_eq!(first.sources_processed, 1);
+        assert_eq!(first.stats.inserted, 4);
+        let (_, fp) = cursor_fp(&vault);
+        assert!(
+            !fp.contains("#sq:1"),
+            "a partial source must not settle: {fp}"
+        );
+
+        let rest = ingest_within(&mut vault, &cfg, 2).unwrap();
+        assert!(rest.errors.is_empty(), "{:?}", rest.errors);
+        assert!(rest.partial.is_empty(), "{:?}", rest.partial);
+        assert_eq!(rest.stats.inserted, 3);
+        let (_, fp) = cursor_fp(&vault);
+        assert!(fp.contains("#sq:1"), "{fp}");
+        assert!(vault.verify().unwrap().ok);
+    }
+
+    #[test]
+    fn a_failed_final_cursor_commit_is_reported_and_leaves_the_source_unsettled() {
+        let store = tempfile::tempdir().unwrap();
+        events_db(store.path());
+        let vault_dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::init(vault_dir.path()).unwrap();
+        vault
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER refuse_settle BEFORE UPDATE ON source_cursors
+                 WHEN NEW.content_fingerprint LIKE '%#sq:1%'
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        let out = ingest_dir(&mut vault, store.path(), false);
+        assert!(
+            out.errors
+                .iter()
+                .any(|e| e.contains("final cursor commit failed") && e.contains("disk full")),
+            "{:?}",
+            out.errors
+        );
+        assert_eq!(out.sources_processed, 0);
+        let (_, fp) = cursor_fp(&vault);
+        assert!(!fp.contains("#sq:1"), "{fp}");
     }
 
     #[test]

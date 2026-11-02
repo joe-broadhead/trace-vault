@@ -5,6 +5,7 @@ pub mod discover;
 pub mod jsonl;
 pub mod pipeline;
 pub mod reproject;
+pub mod sqlite_rows;
 pub mod sqlite_snap;
 pub mod zstd_jsonl;
 

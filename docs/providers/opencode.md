@@ -20,6 +20,7 @@ the OpenCode 2 tables. See [Harness parity](HARNESS_PARITY.md).
 
 ## Semantics
 - Live DB read via **online backup snapshot** (never write native)
+- Rows updated in place (a streaming `part`, a session's `time_updated`) are found by their `time_updated` and column lengths, or by content for the `event` table, which has no clock. Each becomes one new raw observation of its coordinate; unchanged rows are not read again
 - Legacy vs current table layouts may report partial if fingerprint drifts
 - `session.parent_id` and `session_v2.parent_id` are the session parent. `fork_session_id` is not. A later message row does not clear a parent already stored.
 - OpenCode v2.0.26 was schema-checked on 2026-10-20. That check does not move the GA class.

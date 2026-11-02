@@ -17,6 +17,16 @@
 - Never open native SQLite for write; use ingest snapshot helpers
 - Never write vault tables directly
 
+## SQLite cursor contract
+
+A SQLite adapter with a composite JSON cursor (`{"session":N,"part":M}`) must:
+
+- read each key's table with `rowid > N ORDER BY rowid LIMIT …`, and emit one raw record per row read, at coordinate `<key>:rowid:<rowid>:g<generation>`;
+- write every key back in the cursor it returns, including tables the file lacks;
+- map each key to its table in `hwm_key_to_table` (`crates/tv-ingest/src/sqlite_snap.rs`). An unmapped key fails the source loudly, because its in-place updates could not be detected.
+
+Ingest relies on this to re-read rows that changed in place. It versions every row (by `time_updated` or `updated_at` plus column lengths when the table has that clock, by content otherwise), then asks the adapter for exactly the changed rows by placing every other key past its end. The vault records each re-read row as a new observation of the same coordinate.
+
 ## Anti-patterns
 
 - Flattening branches into a linear transcript
