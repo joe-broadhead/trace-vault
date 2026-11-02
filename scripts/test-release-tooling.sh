@@ -79,7 +79,10 @@ expect 1 "rejects Cargo.toml != VERSION" check
 skeleton "$repo" 1.0.0-beta.2 1.0.0-beta.2 1.0.0 1.0.0-beta.2
 expect 1 "rejects a stale Cargo.lock" check
 skeleton "$repo" 1.0.0-beta.2 1.0.0-beta.2 1.0.0-beta.2 1.0.0
-expect 1 "rejects a missing CHANGELOG section" check
+expect 0 "accepts a VERSION in progress while its entries are under [Unreleased]" check
+expect 1 "rejects a tag whose VERSION has no CHANGELOG section" check --tag v1.0.0-beta.2
+perl -ni -e 'print unless /^## \[Unreleased\]/' "$repo/CHANGELOG.md"
+expect 1 "rejects a VERSION with neither its own nor an [Unreleased] section" check
 skeleton "$repo" 1.0.0-beta.2 1.0.0-beta.2 1.0.0-beta.2 1.0.0-beta.2
 expect 0 "accepts the matching tag" check --tag v1.0.0-beta.2
 expect 1 "rejects a tag without the pre-release (binary would report another version)" check --tag v1.0.0
