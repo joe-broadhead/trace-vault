@@ -10,13 +10,13 @@ every provider as GA.
 | Pi | `pi` | jsonl_file | pi-jsonl-v3 | 0.2.1 | **GA** |
 | Claude Code | `claude-code` | jsonl_file | claude-code-jsonl-v1 | 0.2.0 | **GA** |
 | Grok | `grok` | jsonl_file | grok-events-v1, grok-chat-history-v1 | 0.2.1 | **GA** (usage tick scale provisional; pairs `call_id` or `tool_call_id`) |
-| OpenCode | `opencode` | sqlite_db | opencode-sqlite-v1:* | 0.2.1 | **GA** (parts depth may quarantine unresolved rows; reads v1 tables and the OpenCode 2 `session_v2`/`session_message` tables, which may be the only tables in a harness-relay bot database; `session_v2.parent_id` is the session parent) |
+| OpenCode | `opencode` | sqlite_db | opencode-sqlite-v1:* | 0.2.2 | **GA** (parts depth may quarantine unresolved rows; reads v1 tables and the OpenCode 2 `session_v2`/`session_message` tables, which may be the only tables in a harness-relay bot database; `session_v2.parent_id` is the session parent) |
 | Codex | `codex` | jsonl_file | codex-rollout-v1 | 0.2.2 | **Supported** (shallow session model; also pairs `custom_tool_call` and `tool_search_call`; `forked_from_id` stays unlinked) |
-| Hermes | `hermes` | sqlite_db | hermes-state-v1:schema=* | 0.2.1 | **Supported** (sessions/messages only; REAL clocks; FTS never ingested) |
-| OpenClaw | `openclaw` | sqlite_db, jsonl_file | openclaw-sqlite-v1, openclaw-jsonl-v3 | 0.2.0 | **Supported** (fixture contract; no session store was present under `~/.openclaw` on 2026-10-20) |
-| Goose | `goose` | sqlite_db | goose-sessions-v1 | 0.2.1 | **Supported** (sessions/messages only; `toolCall.value.name`; `toolResult.status`; unix-second clocks; recipe JSON is not read; `sub_agent` is not a parent) |
+| Hermes | `hermes` | sqlite_db | hermes-state-v1:schema=* | 0.2.2 | **Supported** (sessions/messages only; REAL clocks; FTS never ingested) |
+| OpenClaw | `openclaw` | sqlite_db, jsonl_file | openclaw-sqlite-v1, openclaw-jsonl-v3 | 0.2.1 | **Supported** (fixture contract; no session store was present under `~/.openclaw` on 2026-10-20) |
+| Goose | `goose` | sqlite_db | goose-sessions-v1 | 0.2.2 | **Supported** (sessions/messages only; `toolCall.value.name`; `toolResult.status`; unix-second clocks; recipe JSON is not read; `sub_agent` is not a parent) |
 | Prime | `prime` | jsonl_file | prime-jsonl-v1 | 0.2.1 | **Supported** (`parentId` is an event parent; tool status is `message.details.status`; sessions and sessions-archive only) |
-| Pi Durable | `pi-durable` | sqlite_db | pi-durable-sqlite-v1 | 0.2.1 | **Supported** (numeric conversation ids; root native id is the source file stem; `parent.conversationId` is the branch; `owner` is not a subagent) |
+| Pi Durable | `pi-durable` | sqlite_db | pi-durable-sqlite-v1 | 0.2.2 | **Supported** (numeric conversation ids; root native id is the source file stem; `parent.conversationId` is the branch; `owner` is not a subagent) |
 | dsh | `dsh` | jsonl_file | dsh-session-jsonl-v3 | 0.2.1 | **Supported** (writer format v4; fingerprint name stays `dsh-session-jsonl-v3`; highest generation only; checksummed `.jsonl.zstd` decoded; `.zst` and gzip skipped; header `parentSession` is not `parent_session_id`) |
 
 > StarTrace support was removed after v1.0.0. Historical release/audit docs that

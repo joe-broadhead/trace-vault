@@ -400,12 +400,26 @@ CREATE INDEX IF NOT EXISTS idx_events_session_occurred
   ON events(session_id, occurred_at);
 "#;
 
-/// v9: drop tables that nothing uses. `snapshots` and `process_locks` were
+/// v6: one change version per native SQLite row that ingest has read, so a
+/// pass re-reads only rows updated in place. Versions used to ride in the
+/// cursor fingerprint and were copied into every `ingest_batches` row.
+pub const MIGRATION_V6: &str = r#"
+CREATE TABLE IF NOT EXISTS source_row_versions (
+    source_id TEXT NOT NULL REFERENCES source_objects(id),
+    generation INTEGER NOT NULL,
+    table_name TEXT NOT NULL,
+    native_rowid INTEGER NOT NULL,
+    version BLOB NOT NULL,
+    PRIMARY KEY (source_id, generation, table_name, native_rowid)
+) WITHOUT ROWID;
+"#;
+
+/// v7: drop tables that nothing uses. `snapshots` and `process_locks` were
 /// never written (SQLite snapshots are files under `$VAULT/snapshots`, and the
 /// writer lock is `vault.lock`). `path_allowlist` was never written (path
 /// policy lives in `vault_config`). `schema_observations` was written on every
 /// ingest but never read.
-pub const MIGRATION_V9: &str = r#"
+pub const MIGRATION_V7: &str = r#"
 DROP TABLE IF EXISTS snapshots;
 DROP TABLE IF EXISTS process_locks;
 DROP TABLE IF EXISTS path_allowlist;

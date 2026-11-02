@@ -5,7 +5,7 @@
 | Adapter | `pi-durable` |
 | Source kind | `sqlite_db` |
 | Fingerprint | `pi-durable-sqlite-v1` |
-| Parser | `0.2.1` |
+| Parser | `0.2.2` |
 | Fixture | `fixtures/providers/pi-durable/hr-fixture.sqlite` |
 | Support state | **Supported** |
 
@@ -20,6 +20,10 @@ A `.sqlite`, `.sqlite3`, or `.db` file whose path contains `/pi-durable/sessions
 ## What is stored
 
 Conversation and entry ids are numbers or strings. The root conversation is the lowest `rowid` with no `parent.conversationId`. Its native session id is the stem of the source file, which is the id harness-relay resumes. The ingest snapshot is not that name. Any other conversation keeps its decimal id. `parent.conversationId` is `parent_session_id` and is the branch this adapter emits. `owner` stays on the conversation payload and is not a parent or a subagent. `tasks`, `submissions`, and `documents` are not read.
+
+Every conversation is read to map ids, so an entry read in a later batch than its conversation keeps that conversation's session.
+
+A conversation or entry rewritten in place (for example `head` or the record) is found by its content and becomes one new raw observation of its coordinate.
 
 Entries are events. `model` content with `type: toolCall` and a `toolResult` message pair on the call id. A record that is not JSON is quarantined.
 

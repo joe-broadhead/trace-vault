@@ -7,7 +7,7 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     apply_handoff_to_emissions, emit_event, emit_session, emit_tool, event_id, open_ro,
-    raw_envelope, rowid_coord, session_id, table_exists, tool_id, unix_time_string,
+    raw_envelope, rowid_coord, session_id, table_exists, time_cell, tool_id, with_session_times,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use rusqlite::types::ValueRef;
@@ -24,7 +24,7 @@ impl Adapter for GooseAdapter {
         "goose"
     }
     fn parser_version(&self) -> &str {
-        "0.2.1"
+        "0.2.2"
     }
     fn capabilities(&self) -> CapabilityManifest {
         CapabilityManifest::new(
@@ -82,10 +82,21 @@ impl Adapter for GooseAdapter {
                     text_cell(r, 5)?,
                     text_cell(r, 6)?,
                     text_cell(r, 7)?,
+                    time_cell(r.get_ref(5)?),
                 ))
             })?;
             for row in rows {
-                let (rowid, id, name, session_type, working_dir, created, updated, provider) = row?;
+                let (
+                    rowid,
+                    id,
+                    name,
+                    session_type,
+                    working_dir,
+                    created,
+                    updated,
+                    provider,
+                    started,
+                ) = row?;
                 hw.sessions = rowid;
                 remaining = remaining.saturating_sub(1);
                 let payload = json!({
@@ -123,13 +134,10 @@ impl Adapter for GooseAdapter {
                     .filter(|value| !value.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| id.clone());
-                let mut batch = vec![emit_session(
-                    &raw_id,
-                    "goose",
-                    &sid,
-                    Some(native),
+                let mut batch = vec![with_session_times(
+                    emit_session(&raw_id, "goose", &sid, Some(native), None, payload.clone()),
+                    started,
                     None,
-                    payload.clone(),
                 )];
                 apply_handoff_to_emissions(&payload, &mut batch);
                 ems.extend(batch);
@@ -207,7 +215,7 @@ impl Adapter for GooseAdapter {
                             Some(rowid),
                             "message",
                             role.as_str(),
-                            created.map(unix_time_string),
+                            created.and_then(|n| time_cell(ValueRef::Integer(n))),
                             hash,
                             payload.clone(),
                             None,

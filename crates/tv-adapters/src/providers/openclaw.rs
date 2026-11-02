@@ -2,7 +2,7 @@ use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     apply_handoff_to_emissions, emit_event, emit_session, event_id, file_session_key, jsonl_base,
     open_ro, raw_envelope, recall_file_session, remember_file_session, rowid_coord, session_id,
-    table_exists,
+    table_exists, time_cell, with_session_times,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use serde_json::{json, Value};
@@ -19,7 +19,7 @@ impl Adapter for OpenClawAdapter {
         "openclaw"
     }
     fn parser_version(&self) -> &str {
-        "0.2.0"
+        "0.2.1"
     }
     fn capabilities(&self) -> CapabilityManifest {
         // subagent_runs are emitted. Tool fields stay on events.
@@ -143,9 +143,17 @@ impl Adapter for OpenClawAdapter {
         let mut remaining = limit;
 
         if remaining > 0 && table_exists(&conn, "acp_replay_events") {
-            let mut stmt = conn.prepare(
-                "SELECT rowid, session_id, seq, type, payload FROM acp_replay_events WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
-            )?;
+            // The session start lives on `acp_sessions`. It is read beside the
+            // event, not added to the event's stored projection.
+            let started_col = if table_exists(&conn, "acp_sessions") {
+                "(SELECT s.created_at FROM acp_sessions s WHERE s.id = e.session_id LIMIT 1)"
+            } else {
+                "NULL"
+            };
+            let mut stmt = conn.prepare(&format!(
+                "SELECT e.rowid, e.session_id, e.seq, e.type, e.payload, {started_col}
+                 FROM acp_replay_events e WHERE e.rowid > ?1 ORDER BY e.rowid LIMIT ?2"
+            ))?;
             let rows = stmt.query_map(rusqlite::params![hw.acp, remaining as i64], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
@@ -153,10 +161,11 @@ impl Adapter for OpenClawAdapter {
                     r.get::<_, i64>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
+                    time_cell(r.get_ref(5)?),
                 ))
             })?;
             for row in rows {
-                let (rowid, sess, seq, ty, payload) = row?;
+                let (rowid, sess, seq, ty, payload, started) = row?;
                 hw.acp = rowid;
                 remaining = remaining.saturating_sub(1);
                 let data: Value = serde_json::from_str(&payload).unwrap_or(json!({"raw": payload}));
@@ -185,13 +194,17 @@ impl Adapter for OpenClawAdapter {
                 );
                 let sid = session_id(&ctx.installation_id, "openclaw", &sess);
                 let mut batch = vec![
-                    emit_session(
-                        &raw_id,
-                        "openclaw",
-                        &sid,
-                        Some(sess),
+                    with_session_times(
+                        emit_session(
+                            &raw_id,
+                            "openclaw",
+                            &sid,
+                            Some(sess),
+                            None,
+                            json!({"source":"openclaw-sqlite"}),
+                        ),
+                        started,
                         None,
-                        json!({"source":"openclaw-sqlite"}),
                     ),
                     emit_event(
                         &raw_id,

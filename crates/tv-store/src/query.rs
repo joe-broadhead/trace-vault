@@ -66,23 +66,30 @@ pub struct UsageSummary {
     pub records: i64,
 }
 
+/// Recency of session `s`: its newest event time, else its end, else its start.
+/// NULL when the session has no timestamp at all. Callers order by
+/// `recency DESC NULLS LAST, s.id`, so a session without a time never
+/// outranks one with a time (the session id is only a tiebreak).
+const SESSION_RECENCY: &str = "COALESCE(
+                 (SELECT MAX(e.occurred_at) FROM events e WHERE e.session_id = s.id),
+                 s.ended_at, s.started_at
+             )";
+
 impl Vault {
     pub fn list_sessions(
         &self,
         limit: usize,
     ) -> Result<Vec<SessionSummary>, crate::vault::StoreError> {
-        let mut stmt = self.conn().prepare(
+        let mut stmt = self.conn().prepare(&format!(
             "SELECT s.id, s.provider, s.native_session_id, s.parent_session_id, s.started_at, s.ended_at,
                     (SELECT COUNT(*) FROM events e WHERE e.session_id = s.id),
                     (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id),
                     (SELECT so.path FROM raw_records rr JOIN source_objects so ON so.id = rr.source_id
-                     WHERE rr.id = s.raw_record_id)
+                     WHERE rr.id = s.raw_record_id),
+                    {SESSION_RECENCY} AS recency
              FROM sessions s
-             ORDER BY COALESCE(
-                 (SELECT MAX(e.occurred_at) FROM events e WHERE e.session_id = s.id),
-                 s.ended_at, s.started_at, s.id
-             ) DESC LIMIT ?1",
-        )?;
+             ORDER BY recency DESC NULLS LAST, s.id LIMIT ?1"
+        ))?;
         let rows = stmt.query_map(params![limit as i64], |r| {
             Ok(SessionSummary {
                 id: r.get(0)?,
@@ -106,16 +113,15 @@ impl Vault {
         provider: &str,
     ) -> Result<Option<String>, crate::vault::StoreError> {
         let id = self.conn().query_row(
-            "SELECT s.native_session_id
-             FROM sessions s
-             WHERE s.provider = ?1
-               AND s.native_session_id IS NOT NULL
-               AND TRIM(s.native_session_id) != ''
-             ORDER BY COALESCE(
-                 (SELECT MAX(e.occurred_at) FROM events e WHERE e.session_id = s.id),
-                 s.ended_at, s.started_at, s.id
-             ) DESC
-             LIMIT 1",
+            &format!(
+                "SELECT s.native_session_id, {SESSION_RECENCY} AS recency
+                 FROM sessions s
+                 WHERE s.provider = ?1
+                   AND s.native_session_id IS NOT NULL
+                   AND TRIM(s.native_session_id) != ''
+                 ORDER BY recency DESC NULLS LAST, s.id
+                 LIMIT 1"
+            ),
             params![provider],
             |r| r.get::<_, String>(0),
         );
@@ -435,5 +441,67 @@ impl Vault {
             }))
         })?;
         Ok(row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::vault::Vault;
+    use tempfile::tempdir;
+
+    /// Sessions `sess_a` (no time at all), `sess_b` (2024 start), and
+    /// `sess_c` (2020 start, newest event in 2026), all from `provider`.
+    fn seeded(provider: &str) -> (tempfile::TempDir, Vault) {
+        let dir = tempdir().unwrap();
+        let v = Vault::init(dir.path()).unwrap();
+        v.conn().execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        v.conn()
+            .execute(
+                "INSERT INTO sessions (id, provider, native_session_id, started_at, metadata_json, raw_record_id)
+                 VALUES
+                 ('sess_a', ?1, 'untimed', NULL, '{}', 'r1'),
+                 ('sess_b', ?1, 'started-2024', '2024-01-01T00:00:00Z', '{}', 'r2'),
+                 ('sess_c', ?1, 'active-2026', '2020-01-01T00:00:00Z', '{}', 'r3')",
+                [provider],
+            )
+            .unwrap();
+        v.conn()
+            .execute_batch(
+                "INSERT INTO events (id, session_id, event_type, native_type, occurred_at,
+                                     content_hash_algo, content_hash_hex, payload_json, raw_record_id)
+                 VALUES ('e1', 'sess_c', 'message', 'message', '2026-01-01T00:00:00.000Z',
+                         'sha256', 'h', '{}', 'r3'),
+                        ('e2', 'sess_a', 'message', 'message', NULL, 'sha256', 'h', '{}', 'r1');",
+            )
+            .unwrap();
+        (dir, v)
+    }
+
+    #[test]
+    fn a_session_without_a_timestamp_never_sorts_first() {
+        let (_dir, v) = seeded("opencode");
+        let ids: Vec<String> = v
+            .list_sessions(10)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, ["sess_c", "sess_b", "sess_a"]);
+    }
+
+    #[test]
+    fn latest_native_session_prefers_any_timestamp_over_none() {
+        let (_dir, v) = seeded("opencode");
+        assert_eq!(
+            v.latest_native_session("opencode").unwrap().as_deref(),
+            Some("active-2026")
+        );
+        v.conn()
+            .execute_batch("DELETE FROM events; DELETE FROM sessions WHERE id='sess_c';")
+            .unwrap();
+        assert_eq!(
+            v.latest_native_session("opencode").unwrap().as_deref(),
+            Some("started-2024")
+        );
     }
 }
