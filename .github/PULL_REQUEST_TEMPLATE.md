@@ -12,13 +12,11 @@
 
 ## Checklist
 
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings`
-- [ ] `cargo test --workspace --locked`
-- [ ] `cargo deny check`
-- [ ] `./scripts/version_check.sh`
-- [ ] `./scripts/check_action_pins.sh`
+- [ ] `make ci` (or `just ci`): fmt, clippy, tests, version/pin/dep checks,
+      release-tooling self-test, smoke, regression, `cargo deny`
 - [ ] `mkdocs build --strict` if docs, `README.md`, or `mkdocs.yml` changed
+- [ ] No real session data, vaults, secrets, hostnames or personal paths in code,
+      fixtures, tests or docs
 - [ ] `CHANGELOG.md` updated under `## [Unreleased]` if user-visible
 
 ## Invariants (see `AGENTS.md`)

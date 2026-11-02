@@ -49,6 +49,15 @@ jobs:
           # caller-controlled text.
           TAG: ${{ github.ref_name }}
         run: ./scripts/version_check.sh --tag "$TAG"
+      # SECURITY.md and CODE_OF_CONDUCT.md ship with placeholders for the
+      # private contact address. A release must not point reporters nowhere.
+      - name: contact placeholders filled
+        if: github.ref_type == 'tag'
+        run: |
+          if grep -n 'MAINTAINER-CONTACT' SECURITY.md CODE_OF_CONDUCT.md; then
+            echo "fill in the private contact in SECURITY.md and CODE_OF_CONDUCT.md before releasing" >&2
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: "1.93.0"

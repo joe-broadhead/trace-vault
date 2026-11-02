@@ -131,7 +131,7 @@ nav:
       - Privacy: runbooks/PRIVACY.md
       - Scheduler examples: runbooks/SCHEDULER_EXAMPLES.md
       - Disaster recovery: runbooks/DISASTER_RECOVERY.md
-      - Security: security/SECURITY.md
+      - Security policy: security/SECURITY.md
       - Threat model: security/THREAT_MODEL.md
   - Development:
       - Contributing: development/contributing.md
