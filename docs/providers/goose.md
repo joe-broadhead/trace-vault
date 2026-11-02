@@ -5,7 +5,7 @@
 | Adapter | `goose` |
 | Source kind | `sqlite_db` |
 | Fingerprint | `goose-sessions-v1` |
-| Parser | `0.2.1` |
+| Parser | `0.2.2` |
 | Fixture | `fixtures/providers/goose/sessions.db` |
 | Support state | **Supported** |
 
@@ -21,7 +21,7 @@ The file name must be `sessions.db`, and the path must contain `/goose/sessions/
 
 `sessions` and `messages` only. Recipe and extension columns are not selected. There is no parent column, so a `sub_agent` row is not a linked child. `session_type` and `name` stay on the session metadata. A later message does not clear those keys.
 
-`content_json` is a list of text, `toolRequest`, and `toolResponse` items. The tool name is `toolCall.value.name`, then `toolCall.name`. A request and a response that share an `id` become one paired tool. The response status is `toolResult.status` (`success` or `error`) when that field is present, otherwise `result`. `created_timestamp` is integer unix seconds and is stored as RFC3339 UTC. Invalid `content_json` is quarantined.
+`content_json` is a list of text, `toolRequest`, and `toolResponse` items. The tool name is `toolCall.value.name`, then `toolCall.name`. A request and a response that share an `id` become one paired tool. The response status is `toolResult.status` (`success` or `error`) when that field is present, otherwise `result`. `created_timestamp` is integer unix seconds (milliseconds are also read) and is stored as RFC3339 UTC. `sessions.created_at` is the session start; RFC3339 and SQLite `YYYY-MM-DD HH:MM:SS` text are normalised to RFC3339 UTC. Invalid `content_json` is quarantined.
 
 ## Privacy
 

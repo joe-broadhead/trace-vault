@@ -1,7 +1,7 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     apply_handoff_to_emissions, emit_event, emit_session, event_id, not_jsonl, open_ro,
-    raw_envelope, rowid_coord, session_id, table_exists,
+    raw_envelope, rowid_coord, session_id, table_exists, unix_millis_string, with_session_times,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use serde_json::{json, Value};
@@ -17,7 +17,7 @@ impl Adapter for OpenCodeAdapter {
         "opencode"
     }
     fn parser_version(&self) -> &str {
-        "0.2.1"
+        "0.2.2"
     }
     fn capabilities(&self) -> CapabilityManifest {
         CapabilityManifest::new(
@@ -128,13 +128,18 @@ impl Adapter for OpenCodeAdapter {
                     self.parser_version(),
                 );
                 let sid = session_id(&ctx.installation_id, "opencode", &id);
-                ems.push(emit_session(
-                    &raw_id,
-                    "opencode",
-                    &sid,
-                    Some(id),
-                    parent.map(|p| session_id(&ctx.installation_id, "opencode", &p)),
-                    payload,
+                let started = millis_field(&payload, "time_created");
+                ems.push(with_session_times(
+                    emit_session(
+                        &raw_id,
+                        "opencode",
+                        &sid,
+                        Some(id),
+                        parent.map(|p| session_id(&ctx.installation_id, "opencode", &p)),
+                        payload,
+                    ),
+                    started,
+                    None,
                 ));
                 raws.push(env);
             }
@@ -194,6 +199,9 @@ impl Adapter for OpenCodeAdapter {
                 apply_handoff_to_emissions(&payload, &mut ems);
                 // Event payload prefers the native data blob for usage derivation.
                 let event_payload = payload.get("data").cloned().unwrap_or(payload.clone());
+                let occurred = time_created
+                    .map(unix_millis_string)
+                    .or_else(|| millis_at(&event_payload, "/time/created"));
                 ems.push(emit_event(
                     &raw_id,
                     &event_id(&sid, &["message", &id]),
@@ -201,7 +209,7 @@ impl Adapter for OpenCodeAdapter {
                     Some(rowid),
                     "message",
                     "message",
-                    None,
+                    occurred,
                     hash,
                     event_payload,
                     None,
@@ -213,16 +221,26 @@ impl Adapter for OpenCodeAdapter {
         // Parts — resolve session through message_id when part.session_id is null
         // (audit re-P1: OpenCode parts join messages for session association).
         if remaining > 0 && table_exists(&conn, "part") {
-            let mut stmt = conn.prepare(
+            // `time_created` orders a part. It is read beside the row, not
+            // added to the stored projection, so evidence already sealed under
+            // this projection keeps its hash.
+            let part_time = if has_column(&conn, "part", "time_created") {
+                "p.time_created"
+            } else {
+                "NULL"
+            };
+            let mut stmt = conn.prepare(&format!(
                 "SELECT p.rowid, p.id, p.message_id, p.session_id, p.data,
-                        (SELECT m.session_id FROM message m WHERE m.id = p.message_id LIMIT 1)
-                 FROM part p WHERE p.rowid > ?1 ORDER BY p.rowid LIMIT ?2",
-            );
+                        (SELECT m.session_id FROM message m WHERE m.id = p.message_id LIMIT 1),
+                        {part_time}
+                 FROM part p WHERE p.rowid > ?1 ORDER BY p.rowid LIMIT ?2"
+            ));
             let joined = stmt.is_ok();
             if !joined {
-                stmt = conn.prepare(
-                    "SELECT rowid, id, message_id, session_id, data, NULL FROM part WHERE rowid > ?1 ORDER BY rowid LIMIT ?2",
-                );
+                stmt = conn.prepare(&format!(
+                    "SELECT p.rowid, p.id, p.message_id, p.session_id, p.data, NULL, {part_time}
+                     FROM part p WHERE p.rowid > ?1 ORDER BY p.rowid LIMIT ?2"
+                ));
             }
             let mut stmt = stmt?;
             let rows = stmt.query_map(rusqlite::params![hw.part, remaining as i64], |r| {
@@ -233,10 +251,11 @@ impl Adapter for OpenCodeAdapter {
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
                 ))
             })?;
             for row in rows {
-                let (rowid, id, msg_id, sess, data, msg_sess) = row?;
+                let (rowid, id, msg_id, sess, data, msg_sess, part_created) = row?;
                 hw.part = rowid;
                 remaining = remaining.saturating_sub(1);
                 let payload: Value = serde_json::from_str(&data).unwrap_or(json!({"raw": data}));
@@ -305,6 +324,9 @@ impl Adapter for OpenCodeAdapter {
                     json!({}),
                 ));
                 apply_handoff_to_emissions(&full, &mut ems);
+                let occurred = part_created
+                    .map(unix_millis_string)
+                    .or_else(|| millis_at(&full, "/time/start"));
                 ems.push(emit_event(
                     &raw_id,
                     &event_id(&sid, &["part", &id]),
@@ -312,7 +334,7 @@ impl Adapter for OpenCodeAdapter {
                     Some(rowid),
                     "part",
                     &native,
-                    None,
+                    occurred,
                     hash,
                     full,
                     None,
@@ -445,13 +467,18 @@ impl Adapter for OpenCodeAdapter {
                     .and_then(|x| x.as_str())
                     .filter(|s| !s.is_empty())
                     .map(|p| session_id(&ctx.installation_id, "opencode", p));
-                ems.push(emit_session(
-                    &raw_id,
-                    "opencode",
-                    &sid,
-                    Some(id),
-                    parent,
-                    json!({ "schema": "opencode-v2" }),
+                let started = millis_field(&payload, "time_created");
+                ems.push(with_session_times(
+                    emit_session(
+                        &raw_id,
+                        "opencode",
+                        &sid,
+                        Some(id),
+                        parent,
+                        json!({ "schema": "opencode-v2" }),
+                    ),
+                    started,
+                    None,
                 ));
                 apply_handoff_to_emissions(&payload, &mut ems);
                 raws.push(env);
@@ -527,7 +554,7 @@ impl Adapter for OpenCodeAdapter {
                     seq,
                     "message",
                     &ty,
-                    None,
+                    tc.map(unix_millis_string),
                     hash,
                     data,
                     None,
@@ -544,6 +571,30 @@ impl Adapter for OpenCodeAdapter {
         };
         Ok((raws, ems, new_cursor))
     }
+}
+
+/// OpenCode stores times as unix milliseconds.
+fn millis_field(row: &Value, column: &str) -> Option<String> {
+    row.get(column)
+        .and_then(|x| x.as_i64())
+        .map(unix_millis_string)
+}
+
+/// A unix-millisecond time inside a native `data` blob, e.g. `/time/created`.
+fn millis_at(data: &Value, pointer: &str) -> Option<String> {
+    data.pointer(pointer)
+        .and_then(|x| x.as_i64())
+        .map(unix_millis_string)
+}
+
+fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        [table, column],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Default)]

@@ -1,7 +1,7 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     apply_handoff_to_emissions, emit_event, emit_session, event_id, not_jsonl, open_ro,
-    raw_envelope, rowid_coord, session_id, table_exists, unix_time_string,
+    raw_envelope, rowid_coord, session_id, table_exists, unix_time_string, with_session_times,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use serde_json::{json, Value};
@@ -17,7 +17,7 @@ impl Adapter for HermesAdapter {
         "hermes"
     }
     fn parser_version(&self) -> &str {
-        "0.2.1"
+        "0.2.2"
     }
     fn capabilities(&self) -> CapabilityManifest {
         // parent_session_id is the session parent. Messages keep tool fields
@@ -88,6 +88,7 @@ impl Adapter for HermesAdapter {
                 hw.sessions = rowid;
                 remaining = remaining.saturating_sub(1);
                 // Full native row projection including rowid (audit re-P0 lossless).
+                let times = (started.clone(), ended.clone());
                 let payload = json!({
                     "rowid": rowid,
                     "id": id, "parent_session_id": parent, "model": model,
@@ -110,13 +111,17 @@ impl Adapter for HermesAdapter {
                     self.parser_version(),
                 );
                 let sid = session_id(&ctx.installation_id, "hermes", &id);
-                ems.push(emit_session(
-                    &raw_id,
-                    "hermes",
-                    &sid,
-                    Some(id),
-                    parent.map(|p| session_id(&ctx.installation_id, "hermes", &p)),
-                    payload,
+                ems.push(with_session_times(
+                    emit_session(
+                        &raw_id,
+                        "hermes",
+                        &sid,
+                        Some(id),
+                        parent.map(|p| session_id(&ctx.installation_id, "hermes", &p)),
+                        payload,
+                    ),
+                    times.0,
+                    times.1,
                 ));
                 raws.push(env);
             }

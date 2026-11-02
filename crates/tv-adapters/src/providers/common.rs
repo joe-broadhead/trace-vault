@@ -58,6 +58,70 @@ pub fn unix_time_string(seconds: i64) -> String {
         .unwrap_or_else(|| seconds.to_string())
 }
 
+/// Unix milliseconds as RFC3339 UTC with millisecond precision. A value
+/// `chrono` cannot represent stays decimal.
+pub fn unix_millis_string(millis: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(millis)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_else(|| millis.to_string())
+}
+
+/// A provider time cell as RFC3339 UTC, or `None` when it holds no time.
+///
+/// A number from 1e9 to 1e12 is unix seconds and one from 1e12 to 1e14 is
+/// unix milliseconds; other numbers are not clocks. Text in RFC3339 or SQLite
+/// `YYYY-MM-DD HH:MM:SS[.fff]` (UTC) form is normalised. Other text is kept as
+/// written, since it is still the provider's own time.
+pub fn time_cell(value: rusqlite::types::ValueRef<'_>) -> Option<String> {
+    use rusqlite::types::ValueRef;
+    let clock = |n: f64| {
+        if (1.0e12..1.0e14).contains(&n) {
+            Some(unix_millis_string(n as i64))
+        } else if (1.0e9..1.0e12).contains(&n) {
+            Some(unix_time_string(n as i64))
+        } else {
+            None
+        }
+    };
+    match value {
+        ValueRef::Integer(n) => clock(n as f64),
+        ValueRef::Real(n) => clock(n),
+        ValueRef::Text(t) => {
+            let text = String::from_utf8_lossy(t).trim().to_string();
+            if text.is_empty() {
+                return None;
+            }
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&text) {
+                return Some(
+                    dt.with_timezone(&chrono::Utc)
+                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                );
+            }
+            if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&text, "%Y-%m-%d %H:%M:%S%.f") {
+                return Some(
+                    dt.and_utc()
+                        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                );
+            }
+            Some(text)
+        }
+        ValueRef::Null | ValueRef::Blob(_) => None,
+    }
+}
+
+/// Set the start and end of a session emission. Any other entity is unchanged.
+pub fn with_session_times(
+    mut emission: CanonicalEmission,
+    started_at: Option<String>,
+    ended_at: Option<String>,
+) -> CanonicalEmission {
+    if let CanonicalEntity::Session(s) = &mut emission.entity {
+        s.started_at = started_at;
+        s.ended_at = ended_at;
+    }
+    emission
+}
+
 /// Session IDs are installation-scoped so the same native id on two machines does not collide.
 pub fn session_id(installation_id: &str, provider: &str, native: &str) -> String {
     DeterministicId::from_parts("sess", &[installation_id, provider, native]).into_string()
