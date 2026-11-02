@@ -8,7 +8,8 @@ use crate::reference::ReferenceJsonlAdapter;
 use crate::registry;
 use crate::sdk::{Adapter, AdapterContext, JsonlLine};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tv_domain::hash::ContentHash;
 use tv_domain::raw::ParseState;
 use tv_domain::source::{SourceCursor, SourceKind, SourceObject};
@@ -35,7 +36,76 @@ pub struct MultiConformanceReport {
     pub matrix: serde_json::Value,
 }
 
-pub fn run_reference_suite() -> ConformanceReport {
+/// The committed SQLite fixtures, embedded so an installed binary can run
+/// the suite without the source tree.
+const SQLITE_FIXTURES: &[(&str, &[u8])] = &[
+    (
+        "opencode/opencode.db",
+        include_bytes!("../../../fixtures/providers/opencode/opencode.db"),
+    ),
+    (
+        "hermes/state.db",
+        include_bytes!("../../../fixtures/providers/hermes/state.db"),
+    ),
+    (
+        "openclaw/openclaw.sqlite",
+        include_bytes!("../../../fixtures/providers/openclaw/openclaw.sqlite"),
+    ),
+    (
+        "goose/sessions.db",
+        include_bytes!("../../../fixtures/providers/goose/sessions.db"),
+    ),
+    (
+        "pi-durable/hr-fixture.sqlite",
+        include_bytes!("../../../fixtures/providers/pi-durable/hr-fixture.sqlite"),
+    ),
+];
+
+/// An owner-only temporary directory holding fixture copies, removed on drop.
+struct FixtureDir(PathBuf);
+
+impl FixtureDir {
+    fn create() -> std::io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "trace-vault-conformance-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)?;
+        Ok(Self(dir))
+    }
+
+    /// Write the embedded fixture `rel` and return its path.
+    fn write(&self, rel: &str) -> std::io::Result<PathBuf> {
+        let bytes = SQLITE_FIXTURES
+            .iter()
+            .find(|(name, _)| *name == rel)
+            .map(|(_, bytes)| *bytes)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, rel.to_string()))?;
+        let path = self.0.join(rel.replace('/', "-"));
+        std::fs::write(&path, bytes)?;
+        Ok(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for FixtureDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_reference_suite() -> ConformanceReport {
     run_jsonl_adapter_suite(&ReferenceJsonlAdapter, "reference")
 }
 
@@ -202,21 +272,30 @@ fn run_sqlite_fixture_suite(
     fixture_rel: &str,
 ) -> ConformanceReport {
     let mut cases = Vec::new();
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/providers")
-        .join(fixture_rel);
-    if !path.exists() {
-        return ConformanceReport {
-            adapter: label.into(),
-            parser_version: adapter.parser_version().into(),
-            passed: false,
-            cases: vec![CaseResult {
-                name: "fixture_present".into(),
-                ok: false,
-                detail: path.display().to_string(),
-            }],
-        };
-    }
+    let written = FixtureDir::create().and_then(|dir| {
+        let path = dir.write(fixture_rel)?;
+        Ok((dir, path))
+    });
+    let (dir, path) = match written {
+        Ok(written) => written,
+        Err(e) => {
+            return ConformanceReport {
+                adapter: label.into(),
+                parser_version: adapter.parser_version().into(),
+                passed: false,
+                cases: vec![CaseResult {
+                    name: "fixture_written".into(),
+                    ok: false,
+                    detail: format!("{fixture_rel}: {e}"),
+                }],
+            };
+        }
+    };
+    cases.push(CaseResult {
+        name: "fixture_written".into(),
+        ok: true,
+        detail: format!("embedded {fixture_rel} at {}", dir.path().display()),
+    });
     let ctx = AdapterContext {
         installation_id: "inst".into(),
         source: SourceObject {
@@ -276,5 +355,31 @@ mod tests {
     fn all_suites_pass() {
         let r = run_all_suites();
         assert!(r.passed, "{:?}", r.reports);
+    }
+
+    /// An installed binary has no source tree: the SQLite cases read embedded
+    /// copies from a temporary directory that is removed afterwards.
+    #[test]
+    fn sqlite_suites_read_embedded_fixtures_not_the_source_tree() {
+        let r = run_all_suites();
+        let source_tree = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap()
+            .display()
+            .to_string();
+        let written: Vec<&CaseResult> = r
+            .reports
+            .iter()
+            .flat_map(|report| &report.cases)
+            .filter(|case| case.name == "fixture_written")
+            .collect();
+        assert_eq!(written.len(), SQLITE_FIXTURES.len());
+        for case in written {
+            assert!(case.ok, "{}", case.detail);
+            assert!(!case.detail.contains(&source_tree), "{}", case.detail);
+            let dir = case.detail.rsplit(" at ").next().unwrap();
+            assert!(!std::path::Path::new(dir).exists(), "{dir} was left behind");
+        }
     }
 }
