@@ -34,7 +34,7 @@ cp LICENSE-APACHE LICENSE-MIT "$DIST/licenses/"
 if [[ -x "$ROOT/scripts/generate-third-party-notices.sh" ]]; then
   "$ROOT/scripts/generate-third-party-notices.sh" "$DIST/licenses/THIRD_PARTY_NOTICES.md" || true
 fi
-cp -R docs/security docs/providers docs/runbooks docs/release docs/adr docs/architecture \
+cp -R docs/security docs/providers docs/runbooks docs/adr docs/architecture \
   docs/concepts docs/user docs/VISION.md docs/GLOSSARY.md \
   "$DIST/docs/" 2>/dev/null || true
 cp "$ROOT"/crates/tv-cli/completions/* "$DIST/share/completions/" 2>/dev/null || true

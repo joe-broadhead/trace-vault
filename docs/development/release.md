@@ -1,10 +1,7 @@
 # Release process
 
-!!! danger "Visibility is a human decision"
-    trace-vault is **private until the S3 GO**. No script or workflow in this
-    repository may change its visibility. `release-candidate.sh` and
-    `release-candidate.yml` request only `contents: read` (+ artifact upload)
-    and can never flip repository settings.
+No script or workflow in this repository changes repository settings or
+visibility.
 
 ## Versioning
 
@@ -31,7 +28,7 @@
 
 - `bin/trace-vault` — release binary
 - `docs/` — README, CHANGELOG, license, support/governance docs, security,
-  providers, runbooks, release evidence, ADRs, architecture, vision, glossary
+  providers, runbooks, ADRs, architecture, vision, glossary
 - `licenses/` — Apache-2.0, MIT, third-party notices
 - `sbom/sbom.spdx.json` — SPDX-lite SBOM
 - `PROVENANCE.json` — git SHA, toolchain, target triple, build time
@@ -39,13 +36,7 @@
 
 ## Gates
 
-A candidate is only shippable when the documented gates pass:
-
-- [CI](ci.md) green on the tagged commit.
-- [RC gate](https://github.com/joe-broadhead/trace-vault/blob/master/docs/release/RC_GATE.md) checklist satisfied.
-- [Soak](https://github.com/joe-broadhead/trace-vault/blob/master/docs/release/SOAK.md) evidence recorded.
-- [Platform matrix](https://github.com/joe-broadhead/trace-vault/blob/master/docs/release/PLATFORM_MATRIX.md) updated.
-- [Status](https://github.com/joe-broadhead/trace-vault/blob/master/docs/release/STATUS.md) reflect the current ship track.
+A candidate is only shippable when [CI](ci.md) is green on the tagged commit.
 
 ## Build locally
 
@@ -54,11 +45,3 @@ SOAK_CYCLES=10 ./scripts/release-candidate.sh
 ./scripts/sign-release.sh          # detached signatures
 ./scripts/clean-install-smoke.sh dist/trace-vault-*-*.tar.gz
 ```
-
-## After GO (public)
-
-Once Joseph authorizes go-public, the same tag flow is used. `docs.yml`
-already deploys the MkDocs site on every push to `master`, and the
-`public:` trigger deploys once more if the repository is made public.
-Private dogfood counts are not in that site. The repository stays private
-until that separate go.

@@ -13,7 +13,6 @@
 4. `cargo fmt --all`
 5. Update docs/fixtures when contracts change.
 6. Direct push to `master` is allowed for the owner during private RC velocity.
-7. Branch protection on `master` is already applied; see `docs/release/BRANCH_PROTECTION.md`.
 
 ## Evidence gates
 - Claim matrix: `docs/architecture/CLAIM_MATRIX.md`
