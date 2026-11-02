@@ -290,31 +290,3 @@ impl Adapter for ReferenceSqliteAdapter {
         Ok((raws, ems, new_cursor))
     }
 }
-
-pub fn quarantine_record(
-    ctx: &AdapterContext,
-    line: &JsonlLine,
-    reason: String,
-) -> RawRecordEnvelope {
-    let gen = ctx.source.generation.max(1);
-    let coord = format!("byte:{}-{}:g{gen}", line.byte_start, line.byte_end);
-    RawRecordEnvelope {
-        content_hash: line.content_hash.clone(),
-        payload: RawPayload::inline_utf8(&line.line_bytes),
-        native_type: "quarantine".into(),
-        observed_at: now_utc().to_rfc3339(),
-        coordinate: ProvenanceCoordinate {
-            installation_id: ctx.installation_id.clone(),
-            source_id: ctx.source.id.clone(),
-            coordinate: coord,
-            snapshot_id: None,
-            native_id: None,
-            schema_fingerprint: None,
-            parser_version: "0.1.0".into(),
-            ingest_run_id: ctx.ingest_run_id.clone(),
-        },
-        parse_state: ParseState::Quarantined,
-        parse_reason: Some(reason),
-        native_json: None,
-    }
-}

@@ -14,13 +14,15 @@
 use regex::Regex;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use tempfile::tempdir;
+use tv_adapters::providers::common::set_first_user_seen;
 use tv_adapters::{AdapterContext, JsonlLine};
 use tv_domain::context_pack::{
     ContextPack, ContextPackSpec, ElisionKind, NativeSessionRef, PackRedaction, TurnRole, TurnTrust,
 };
 use tv_domain::source::{SourceCursor, SourceKind, SourceObject};
-use tv_ingest::jsonl::JsonlReader;
+use tv_ingest::jsonl::{JsonlItem, JsonlReader};
 use tv_ingest::{ingest, IngestConfig};
 use tv_store::Vault;
 
@@ -429,6 +431,13 @@ fn golden_path() -> PathBuf {
 /// installation and source identities, so every id in the pack is the same
 /// on every machine.
 fn golden_vault() -> (tempfile::TempDir, Vault) {
+    // Every golden vault reads the same source keys, and the first-message
+    // handoff flag is per source key for the whole process. Tests run in
+    // parallel, so one vault's read must not consume another's first message.
+    static GOLDEN: Mutex<()> = Mutex::new(());
+    let _serial = GOLDEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let dir = tempdir().unwrap();
     let mut v = Vault::init(dir.path()).unwrap();
     let mut inst = tv_domain::source::make_installation(Vec::new());
@@ -468,9 +477,15 @@ fn ingest_golden_source(v: &mut Vault, inst: &str, provider: &str, path: &Path, 
         parser_version: adapter.parser_version().into(),
         read_path: path.to_path_buf(),
     };
+    // A read from byte 0 starts before the first user message, as the
+    // pipeline sets it.
+    set_first_user_seen(&format!("{}:{}", src.id, src.path.display()), false);
     let mut reader = JsonlReader::open(path, &SourceCursor::start(), 1 << 20).unwrap();
     let (mut records, mut emissions) = (Vec::new(), Vec::new());
-    while let Some(rec) = reader.next_record().unwrap() {
+    while let Some(item) = reader.next_item().unwrap() {
+        let JsonlItem::Record(rec) = item else {
+            panic!("golden line in {file} is over the record limit");
+        };
         let line = JsonlLine {
             byte_start: rec.byte_start,
             byte_end: rec.byte_end,

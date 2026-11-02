@@ -11,16 +11,32 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     emit_event, emit_session, emit_tool, event_id, file_session_key, jsonl_base,
-    recall_file_session, remember_file_session, session_id, tool_id,
+    message_leading_text, recall_file_session, remember_file_session, session_id, tool_id,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
-use serde_json::json;
+use serde_json::{json, Value};
 use tv_domain::canonical::CanonicalEmission;
 use tv_domain::hash::{ContentHash, HashAlgo};
 use tv_domain::raw::{ParseState, RawRecordEnvelope};
 use tv_domain::source::SourceCursor;
 
 pub struct DshAdapter;
+
+/// Text of a `user/message` event whose message role is `user`.
+fn dsh_user_text(v: &Value) -> Option<&str> {
+    if v.get("type").and_then(|t| t.as_str()) != Some("user/message") {
+        return None;
+    }
+    let message = v.pointer("/data/message")?;
+    if message
+        .get("role")
+        .and_then(|r| r.as_str())
+        .is_some_and(|role| role != "user")
+    {
+        return None;
+    }
+    message_leading_text(message.get("content")?)
+}
 
 impl Adapter for DshAdapter {
     fn name(&self) -> &str {
@@ -55,6 +71,7 @@ impl Adapter for DshAdapter {
             "dsh",
             "dsh-session-jsonl-v3",
             self.parser_version(),
+            dsh_user_text,
             |v, hash, provider| {
                 let ty = v
                     .get("type")

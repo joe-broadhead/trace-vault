@@ -44,27 +44,48 @@ fn expand_tilde(path: &Path, home: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// A walk root may be a directory under home. Home itself and the
-/// filesystem root are refused after canonicalize, so a dsh `home = "/"`
-/// cannot become a walk of `/sessions` by string inequality alone.
-fn accept_walk_root(path: &Path, home: &Path) -> bool {
-    if !path.is_dir() {
-        return false;
-    }
-    let Ok(canon) = path.canonicalize() else {
-        return false;
-    };
-    if let Ok(home) = home.canonicalize() {
+/// Why `path` must not be walked, or `None`.
+///
+/// Home, any directory that contains home, and a filesystem mount point
+/// (including `/` or a drive root) are refused after canonicalize. A walk of
+/// one of these would read far more than agent traces.
+pub fn walk_root_refusal(path: &Path, home: Option<&Path>) -> Option<&'static str> {
+    let canon = path.canonicalize().ok()?;
+    if let Some(home) = home.and_then(|home| home.canonicalize().ok()) {
         if canon == home {
-            return false;
+            return Some("it is the home directory");
+        }
+        if home.starts_with(&canon) {
+            return Some("it contains the home directory");
         }
     }
-    if let Ok(root) = Path::new("/").canonicalize() {
-        if canon == root {
-            return false;
-        }
+    if is_mount_point(&canon) {
+        return Some("it is a filesystem mount point");
     }
-    true
+    None
+}
+
+#[cfg(unix)]
+fn is_mount_point(canon: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(parent) = canon.parent() else {
+        return true;
+    };
+    match (std::fs::metadata(canon), std::fs::metadata(parent)) {
+        (Ok(dir), Ok(up)) => dir.dev() != up.dev(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn is_mount_point(canon: &Path) -> bool {
+    canon.parent().is_none()
+}
+
+/// A walk root is an existing directory that [`walk_root_refusal`] accepts,
+/// so a dsh `home = "/"` cannot become a walk of `/sessions`.
+fn accept_walk_root(path: &Path, home: &Path) -> bool {
+    path.is_dir() && path.canonicalize().is_ok() && walk_root_refusal(path, Some(home)).is_none()
 }
 
 /// The conventional store location(s) for one provider, restricted to those
@@ -103,12 +124,16 @@ pub const ENROLLABLE_PROVIDERS: &[&str] = &[
     "dsh",
 ];
 
-// Grok is the session tree only: a live ~/.grok can hold tens of GB of
-// unrelated caches, and discovery walks the whole root.
+// Each provider's session directory, not its whole home: a live ~/.grok or
+// ~/.claude holds caches, plugins, and prompt history next to the sessions.
 const CONVENTIONAL: &[(&str, &str, &[&str])] = &[
-    ("pi", "GA", &[".pi"]),
-    ("claude-code", "GA", &[".claude"]),
-    ("codex", "Supported", &[".codex"]),
+    ("pi", "GA", &[".pi/agent/sessions"]),
+    ("claude-code", "GA", &[".claude/projects"]),
+    (
+        "codex",
+        "Supported",
+        &[".codex/sessions", ".codex/archived_sessions"],
+    ),
     ("grok", "GA", &[".grok/sessions"]),
     ("opencode", "GA", &[".local/share/opencode"]),
     ("hermes", "Supported", &[".hermes"]),
@@ -126,6 +151,11 @@ const CONVENTIONAL: &[(&str, &str, &[&str])] = &[
     ),
     ("dsh", "Supported", &[".dsh/sessions"]),
 ];
+
+/// Whole-home roots earlier releases enrolled. A tracked root at one of these
+/// paths is not re-added as an operator root; the session directory above
+/// replaces it.
+const LEGACY_CONVENTIONAL: &[&str] = &[".pi", ".claude", ".codex"];
 
 /// Case-sensitive. `canonical_enroll_id` lowercases before calling this.
 fn provider_alias(provider: &str) -> &str {
@@ -505,7 +535,10 @@ pub fn machine_roots_in(home: &Path, known: &[PathBuf], opts: &MachineRootsOpts)
     // Every conventional path is claimed, including providers this call does
     // not enroll. Unselected paths are omitted from the result; claiming them
     // stops a known path at that location from being re-added as `tracked`.
-    let mut claimed: Vec<PathBuf> = Vec::new();
+    let mut claimed: Vec<PathBuf> = LEGACY_CONVENTIONAL
+        .iter()
+        .map(|rel| home.join(rel))
+        .collect();
 
     for provider in ENROLLABLE_PROVIDERS {
         let class = support_class(provider);
@@ -759,6 +792,9 @@ pub struct IngestConfig {
     pub batch_size: usize,
     pub inline_threshold: usize,
     pub fail_fast: bool,
+    /// Longest JSONL line read into memory. A longer line is quarantined as a
+    /// hash stub and the cursor moves past it. Zero, the default, uses each
+    /// adapter's declared `max_record_bytes` (16 MiB, or 32 MiB for Codex).
     pub max_record_bytes: usize,
     /// Reset source cursors to start. Also lifts active tombstones for re-observed
     /// raw ids (explicit privacy override — JOE-1422).
@@ -779,6 +815,11 @@ pub struct IngestConfig {
     /// is not membership: grok, prime, and pi-durable use that suffix too.
     #[serde(default)]
     pub dsh_roots: Vec<PathBuf>,
+    /// Ingest `.jsonl` and SQLite files no provider claims with the generic
+    /// `reference` adapters. Off by default: such files are skipped and
+    /// counted as unrecognized.
+    #[serde(default)]
+    pub include_unrecognized: bool,
 }
 
 impl Default for IngestConfig {
@@ -789,12 +830,13 @@ impl Default for IngestConfig {
             batch_size: 64,
             inline_threshold: 64 * 1024,
             fail_fast: false,
-            max_record_bytes: 16 * 1024 * 1024,
+            max_record_bytes: 0,
             force_rescan: false,
             exclude_providers: vec![],
             exclude_path_substrings: vec![],
             record_roots: default_record_roots(),
             dsh_roots: vec![],
+            include_unrecognized: false,
         }
     }
 }
@@ -869,11 +911,11 @@ mod tests {
     #[test]
     fn provider_roots_map_providers_and_filter_to_existing() {
         let home = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(home.path().join(".pi")).unwrap();
+        std::fs::create_dir_all(home.path().join(".pi/agent/sessions")).unwrap();
         std::fs::create_dir_all(home.path().join(".local/share/opencode")).unwrap();
         assert_eq!(
             provider_roots_in(home.path(), "pi"),
-            vec![home.path().join(".pi")]
+            vec![home.path().join(".pi/agent/sessions")]
         );
         assert_eq!(
             provider_roots_in(home.path(), "opencode2"),
@@ -1048,14 +1090,16 @@ mod tests {
         assert_eq!(ids, ENROLLABLE_PROVIDERS);
 
         let home = tempfile::tempdir().unwrap();
-        let pi = home.path().join(".pi");
-        let claude = home.path().join(".claude");
+        let pi = home.path().join(".pi/agent/sessions");
+        let claude = home.path().join(".claude/projects");
         std::fs::create_dir_all(&pi).unwrap();
         std::fs::create_dir_all(&claude).unwrap();
         let tracked = home.path().join("work/notes");
         std::fs::create_dir_all(&tracked).unwrap();
         let missing_known = home.path().join("gone");
         let missing_explicit = home.path().join("also-gone");
+        // A whole-home root an earlier release tracked is not re-added.
+        let legacy = home.path().join(".claude");
 
         let opts = MachineRootsOpts {
             explicit_roots: vec![missing_explicit.clone()],
@@ -1063,9 +1107,10 @@ mod tests {
         };
         let got = machine_roots_in(
             home.path(),
-            &[tracked.clone(), missing_known.clone()],
+            &[tracked.clone(), missing_known.clone(), legacy.clone()],
             &opts,
         );
+        assert!(paths_of(&got).iter().all(|path| path != &legacy));
 
         assert_eq!(
             got.enroll
@@ -1102,7 +1147,16 @@ mod tests {
         assert_eq!(
             skipped,
             vec![
-                ("codex", PathBuf::from(".codex"), RootOrigin::Conventional),
+                (
+                    "codex",
+                    PathBuf::from(".codex/sessions"),
+                    RootOrigin::Conventional
+                ),
+                (
+                    "codex",
+                    PathBuf::from(".codex/archived_sessions"),
+                    RootOrigin::Conventional
+                ),
                 (
                     "grok",
                     PathBuf::from(".grok/sessions"),
@@ -1211,7 +1265,7 @@ mod tests {
     #[test]
     fn machine_roots_skips_bots_retired_and_generic() {
         let home = tempfile::tempdir().unwrap();
-        let pi = home.path().join(".pi");
+        let pi = home.path().join(".pi/agent/sessions");
         std::fs::create_dir_all(&pi).unwrap();
         let retired_root = home.path().join("retired-agent");
         let retired_paths = [
@@ -1269,7 +1323,7 @@ mod tests {
         assert!(got.skipped_missing.is_empty());
         assert!(got.refused.is_empty());
 
-        std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+        std::fs::create_dir_all(home.path().join(".claude/projects")).unwrap();
         std::fs::create_dir_all(home.path().join(".local/share/opencode")).unwrap();
         let aliased = MachineRootsOpts {
             providers: vec!["claude".into(), "opencode2".into()],
@@ -1288,8 +1342,8 @@ mod tests {
     #[test]
     fn refresh_roots_for_pi_does_not_include_claude_home() {
         let home = tempfile::tempdir().unwrap();
-        let pi = home.path().join(".pi");
-        let claude = home.path().join(".claude");
+        let pi = home.path().join(".pi/agent/sessions");
+        let claude = home.path().join(".claude/projects");
         std::fs::create_dir_all(&pi).unwrap();
         std::fs::create_dir_all(&claude).unwrap();
         assert_eq!(refresh_roots(home.path(), &["pi"], &[]), vec![pi]);
@@ -1298,7 +1352,7 @@ mod tests {
     #[test]
     fn refresh_roots_still_includes_an_explicitly_tracked_root() {
         let home = tempfile::tempdir().unwrap();
-        let pi = home.path().join(".pi");
+        let pi = home.path().join(".pi/agent/sessions");
         let claude = home.path().join(".claude");
         std::fs::create_dir_all(&pi).unwrap();
         std::fs::create_dir_all(&claude).unwrap();
@@ -1421,7 +1475,7 @@ mod tests {
     #[test]
     fn machine_roots_labels_nonconventional_known_as_operator() {
         let home = tempfile::tempdir().unwrap();
-        let pi = home.path().join(".pi");
+        let pi = home.path().join(".pi/agent/sessions");
         std::fs::create_dir_all(&pi).unwrap();
         let notes = home.path().join("notes/sessions");
         std::fs::create_dir_all(&notes).unwrap();
@@ -1470,13 +1524,13 @@ mod tests {
     #[test]
     fn machine_roots_refuses_excluded_provider_and_substring_before_walk() {
         let home = tempfile::tempdir().unwrap();
-        let pi = home.path().join(".pi");
+        let pi = home.path().join(".pi/agent/sessions");
         let hermes = home.path().join(".hermes");
-        let codex = home.path().join(".codex");
-        std::fs::create_dir_all(pi.join("agent/sessions")).unwrap();
+        let codex = home.path().join(".codex/sessions");
+        std::fs::create_dir_all(&pi).unwrap();
         std::fs::create_dir_all(&hermes).unwrap();
         std::fs::create_dir_all(&codex).unwrap();
-        let pi_file = pi.join("agent/sessions/session.jsonl");
+        let pi_file = pi.join("session.jsonl");
         let hermes_file = hermes.join("state.db");
         std::fs::write(&pi_file, "{}\n").unwrap();
         std::fs::write(&hermes_file, b"not-sqlite").unwrap();
@@ -1602,7 +1656,8 @@ mod tests {
     #[test]
     fn a_conventional_symlink_to_home_is_refused() {
         let home = tempfile::tempdir().unwrap();
-        let link = home.path().join(".claude");
+        std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+        let link = home.path().join(".claude/projects");
         std::os::unix::fs::symlink(home.path(), &link).unwrap();
         let got = machine_roots_in(home.path(), &[], &MachineRootsOpts::default());
         assert!(got.enroll.iter().all(|root| root.path != link));
@@ -1666,9 +1721,18 @@ mod tests {
                 "prime/sess-prime-1.jsonl",
                 ".prime/agent/sessions-archive/old.jsonl",
             ),
-            ("pi/session.jsonl", ".pi/session.jsonl"),
-            ("claude-code/session.jsonl", ".claude/session.jsonl"),
-            ("codex/rollout.jsonl", ".codex/rollout.jsonl"),
+            (
+                "pi/session.jsonl",
+                ".pi/agent/sessions/--tmp--/session.jsonl",
+            ),
+            (
+                "claude-code/session.jsonl",
+                ".claude/projects/-tmp-claude-tools/session.jsonl",
+            ),
+            (
+                "codex/rollout.jsonl",
+                ".codex/sessions/2026/07/01/rollout.jsonl",
+            ),
             ("opencode/opencode.db", ".local/share/opencode/opencode.db"),
             ("hermes/state.db", ".hermes/state.db"),
             (

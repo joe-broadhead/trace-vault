@@ -9,6 +9,7 @@ pub mod sqlite_rows;
 pub mod sqlite_snap;
 pub mod zstd_jsonl;
 
+pub use config::walk_root_refusal;
 pub use config::{
     bind_dsh_roots, machine_roots_in, provider_roots, refresh_roots, IngestConfig, MachineRoot,
     MachineRoots, MachineRootsOpts, RefusedRoot, RootOrigin, ENROLLABLE_PROVIDERS,

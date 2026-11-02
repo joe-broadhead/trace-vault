@@ -10,6 +10,10 @@
 | Support state | **tested** (fixture DB batch) |
 
 ## Discovery
+
+Paths are matched below the walk root, never as an absolute path. See
+[How discovery classifies a file](SUPPORT_MATRIX.md#how-discovery-classifies-a-file).
+
 `~/.local/share/opencode/opencode.db` (filename `opencode.db`).
 
 `context-pack --refresh` also includes a harness-relay bot store when

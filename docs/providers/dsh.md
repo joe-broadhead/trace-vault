@@ -15,6 +15,9 @@ harness-relay dispatches `dsh` from its agent factory. The on-disk log is `@deep
 
 ## Discovery
 
+Paths are matched below the walk root, never as an absolute path. See
+[How discovery classifies a file](SUPPORT_MATRIX.md#how-discovery-classifies-a-file).
+
 A canonical generation under `/.dsh/` or, for fixtures, `/providers/dsh/`:
 
 - `session.jsonl` is generation 0

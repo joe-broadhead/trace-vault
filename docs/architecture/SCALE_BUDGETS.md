@@ -12,7 +12,7 @@ it with `cargo test --release -p tv-store --test scale_budgets -- --ignored`.
 | Vault dir mode | 0700 |
 | DB/blob file mode | 0600 |
 
-Adversarial: deep `../` paths rejected; oversize lines fail per `max_record_bytes`.
+Adversarial: deep `../` paths rejected; a line over `max_record_bytes` (the adapter's declared limit by default) is hashed without buffering, quarantined as a stub over its byte range, and skipped.
 Search quotes every query term as an FTS5 phrase, so punctuation such as
 `foo-bar` or `src/main.rs` matches the words it contains. There is no LIKE
 fallback: an FTS error is returned to the caller, never an empty result.

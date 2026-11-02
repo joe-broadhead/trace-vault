@@ -3,8 +3,8 @@
 //!
 //! Found live: an `opencode2`-seeded handoff session was invisible to the vault
 //! (the adapter only read the v1 tables), so opencode2 could be a handoff
-//! *target* but never an *origin*. These v2 tables also store a seed's user text
-//! with a leading quote, which the marker detection must tolerate.
+//! *target* but never an *origin*. A seed's marker must be the first line of
+//! its first user message; a marker behind a quote is not a seed.
 
 use tempfile::tempdir;
 use tv_ingest::{ingest, IngestConfig};
@@ -22,7 +22,7 @@ fn write_grok_origin(root: &std::path::Path) {
     .unwrap();
 }
 
-fn write_v2_store(root: &std::path::Path, origin_session: &str) {
+fn write_v2_store(root: &std::path::Path, origin_session: &str, before_marker: &str) {
     let dir = root.join("opencode");
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("opencode.db");
@@ -44,9 +44,8 @@ fn write_v2_store(root: &std::path::Path, origin_session: &str) {
         [],
     )
     .unwrap();
-    // OpenCode v2 stores the seed user text with a leading quote before the marker.
     let user_text = format!(
-        "\"[trace-vault:handoff v1 pack={PACK} origin={origin_session} logical=ls_v2]\n\ncarried context"
+        "{before_marker}[trace-vault:handoff v1 pack={PACK} origin={origin_session} logical=ls_v2]\n\ncarried context"
     );
     let user_data = serde_json::json!({"time": {"created": 1000}, "text": user_text}).to_string();
     let assistant_data =
@@ -60,8 +59,7 @@ fn write_v2_store(root: &std::path::Path, origin_session: &str) {
     .unwrap();
 }
 
-#[test]
-fn opencode_v2_session_ingests_and_links_its_handoff() {
+fn ingest_v2_seed(before_marker: &str) -> (tempfile::TempDir, Vault, String, String) {
     let src = tempdir().unwrap();
     write_grok_origin(src.path());
     let vault_dir = tempdir().unwrap();
@@ -82,7 +80,7 @@ fn opencode_v2_session_ingests_and_links_its_handoff() {
         .unwrap();
 
     // Now add the v2 store, pointing at the real origin vault session id.
-    write_v2_store(src.path(), &origin_sid);
+    write_v2_store(src.path(), &origin_sid, before_marker);
     let out = ingest(&mut v, &cfg()).unwrap();
 
     // The v2 session resolves under the opencode provider.
@@ -110,7 +108,12 @@ fn opencode_v2_session_ingests_and_links_its_handoff() {
             )
         });
 
-    // And the quoted marker still produced the handoff edge from the origin.
+    (vault_dir, v, origin_sid, v2_sid)
+}
+
+#[test]
+fn opencode_v2_session_ingests_and_links_its_handoff() {
+    let (_dir, v, origin_sid, v2_sid) = ingest_v2_seed("  \n");
     let (from, to): (String, String) = v
         .conn()
         .query_row(
@@ -118,7 +121,21 @@ fn opencode_v2_session_ingests_and_links_its_handoff() {
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .expect("a handoff edge must be emitted despite the leading quote");
+        .expect("a marker after leading whitespace is a seed");
     assert_eq!(from, origin_sid);
     assert_eq!(to, v2_sid);
+}
+
+#[test]
+fn a_marker_behind_a_quote_is_not_a_seed() {
+    let (_dir, v, _, _) = ingest_v2_seed("\"");
+    let edges: i64 = v
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM edges WHERE edge_type='handoff'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(edges, 0, "only whitespace may precede the marker");
 }

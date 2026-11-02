@@ -91,7 +91,7 @@ and is the entire set. Ingest stays explicit.
   `state_dir` stays `openclaw`. Roots the vault already tracks are ingested
   without forcing a provider. A non-empty `--refresh-root` replaces that set
   and is not forced. Handing off a
-  `pi` origin ingests `~/.pi` when that directory exists, and also every root
+  `pi` origin ingests `~/.pi/agent/sessions` when that directory exists, and also every root
   this vault already tracks. It does not discover an unrelated home. An `opencode` origin also includes each
   harness-relay bot OpenCode directory named by `assistant_root` in
   `~/.harness-relay/bots/*.toml`, when that directory exists. Goose refreshes
@@ -128,11 +128,26 @@ refresh right after a turn is cheap.
 
 ## Handoff lineage and deletion
 
-A seeded session's first prompt begins with an in-band marker
+A seeded session's first user message begins with an in-band marker
 (`[trace-vault:handoff v1 pack=… origin=… logical=…]`). On ingest, trace-vault turns
 it into a canonical `handoff` edge from the origin session to the seeded session,
 and tags the session with its logical id. This makes the handoff *evidence*, not a
 side claim.
+
+The marker counts only where a harness-relay seed puts it:
+
+- It must be the whole **first line** of the message. Only whitespace may come
+  before it; a quote, a code fence, or other text means the message is about a
+  marker, not a seed.
+- The message must be the session's **first user-authored message**: role
+  `user`, typed by the user. Tool output, file contents a tool read, harness
+  injections (Codex instructions and environment context, Claude meta lines),
+  subagent prompts, and assistant text never count, and neither does any later
+  message. A JSONL source keeps this on its cursor, so a message appended after
+  an earlier pass is still not the first.
+
+A marker anywhere else is ingested as ordinary text and creates no edge, no
+logical session, and no deletion cascade.
 
 - A handoff origin that was never ingested is reported as **incompleteness**
   (`handoff_origin_orphans`, exit 2), not corruption — the seed is still valid.

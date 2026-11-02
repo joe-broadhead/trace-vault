@@ -85,9 +85,11 @@ Installing the binary does nothing until `enroll --commit`. `enroll` without
 `--commit` only previews. `enroll --commit` writes `enrollment.json` with
 `bootstrap` `in_progress` before the pass, installs the optional external
 oneshot unless `--no-supervisor` is set or the host is Windows, then ingests.
-`bootstrap` becomes `complete` only after that pass exits 0. A killed pass
-leaves the policy so `sync --enrolled` can resume. A file with no `bootstrap`
-field is already complete. `--provider-interval provider=seconds` is optional
+`bootstrap` becomes `complete` after that pass exits 0, or after the first
+`sync --enrolled` without `--root` that exits 0. A killed pass leaves the
+policy so `sync --enrolled` can resume. A file with no `bootstrap` field is
+already complete. Each enrolled root is read only by its own provider. The
+unit sets no log paths; `supervisor.log` in the vault records each pass. `--provider-interval provider=seconds` is optional
 and repeatable (minimum 15). The unit still fires at `--interval-secs`.
 `sync --enrolled` skips a listed provider until its own interval has elapsed.
 That decision uses `enrollment-attempts.json` beside the vault and does not

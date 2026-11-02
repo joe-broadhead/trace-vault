@@ -1,4 +1,5 @@
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -9,23 +10,44 @@ use tv_domain::source::SourceCursor;
 pub enum JsonlError {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
-    #[error("record exceeds max size {0}")]
-    TooLarge(usize),
 }
 
+/// One line's bytes and hash. The adapter parses them; the reader does not.
 #[derive(Debug, Clone)]
 pub struct JsonlRecord {
     pub byte_start: u64,
     pub byte_end: u64,
     pub line_bytes: Vec<u8>,
     pub content_hash: ContentHash,
-    pub json: Result<Value, String>,
+}
+
+/// A line longer than the record limit. Its bytes were hashed while they
+/// were skipped and never held in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OversizedLine {
+    pub byte_start: u64,
+    /// Past the newline, like [`JsonlRecord::byte_end`].
+    pub byte_end: u64,
+    /// SHA-256 hex of the bytes before the newline.
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum JsonlItem {
+    Record(JsonlRecord),
+    Oversized(OversizedLine),
 }
 
 pub struct JsonlReader {
     reader: BufReader<File>,
     pos: u64,
     max_record_bytes: usize,
+}
+
+/// One line read up to its newline or EOF. `Oversized` holds the running hash.
+enum LineRead {
+    Buffered(Vec<u8>),
+    Oversized(Sha256),
 }
 
 impl JsonlReader {
@@ -41,6 +63,8 @@ impl JsonlReader {
         let len = file.metadata()?.len();
         let start = if start > len { 0 } else { start };
         file.seek(SeekFrom::Start(start))?;
+        // `max_record_bytes` of zero would turn every line into an oversized stub.
+        let max_record_bytes = max_record_bytes.max(1);
         Ok(Self {
             reader: BufReader::new(file),
             pos: start,
@@ -52,17 +76,72 @@ impl JsonlReader {
         self.pos
     }
 
-    pub fn next_record(&mut self) -> Result<Option<JsonlRecord>, JsonlError> {
-        let mut buf = Vec::new();
+    /// Read up to and including the next newline. Past `max_record_bytes` the
+    /// rest of the line is hashed, not buffered, so one huge line cannot
+    /// exhaust memory. Returns the bytes consumed and whether a newline ended them.
+    fn read_line_bounded(&mut self) -> Result<(LineRead, u64, bool), JsonlError> {
+        let mut line = LineRead::Buffered(Vec::new());
+        let mut total = 0u64;
+        loop {
+            let available = self.reader.fill_buf()?;
+            if available.is_empty() {
+                return Ok((line, total, false));
+            }
+            let newline = available.iter().position(|&b| b == b'\n');
+            let n = newline.map_or(available.len(), |i| i + 1);
+            let chunk = &available[..n];
+            // The hash covers the line's content, not its newline.
+            let content = &available[..newline.unwrap_or(n)];
+            total += n as u64;
+            line = match line {
+                LineRead::Buffered(mut buf) if buf.len() + n <= self.max_record_bytes => {
+                    buf.extend_from_slice(chunk);
+                    LineRead::Buffered(buf)
+                }
+                LineRead::Buffered(buf) => {
+                    let mut hasher = Sha256::new();
+                    hasher.update(&buf);
+                    hasher.update(content);
+                    LineRead::Oversized(hasher)
+                }
+                LineRead::Oversized(mut hasher) => {
+                    hasher.update(content);
+                    LineRead::Oversized(hasher)
+                }
+            };
+            self.reader.consume(n);
+            if newline.is_some() {
+                return Ok((line, total, true));
+            }
+        }
+    }
+
+    pub fn next_item(&mut self) -> Result<Option<JsonlItem>, JsonlError> {
         let start = self.pos;
-        let n = self.reader.read_until(b'\n', &mut buf)?;
+        let (line, n, had_newline) = self.read_line_bounded()?;
         if n == 0 {
             return Ok(None);
         }
-        if buf.len() > self.max_record_bytes {
-            return Err(JsonlError::TooLarge(buf.len()));
-        }
-        let had_newline = buf.ends_with(b"\n");
+        let buf = match line {
+            LineRead::Buffered(buf) => buf,
+            LineRead::Oversized(_) if !had_newline => {
+                // Possibly still being written: wait for its newline.
+                self.reader.seek(SeekFrom::Start(start))?;
+                return Ok(None);
+            }
+            LineRead::Oversized(hasher) => {
+                self.pos += n;
+                return Ok(Some(JsonlItem::Oversized(OversizedLine {
+                    byte_start: start,
+                    byte_end: self.pos,
+                    sha256: hasher
+                        .finalize()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect(),
+                })));
+            }
+        };
         // Strip trailing newline if present for JSON parse.
         let mut line = buf;
         if had_newline {
@@ -75,15 +154,14 @@ impl JsonlReader {
             if had_newline {
                 // Emit an explicit blank-span record so verification has no gap
                 // (audit re-P1-3: blank/delimiter bytes must be accounted).
-                self.pos += n as u64;
+                self.pos += n;
                 let content_hash = ContentHash::sha256_bytes(b"\n");
-                return Ok(Some(JsonlRecord {
+                return Ok(Some(JsonlItem::Record(JsonlRecord {
                     byte_start: start,
                     byte_end: self.pos,
                     line_bytes: b"\n".to_vec(),
                     content_hash,
-                    json: Err("blank_line".into()),
-                }));
+                })));
             }
             // Empty partial at EOF — wait.
             self.reader.seek(SeekFrom::Start(start))?;
@@ -107,25 +185,20 @@ impl JsonlReader {
             // Valid final record without newline — ingest it.
         }
 
-        self.pos += n as u64;
+        self.pos += n;
         let content_hash = ContentHash::sha256_bytes(&line);
-        let json = match std::str::from_utf8(&line) {
-            Ok(s) => serde_json::from_str(s).map_err(|e| e.to_string()),
-            Err(_) => Err(format!("invalid utf-8 at {start}")),
-        };
-        Ok(Some(JsonlRecord {
+        Ok(Some(JsonlItem::Record(JsonlRecord {
             byte_start: start,
             byte_end: self.pos,
             line_bytes: line,
             content_hash,
-            json,
-        }))
+        })))
     }
 }
 
 /// Chunk size for full consumed-prefix commitment (audit re-P0-4).
 /// Entire prefix `[0, cursor_pos)` is hashed as consecutive chunks — not samples.
-pub(crate) const PREFIX_CHUNK_BYTES: u64 = 65_536;
+const PREFIX_CHUNK_BYTES: u64 = 65_536;
 
 /// Cryptographic commitment over the entire consumed JSONL prefix.
 ///
@@ -138,6 +211,8 @@ pub fn cursor_boundary_digest(path: &Path, cursor_pos: u64) -> Result<String, Js
     if cursor_pos == 0 {
         return Ok(String::new());
     }
+    #[cfg(test)]
+    PREFIX_DIGESTS.with(|n| n.set(n.get() + 1));
     let mut f = File::open(path)?;
     let meta = f.metadata()?;
     if meta.len() < cursor_pos {
@@ -174,6 +249,17 @@ pub fn cursor_boundary_digest(path: &Path, cursor_pos: u64) -> Result<String, Js
     }
     let root = ContentHash::sha256_bytes(&chunk_hashes);
     Ok(format!("v3:{cursor_pos}:{n_chunks}:{}", root.hex))
+}
+
+#[cfg(test)]
+thread_local! {
+    static PREFIX_DIGESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Prefix digests computed on this thread (tests only).
+#[cfg(test)]
+pub(crate) fn prefix_digests() -> u64 {
+    PREFIX_DIGESTS.with(|n| n.get())
 }
 
 /// Fingerprint file for generation tracking.
@@ -236,6 +322,17 @@ mod tests {
     use tempfile::NamedTempFile;
     use tv_domain::source::SourceCursor;
 
+    fn next_record(r: &mut JsonlReader) -> Option<JsonlRecord> {
+        match r.next_item().unwrap()? {
+            JsonlItem::Record(rec) => Some(rec),
+            JsonlItem::Oversized(o) => panic!("unexpected oversized line {o:?}"),
+        }
+    }
+
+    fn json(rec: JsonlRecord) -> Value {
+        serde_json::from_slice(&rec.line_bytes).unwrap()
+    }
+
     #[test]
     fn resume_from_cursor() {
         let mut f = NamedTempFile::new().unwrap();
@@ -243,8 +340,8 @@ mod tests {
         writeln!(f, r#"{{"id":2}}"#).unwrap();
         f.flush().unwrap();
         let mut r = JsonlReader::open(f.path(), &SourceCursor::start(), 1024 * 1024).unwrap();
-        let a = r.next_record().unwrap().unwrap();
-        assert!(a.json.is_ok());
+        let a = next_record(&mut r).unwrap();
+        assert!(serde_json::from_slice::<Value>(&a.line_bytes).is_ok());
         let pos = r.position();
         let cur = SourceCursor {
             position: pos.to_string(),
@@ -252,9 +349,9 @@ mod tests {
             content_fingerprint: None,
         };
         let mut r2 = JsonlReader::open(f.path(), &cur, 1024 * 1024).unwrap();
-        let b = r2.next_record().unwrap().unwrap();
-        assert_eq!(b.json.unwrap()["id"], 2);
-        assert!(r2.next_record().unwrap().is_none());
+        let b = next_record(&mut r2).unwrap();
+        assert_eq!(json(b)["id"], 2);
+        assert!(next_record(&mut r2).is_none());
     }
 
     #[test]
@@ -265,10 +362,10 @@ mod tests {
         write!(f, r#"{{"id":2,"partial":"#).unwrap(); // incomplete at EOF
         f.flush().unwrap();
         let mut r = JsonlReader::open(f.path(), &SourceCursor::start(), 1024 * 1024).unwrap();
-        let a = r.next_record().unwrap().unwrap();
-        assert_eq!(a.json.unwrap()["id"], 1);
+        let a = next_record(&mut r).unwrap();
+        assert_eq!(json(a)["id"], 1);
         let pos_after = r.position();
-        assert!(r.next_record().unwrap().is_none());
+        assert!(next_record(&mut r).is_none());
         assert_eq!(
             r.position(),
             pos_after,
@@ -284,10 +381,49 @@ mod tests {
         write!(f, r#"{{"id":2,"done":true}}"#).unwrap(); // valid JSON, no trailing \n
         f.flush().unwrap();
         let mut r = JsonlReader::open(f.path(), &SourceCursor::start(), 1024 * 1024).unwrap();
-        assert_eq!(r.next_record().unwrap().unwrap().json.unwrap()["id"], 1);
-        let b = r.next_record().unwrap().unwrap();
-        assert_eq!(b.json.unwrap()["id"], 2);
-        assert!(r.next_record().unwrap().is_none());
+        assert_eq!(json(next_record(&mut r).unwrap())["id"], 1);
+        let b = next_record(&mut r).unwrap();
+        assert_eq!(json(b)["id"], 2);
+        assert!(next_record(&mut r).is_none());
+    }
+
+    #[test]
+    fn oversized_line_is_hashed_as_a_stub_and_the_reader_moves_on() {
+        let mut f = NamedTempFile::new().unwrap();
+        let big = format!(r#"{{"blob":"{}"}}"#, "x".repeat(200));
+        writeln!(f, r#"{{"id":1}}"#).unwrap();
+        writeln!(f, "{big}").unwrap();
+        writeln!(f, r#"{{"id":3}}"#).unwrap();
+        f.flush().unwrap();
+        let mut r = JsonlReader::open(f.path(), &SourceCursor::start(), 64).unwrap();
+        assert_eq!(json(next_record(&mut r).unwrap())["id"], 1);
+        let start = r.position();
+        let Some(JsonlItem::Oversized(o)) = r.next_item().unwrap() else {
+            panic!("the long line must come back as an oversized stub");
+        };
+        assert_eq!(o.byte_start, start);
+        assert_eq!(o.byte_end, start + big.len() as u64 + 1);
+        assert_eq!(o.sha256, ContentHash::sha256_bytes(big.as_bytes()).hex);
+        assert_eq!(r.position(), o.byte_end, "the cursor must move past it");
+        assert_eq!(json(next_record(&mut r).unwrap())["id"], 3);
+        assert!(r.next_item().unwrap().is_none());
+    }
+
+    #[test]
+    fn oversized_line_without_newline_waits() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(f, r#"{{"id":1}}"#).unwrap();
+        write!(f, r#"{{"blob":"{}"}}"#, "x".repeat(200)).unwrap();
+        f.flush().unwrap();
+        let mut r = JsonlReader::open(f.path(), &SourceCursor::start(), 64).unwrap();
+        next_record(&mut r).unwrap();
+        let pos = r.position();
+        assert!(r.next_item().unwrap().is_none());
+        assert_eq!(
+            r.position(),
+            pos,
+            "a line still being written must not advance"
+        );
     }
 
     #[test]

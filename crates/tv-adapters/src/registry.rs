@@ -87,7 +87,7 @@ mod tests {
             )
         };
         assert_eq!(flag("pi"), (true, false, true));
-        assert_eq!(flag("claude-code"), (true, false, true));
+        assert_eq!(flag("claude-code"), (true, true, true));
         assert_eq!(flag("codex"), (false, false, true));
         assert_eq!(flag("grok"), (false, false, true));
         assert_eq!(flag("opencode"), (true, false, false));

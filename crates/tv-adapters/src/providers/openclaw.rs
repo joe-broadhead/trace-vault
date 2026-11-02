@@ -1,8 +1,8 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
-    apply_handoff_to_emissions, emit_event, emit_session, event_id, file_session_key, jsonl_base,
-    open_ro, raw_envelope, recall_file_session, remember_file_session, rowid_coord, session_id,
-    table_exists, time_cell, with_session_times,
+    apply_handoff_if_first, emit_event, emit_session, event_id, file_session_key, jsonl_base,
+    message_leading_text, open_ro, raw_envelope, recall_file_session, remember_file_session,
+    rowid_coord, session_id, table_exists, time_cell, typed_message_user_text, with_session_times,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use serde_json::{json, Value};
@@ -13,6 +13,24 @@ use tv_domain::source::SourceCursor;
 
 /// OpenClaw: SQLite gateway/agent state + legacy JSONL session transcripts.
 pub struct OpenClawAdapter;
+
+/// Replay row types that carry the user's prompt.
+const ACP_USER_TYPES: &str = "'user', 'user_message', 'user_message_chunk'";
+
+/// Text of a user prompt in the ACP replay log: a user row type, or a
+/// `message` row whose role is `user`.
+fn acp_user_text<'a>(ty: &str, data: &'a Value) -> Option<&'a str> {
+    let user_row = matches!(ty, "user" | "user_message" | "user_message_chunk")
+        || (ty == "message" && data.get("role").and_then(|r| r.as_str()) == Some("user"));
+    if !user_row {
+        return None;
+    }
+    data.get("text")
+        .and_then(|t| t.as_str())
+        .or_else(|| data.pointer("/content/text").and_then(|t| t.as_str()))
+        .or_else(|| data.get("content").and_then(message_leading_text))
+        .or(Some(""))
+}
 
 impl Adapter for OpenClawAdapter {
     fn name(&self) -> &str {
@@ -68,6 +86,7 @@ impl Adapter for OpenClawAdapter {
             "openclaw",
             "openclaw-jsonl-v3",
             parser,
+            typed_message_user_text,
             |v, hash, provider| {
                 let ty = v
                     .get("type")
@@ -199,7 +218,7 @@ impl Adapter for OpenClawAdapter {
                             &raw_id,
                             "openclaw",
                             &sid,
-                            Some(sess),
+                            Some(sess.clone()),
                             None,
                             json!({"source":"openclaw-sqlite"}),
                         ),
@@ -219,7 +238,21 @@ impl Adapter for OpenClawAdapter {
                         None,
                     ),
                 ];
-                apply_handoff_to_emissions(&data, &mut batch);
+                apply_handoff_if_first(
+                    acp_user_text(&ty, &data),
+                    || {
+                        let sql = format!(
+                            "SELECT NOT EXISTS (SELECT 1 FROM acp_replay_events
+                             WHERE session_id=?1 AND rowid < ?2
+                               AND (type IN ({ACP_USER_TYPES})
+                                    OR (type='message' AND payload LIKE '%\"role\":\"user\"%')))"
+                        );
+                        Ok(conn.query_row(&sql, rusqlite::params![sess, rowid], |r| {
+                            r.get::<_, bool>(0)
+                        })?)
+                    },
+                    &mut batch,
+                );
                 ems.extend(batch);
                 raws.push(env);
             }
@@ -270,7 +303,7 @@ impl Adapter for OpenClawAdapter {
                     .filter(|p| !p.is_empty())
                     .map(|p| session_id(&ctx.installation_id, "openclaw", p));
                 let eid = event_id(&sid, &["subagent", &id]);
-                let mut batch = vec![
+                let batch = vec![
                     emit_session(
                         &raw_id,
                         "openclaw",
@@ -292,7 +325,6 @@ impl Adapter for OpenClawAdapter {
                         None,
                     ),
                 ];
-                apply_handoff_to_emissions(&payload, &mut batch);
                 ems.extend(batch);
                 raws.push(env);
             }

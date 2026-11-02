@@ -75,8 +75,8 @@ fn turn_ids(vault: &Vault) -> Vec<String> {
 #[test]
 fn enrolled_ingest_does_not_append_installation_roots() {
     let home = tempfile::tempdir().expect("home");
-    let pi = copy_fixture_root(home.path(), ".pi", "pi/session.jsonl");
-    let claude = copy_fixture_root(home.path(), ".claude", "claude-code/session.jsonl");
+    let pi = copy_fixture_root(home.path(), ".pi/agent/sessions", "pi/session.jsonl");
+    let claude = copy_fixture_root(home.path(), ".claude/projects", "claude-code/session.jsonl");
     let dir = tempfile::tempdir().expect("vault");
     let mut vault = must(Vault::init(dir.path()), "init vault");
 
@@ -117,8 +117,8 @@ fn enrolled_ingest_does_not_append_installation_roots() {
 #[test]
 fn second_vault_open_succeeds_between_enrolled_roots() {
     let home = tempfile::tempdir().expect("home");
-    let pi = copy_fixture_root(home.path(), ".pi", "pi/session.jsonl");
-    let claude = copy_fixture_root(home.path(), ".claude", "claude-code/session.jsonl");
+    let pi = copy_fixture_root(home.path(), ".pi/agent/sessions", "pi/session.jsonl");
+    let claude = copy_fixture_root(home.path(), ".claude/projects", "claude-code/session.jsonl");
     let dir = tempfile::tempdir().expect("vault");
     let vault_path = dir.path().to_path_buf();
 
@@ -141,8 +141,8 @@ fn second_vault_open_succeeds_between_enrolled_roots() {
 #[test]
 fn derived_rebuild_runs_at_most_once_per_pass() {
     let home = tempfile::tempdir().expect("home");
-    let pi = copy_fixture_root(home.path(), ".pi", "pi/session.jsonl");
-    let claude = copy_fixture_root(home.path(), ".claude", "claude-code/session.jsonl");
+    let pi = copy_fixture_root(home.path(), ".pi/agent/sessions", "pi/session.jsonl");
+    let claude = copy_fixture_root(home.path(), ".claude/projects", "claude-code/session.jsonl");
     let dir = tempfile::tempdir().expect("vault");
     let mut vault = must(Vault::init(dir.path()), "init vault");
     assert!(!must(vault.has_derivation(), "has_derivation"));
@@ -207,11 +207,11 @@ fn derived_rebuild_runs_at_most_once_per_pass() {
 #[test]
 fn one_root_snapshot_error_does_not_drop_the_other() {
     let home = tempfile::tempdir().expect("home");
-    let pi = copy_fixture_root(home.path(), ".pi", "pi/session.jsonl");
+    let pi = copy_fixture_root(home.path(), ".pi/agent/sessions", "pi/session.jsonl");
     let bad_dir = home.path().join("bad-sqlite");
-    std::fs::create_dir_all(&bad_dir).expect("bad dir");
+    std::fs::create_dir_all(bad_dir.join("opencode")).expect("bad dir");
     std::fs::write(
-        bad_dir.join("not-a-db.sqlite"),
+        bad_dir.join("opencode/not-a-db.db"),
         b"this is not a sqlite database",
     )
     .expect("bad sqlite");
@@ -225,7 +225,7 @@ fn one_root_snapshot_error_does_not_drop_the_other() {
         outcome
             .errors
             .iter()
-            .any(|err| err.starts_with("snapshot ") && err.contains("not-a-db.sqlite")),
+            .any(|err| err.starts_with("snapshot ") && err.contains("not-a-db.db")),
         "expected the existing snapshot error, got {:?}",
         outcome.errors
     );
@@ -245,8 +245,8 @@ fn one_root_snapshot_error_does_not_drop_the_other() {
 #[test]
 fn recording_ingest_puts_the_root_in_known_roots() {
     let home = tempfile::tempdir().expect("home");
-    let pi = copy_fixture_root(home.path(), ".pi", "pi/session.jsonl");
-    let claude = copy_fixture_root(home.path(), ".claude", "claude-code/session.jsonl");
+    let pi = copy_fixture_root(home.path(), ".pi/agent/sessions", "pi/session.jsonl");
+    let claude = copy_fixture_root(home.path(), ".claude/projects", "claude-code/session.jsonl");
     let dir = tempfile::tempdir().expect("vault");
     let mut vault = must(Vault::init(dir.path()), "init vault");
 

@@ -28,7 +28,8 @@ vjson() { "$BIN" --json --vault "$VAULT" verify; }
 field() { python3 -c "import sys,json; print(json.load(sys.stdin)['$1'])"; }
 
 "$BIN" --vault "$VAULT" init >/dev/null
-"$BIN" --vault "$VAULT" ingest --root "$SRC" --rebuild >/dev/null
+# The fixture belongs to no provider: read it with the generic reference adapter.
+"$BIN" --vault "$VAULT" ingest --root "$SRC" --include-unrecognized --rebuild >/dev/null
 BASE_EVENT=$(vjson | field event_count)
 BASE_OCC=$(vjson | field occurrence_count)
 
@@ -37,7 +38,7 @@ BASE_OCC=$(vjson | field occurrence_count)
 # `-i` (macOS), GNU sed accepts the same spelling.
 sed -i.bak 's/"testing"/"tasting"/' "$SRC/rewrite-doublecount.jsonl"
 rm -f "$SRC/rewrite-doublecount.jsonl.bak"
-"$BIN" --vault "$VAULT" ingest --root "$SRC" >/dev/null
+"$BIN" --vault "$VAULT" ingest --root "$SRC" --include-unrecognized >/dev/null
 
 AFTER_EVENT=$(vjson | field event_count)
 AFTER_OCC=$(vjson | field occurrence_count)

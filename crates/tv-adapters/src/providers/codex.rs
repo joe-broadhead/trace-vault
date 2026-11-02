@@ -1,16 +1,51 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     emit_event, emit_session, emit_tool, event_id, file_session_key, jsonl_base,
-    recall_file_session, remember_file_session, session_id, tool_id_by_call,
+    message_leading_text, recall_file_session, remember_file_session, session_id, tool_id_by_call,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
-use serde_json::json;
+use serde_json::{json, Value};
 use tv_domain::canonical::CanonicalEmission;
 use tv_domain::hash::{ContentHash, HashAlgo};
 use tv_domain::raw::{ParseState, RawRecordEnvelope};
 use tv_domain::source::SourceCursor;
 
 pub struct CodexAdapter;
+
+/// Prefixes of the user-role messages Codex injects before the prompt:
+/// repository instructions and environment context.
+const CODEX_INJECTED: &[&str] = &[
+    "<user_instructions>",
+    "<environment_context>",
+    "<INSTRUCTIONS>",
+    "# AGENTS.md instructions",
+];
+
+/// Text of a prompt the user gave: a `user` message item or a `user_message`
+/// event. Injected instructions and context are not the user's prompt.
+fn codex_user_text(v: &Value) -> Option<&str> {
+    let payload = v.get("payload")?;
+    let outer = v.get("type").and_then(|t| t.as_str())?;
+    let inner = payload.get("type").and_then(|t| t.as_str())?;
+    let text = match (outer, inner) {
+        ("response_item", "message") => {
+            if payload.get("role").and_then(|r| r.as_str()) != Some("user") {
+                return None;
+            }
+            message_leading_text(payload.get("content")?)?
+        }
+        ("event_msg", "user_message") => payload.get("message").and_then(|m| m.as_str())?,
+        _ => return None,
+    };
+    let start = text.trim_start();
+    if CODEX_INJECTED
+        .iter()
+        .any(|prefix| start.starts_with(prefix))
+    {
+        return None;
+    }
+    Some(text)
+}
 
 /// Resolve native session for a Codex rollout line.
 /// Uses stateful file session context after session_meta (audit re-P1 / re-P0-8).
@@ -109,6 +144,7 @@ impl Adapter for CodexAdapter {
             "codex",
             "codex-rollout-v1",
             parser,
+            codex_user_text,
             |v, hash, provider| {
                 let outer = v
                     .get("type")

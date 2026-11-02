@@ -25,9 +25,9 @@ live dogfood.
 
 | harness-relay agent | trace-vault provider | Class | Refresh roots | What is stored |
 | --- | --- | --- | --- | --- |
-| `pi` | `pi` | GA | `~/.pi` | Sessions, events, and paired tools. No subagent row. |
-| `claude` | `claude-code` | GA | `~/.claude` | Sessions, events, paired tools, and a parent link from `parentUuid`. |
-| `codex` | `codex` | Supported | `~/.codex` | Shallow session model. Pairs `function_call`, `custom_tool_call`, and `tool_search_call` on `payload.call_id`. `forked_from_id` stays unlinked. No native branch or subagent link. Parser 0.2.2. |
+| `pi` | `pi` | GA | `~/.pi/agent/sessions` | Sessions, events, and paired tools. No subagent row. |
+| `claude` | `claude-code` | GA | `~/.claude/projects` | Sessions, events, paired tools, and a parent link from `parentUuid`. A subagent sidechain is a child session with `parent_session_id`. Events order by timestamp, then byte offset. Parser 0.3.0. |
+| `codex` | `codex` | Supported | `~/.codex/sessions`, `~/.codex/archived_sessions` | Shallow session model. Pairs `function_call`, `custom_tool_call`, and `tool_search_call` on `payload.call_id`. `forked_from_id` stays unlinked. No native branch or subagent link. Parser 0.2.2. |
 | `grok` | `grok` | GA | `~/.grok/sessions` | Events and chat history. Paired tools on `call_id` or `tool_call_id`. No subagent link. Usage tick scale is provisional. Parser 0.2.1. |
 | `opencode` | `opencode` | GA | Desktop store, plus each harness-relay bot store below | v1 `session` / `message` / `part` / `event` when those tables exist, and v2 `session_v2` / `session_message`. Parts are events. No paired tool row. `parent_id` and `session_v2.parent_id` are the session parent. `fork_session_id` is not. Unix-millisecond clocks become RFC3339. Parser 0.2.2. |
 | `opencode2` | `opencode` | GA | Same as `opencode` | harness-relay still maps this removed selector onto `opencode`. The store family is the same. |

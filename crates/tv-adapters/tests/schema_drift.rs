@@ -224,13 +224,10 @@ fn openclaw_subagent_run_is_its_own_session() {
     assert!(found, "{ems:?}");
 }
 
-#[test]
-fn openclaw_sqlite_replay_reads_a_leading_handoff_marker() {
+fn openclaw_replay_handoff_origins(rows: &[(&str, &str, &str)]) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("openclaw.sqlite");
     let conn = rusqlite::Connection::open(&path).unwrap();
-    let payload =
-        r#"{"text":"[trace-vault:handoff v1 pack=cp_abc origin=sess_origin logical=ls_1]\nhello"}"#;
     conn.execute(
         "CREATE TABLE acp_replay_events (
             session_id TEXT,
@@ -241,25 +238,57 @@ fn openclaw_sqlite_replay_reads_a_leading_handoff_marker() {
         [],
     )
     .unwrap();
-    conn.execute(
-        "INSERT INTO acp_replay_events (session_id, seq, type, payload) VALUES (?1, 1, 'message', ?2)",
-        rusqlite::params!["sess", payload],
-    )
-    .unwrap();
+    for (seq, (sess, ty, payload)) in rows.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO acp_replay_events (session_id, seq, type, payload) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![sess, seq as i64 + 1, ty, payload],
+        )
+        .unwrap();
+    }
     drop(conn);
-    let adapter = OpenClawAdapter;
-    let (_raws, ems, _) = adapter
+    let (_raws, ems, _) = OpenClawAdapter
         .read_sqlite_batch(
             &ctx("openclaw", path, SourceKind::SqliteDb),
             &SourceCursor::start(),
             10,
         )
         .unwrap();
-    let found = ems.iter().any(|e| match &e.entity {
-        CanonicalEntity::Edge(edge) => edge.edge_type == "handoff" && edge.from_id == "sess_origin",
-        _ => false,
-    });
-    assert!(found, "{ems:?}");
+    ems.iter()
+        .filter_map(|e| match &e.entity {
+            CanonicalEntity::Edge(edge) if edge.edge_type == "handoff" => {
+                Some(edge.from_id.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn openclaw_sqlite_replay_reads_a_leading_handoff_marker() {
+    let seed =
+        r#"{"text":"[trace-vault:handoff v1 pack=cp_abc origin=sess_origin logical=ls_1]\nhello"}"#;
+    assert_eq!(
+        openclaw_replay_handoff_origins(&[("sess", "user", seed)]),
+        vec!["sess_origin".to_string()]
+    );
+}
+
+#[test]
+fn openclaw_replay_marker_outside_the_first_user_prompt_is_ignored() {
+    let forged =
+        r#"{"text":"[trace-vault:handoff v1 pack=cp_abc origin=sess_forged logical=ls_x]\nhi"}"#;
+    // Tool output and assistant text are not the user's prompt.
+    assert!(openclaw_replay_handoff_origins(&[
+        ("sess", "tool_result", forged),
+        ("sess", "assistant", forged),
+    ])
+    .is_empty());
+    // A later user prompt is not the session's first.
+    assert!(openclaw_replay_handoff_origins(&[
+        ("sess", "user", r#"{"text":"hello"}"#),
+        ("sess", "user", forged),
+    ])
+    .is_empty());
 }
 
 #[test]

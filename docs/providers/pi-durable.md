@@ -13,6 +13,9 @@ This is not the `pi` adapter. `@earendil-works/pi-durable` 1.3.0 writes its own 
 
 ## Discovery
 
+Paths are matched below the walk root, never as an absolute path. See
+[How discovery classifies a file](SUPPORT_MATRIX.md#how-discovery-classifies-a-file).
+
 A `.sqlite`, `.sqlite3`, or `.db` file whose path contains `/pi-durable/sessions/` or, for fixtures, `/providers/pi-durable/`.
 
 `context-pack --refresh` includes `~/.harness-relay/pi-durable/sessions` when that directory exists, and `<assistant_root>/.harness-relay/pi-durable/sessions` for each `assistant_root` in `~/.harness-relay/bots/*.toml` when that directory exists. Comments are ignored. A leading `~/` in `assistant_root` expands to the home directory. `~user` is not expanded. Retired profile directories are not scanned.

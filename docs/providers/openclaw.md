@@ -10,6 +10,10 @@
 | Support state | **Supported** (fixture contract) |
 
 ## Discovery
+
+Paths are matched below the walk root, never as an absolute path. See
+[How discovery classifies a file](SUPPORT_MATRIX.md#how-discovery-classifies-a-file).
+
 `~/.openclaw/**/*.sqlite`, `**/sessions/*.jsonl`.
 
 OpenClaw 2026.9.9 (`bcfc888`) was installed on 2026-10-20. `~/.openclaw` held an install and an empty `state/`. No sqlite or JSONL was there to check, so this page does not describe a live schema beyond the fixture contract.

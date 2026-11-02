@@ -8,8 +8,8 @@
 
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
-    apply_handoff_to_emissions, emit_event, emit_session, emit_tool, event_id, open_ro,
-    raw_envelope, rowid_coord, session_id, table_exists, tool_id,
+    apply_handoff_if_first, emit_event, emit_session, emit_tool, event_id, message_leading_text,
+    open_ro, raw_envelope, rowid_coord, session_id, table_exists, tool_id,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use serde_json::{json, Value};
@@ -148,7 +148,7 @@ impl Adapter for PiDurableAdapter {
                     let parent = parent_native
                         .as_deref()
                         .map(|p| session_id(&ctx.installation_id, "pi-durable", p));
-                    let mut batch = vec![emit_session(
+                    let batch = vec![emit_session(
                         &raw_id,
                         "pi-durable",
                         &sid,
@@ -156,7 +156,6 @@ impl Adapter for PiDurableAdapter {
                         parent,
                         value.clone(),
                     )];
-                    apply_handoff_to_emissions(&value, &mut batch);
                     ems.extend(batch);
                 }
                 raws.push(env);
@@ -296,7 +295,11 @@ impl Adapter for PiDurableAdapter {
                             }
                         }
                     }
-                    apply_handoff_to_emissions(&value, &mut batch);
+                    apply_handoff_if_first(
+                        entry_user_text(&value),
+                        || first_user_entry(&conn, conversation_id, rowid),
+                        &mut batch,
+                    );
                     ems.extend(batch);
                 }
                 raws.push(env);
@@ -314,6 +317,39 @@ impl Adapter for PiDurableAdapter {
             },
         ))
     }
+}
+
+/// Text of a `user` entry's user message.
+fn entry_user_text(entry: &Value) -> Option<&str> {
+    if entry.get("kind").and_then(|k| k.as_str()) != Some("user") {
+        return None;
+    }
+    let message = entry
+        .get("model")?
+        .as_array()?
+        .iter()
+        .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))?;
+    message_leading_text(message.get("content")?)
+}
+
+/// No earlier entry in the conversation is a user message.
+fn first_user_entry(
+    conn: &rusqlite::Connection,
+    conversation_id: i64,
+    rowid: i64,
+) -> Result<bool, AdapterError> {
+    let mut stmt =
+        conn.prepare("SELECT record FROM entries WHERE conversation_id=?1 AND rowid < ?2")?;
+    let rows = stmt.query_map(rusqlite::params![conversation_id, rowid], |r| {
+        r.get::<_, String>(0)
+    })?;
+    for row in rows {
+        let earlier = serde_json::from_str::<Value>(&row?).ok();
+        if earlier.as_ref().and_then(entry_user_text).is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 struct Conv {

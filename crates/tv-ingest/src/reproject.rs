@@ -19,6 +19,9 @@ pub struct ReprojectReport {
     pub mismatches: Vec<String>,
     pub adapters_missing: u64,
     pub skipped_no_payload: u64,
+    /// JSONL raws sealed by an older parser version. Their ids may differ from
+    /// what the current adapter derives, so they get the structural check.
+    pub parser_drift: u64,
 }
 
 fn parse_byte_coord(coord: &str) -> Option<(u64, u64)> {
@@ -39,6 +42,7 @@ pub fn reproject_compare(vault: &Vault) -> Result<ReprojectReport, String> {
         mismatches: Vec::new(),
         adapters_missing: 0,
         skipped_no_payload: 0,
+        parser_drift: 0,
     };
     let mut note_budget = 40i64;
 
@@ -170,7 +174,15 @@ pub fn reproject_compare(vault: &Vault) -> Result<ReprojectReport, String> {
 
         // Prefer JSONL re-normalize when we have line bytes (byte: coords or any jsonl source).
         let is_jsonl = coordinate.starts_with("byte:") || kind == "jsonl_file";
-        if is_jsonl {
+        if is_jsonl && parser_version != adapter.parser_version() {
+            report.raw_compared += 1;
+            report.parser_drift += 1;
+            if let Some(ref nj) = native_json {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(nj) {
+                    check_events_for_raw(conn, &raw_id, Some(&v), &mut report, &mut note_budget)?;
+                }
+            }
+        } else if is_jsonl {
             report.raw_compared += 1;
             let (start, end) = parse_byte_coord(&coordinate).unwrap_or((0, bytes.len() as u64));
             let line = JsonlLine {

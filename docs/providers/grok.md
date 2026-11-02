@@ -10,6 +10,10 @@
 | Support state | **tested** (local sessions and exported cloud traces) |
 
 ## Discovery
+
+Paths are matched below the walk root, never as an absolute path. See
+[How discovery classifies a file](SUPPORT_MATRIX.md#how-discovery-classifies-a-file).
+
 `~/.grok/sessions/**/events.jsonl`, `chat_history.jsonl`.
 
 ## Notes

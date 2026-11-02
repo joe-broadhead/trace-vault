@@ -29,33 +29,46 @@ pub fn is_zstd_jsonl(path: &Path) -> bool {
     name.ends_with(".jsonl.zstd") || name.ends_with(".jsonl.zst")
 }
 
-/// Decode every complete frame. A trailing incomplete frame is left for a later read.
-pub(crate) fn decode_complete_frames(bytes: &[u8]) -> Result<Vec<u8>, ZstdJsonlError> {
-    let frames = scan_complete_frames(bytes)?;
-    let mut plain = Vec::new();
-    for (start, end) in frames {
-        let decoded = zstd::stream::decode_all(&bytes[start..end])
-            .map_err(|e| ZstdJsonlError::Zstd(e.to_string()))?;
-        plain.extend_from_slice(&decoded);
-    }
-    Ok(plain)
+#[cfg(test)]
+thread_local! {
+    static DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Write the decoded JSONL to a new file under `dest_dir`.
+/// Logs decoded on this thread (tests only).
+#[cfg(test)]
+pub(crate) fn decodes() -> u64 {
+    DECODES.with(|n| n.get())
+}
+
+/// Decode every complete frame into `out`, one frame at a time. A trailing
+/// incomplete frame is left for a later read.
+fn decode_complete_frames(bytes: &[u8], out: &mut impl Write) -> Result<(), ZstdJsonlError> {
+    #[cfg(test)]
+    DECODES.with(|n| n.set(n.get() + 1));
+    for (start, end) in scan_complete_frames(bytes)? {
+        zstd::stream::copy_decode(&bytes[start..end], &mut *out)
+            .map_err(|e| ZstdJsonlError::Zstd(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Write the decoded JSONL to a new file under `dest_dir`. The plaintext is
+/// streamed to disk; it is never held in memory whole.
 pub fn snapshot_zstd_jsonl(source: &Path, dest_dir: &Path) -> Result<PathBuf, ZstdJsonlError> {
     fs::create_dir_all(dest_dir)?;
     let bytes = fs::read(source)?;
-    let plain = decode_complete_frames(&bytes)?;
     let dest = dest_dir.join(format!("snap-{}.jsonl", Uuid::new_v4()));
-    let write_plain = (|| {
-        let mut file = fs::File::create(&dest)?;
-        file.write_all(&plain)?;
-        file.flush()?;
-        Ok(())
-    })();
-    if let Err(e) = write_plain {
+    let written = fs::File::create(&dest)
+        .map_err(ZstdJsonlError::Io)
+        .and_then(|file| {
+            let mut out = std::io::BufWriter::new(file);
+            decode_complete_frames(&bytes, &mut out)?;
+            out.flush()?;
+            Ok(())
+        });
+    if let Err(e) = written {
         let _ = fs::remove_file(&dest);
-        return Err(ZstdJsonlError::Io(e));
+        return Err(e);
     }
     Ok(dest)
 }
@@ -171,7 +184,8 @@ mod tests {
         bytes.extend(frame(b"{\"type\":\"tool/call\",\"seq\":2}\n"));
         let torn = &frame(b"{\"type\":\"assistant/message\",\"seq\":3}\n")[..6];
         bytes.extend_from_slice(torn);
-        let plain = decode_complete_frames(&bytes).unwrap();
+        let mut plain = Vec::new();
+        decode_complete_frames(&bytes, &mut plain).unwrap();
         let text = String::from_utf8(plain).unwrap();
         assert!(text.contains("\"seq\":1"));
         assert!(text.contains("\"seq\":2"));
@@ -180,7 +194,7 @@ mod tests {
 
     #[test]
     fn rejects_a_bad_magic() {
-        let err = decode_complete_frames(b"notz").unwrap_err();
+        let err = decode_complete_frames(b"notz", &mut Vec::new()).unwrap_err();
         assert!(err.to_string().contains("magic"));
     }
 }

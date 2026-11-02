@@ -21,9 +21,11 @@
 - **Hard fail (`ok=false`), handoff:** a **handoff cycle** (A seeded B and B seeded A) — invalid lineage.
 
 ### Cross-harness handoff lineage
-- A seeded session's first prompt begins with an in-band marker
+- A seeded session's first user message begins with an in-band marker
   `[trace-vault:handoff v1 pack=… origin=… logical=…]` (rendered by harness-relay
-  from a Context Pack). Adapters recognize it in any provider payload shape.
+  from a Context Pack). Adapters honour it only as the whole first line (after
+  optional whitespace) of the session's first user-authored message; tool
+  output, file contents, injected context, and later messages never count.
 - On ingest it becomes `edges(edge_type='handoff')` from the origin **vault
   session id** to the seeded session, with `evidence_json` citing the pack id.
   The session's `metadata_json.logical_session_id` is set and preserved across
