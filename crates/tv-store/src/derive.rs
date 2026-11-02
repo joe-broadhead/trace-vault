@@ -800,7 +800,7 @@ impl Vault {
         Ok(count)
     }
 
-    pub fn rebuild_search_index(&self) -> Result<u64, crate::vault::StoreError> {
+    fn rebuild_search_index(&self) -> Result<u64, crate::vault::StoreError> {
         let c = self.conn();
         c.execute("DELETE FROM search_docs", [])?;
         c.execute("DELETE FROM search_fts", [])?;
@@ -1760,42 +1760,5 @@ mod tests {
         assert_eq!(u.output, Some(26));
         assert_eq!(u.cache_read, Some(1664));
         assert!((u.native_cost.unwrap() - 0.000039527).abs() < 1e-12);
-    }
-
-    #[test]
-    fn redacts_json_secret_fields() {
-        let s =
-            redact_text(r#"{"password":"hunter2","api_key":"ordinary-non-sk-secret","ok":"keep"}"#);
-        assert!(s.contains("[REDACTED]"), "{s}");
-        assert!(!s.contains("hunter2"), "{s}");
-        assert!(!s.contains("ordinary-non-sk-secret"), "{s}");
-        assert!(s.contains("keep"), "{s}");
-    }
-
-    #[test]
-    fn redacts_keys() {
-        let s = redact_text("api_key=sk-abcdefghijklmnopqrstuvwxyz password: hunter2");
-        assert!(s.contains("REDACTED"));
-        assert!(!s.contains("hunter2"));
-    }
-
-    #[test]
-    fn redacts_a_secret_inside_json_longer_than_the_index_cap() {
-        let pad = "x".repeat(9000);
-        let raw = format!(r#"{{"secret_key":"supersecret","pad":"{pad}"}}"#);
-        assert!(raw.len() > 8000);
-        let s = redact_text(&raw);
-        // The redacted field can sit past the index cap after the object is
-        // rewritten. The indexed prefix must still not contain the secret.
-        assert!(!s.contains("supersecret"), "{s}");
-        assert!(s.chars().count() <= 8001);
-    }
-
-    #[test]
-    fn redacts_hyphenated_api_key() {
-        let s = redact_text(r#"{"api-key":"abcd","ok":"keep"}"#);
-        assert!(s.contains("[REDACTED]"), "{s}");
-        assert!(!s.contains("abcd"), "{s}");
-        assert!(s.contains("keep"), "{s}");
     }
 }

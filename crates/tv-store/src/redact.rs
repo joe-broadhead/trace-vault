@@ -505,6 +505,17 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_past_the_index_cap_never_reaches_the_index() {
+        // The whole value is redacted before the cut, so a JSON object the
+        // cut would break still has its secret masked.
+        let pad = "x".repeat(INDEX_MAX_BYTES + 1000);
+        let raw = format!(r#"{{"pad":"{pad}","secret_key":"supersecret"}}"#);
+        let s = redact_for_index(&raw);
+        assert!(!s.contains("supersecret"), "{s}");
+        assert!(s.chars().count() <= INDEX_MAX_BYTES + 1);
+    }
+
+    #[test]
     fn index_projection_is_capped() {
         let long = "x".repeat(INDEX_MAX_BYTES + 100);
         let out = redact_for_index(&long);

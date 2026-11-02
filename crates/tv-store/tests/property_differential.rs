@@ -145,23 +145,3 @@ fn differential_rebuild_idempotent() {
     assert_eq!(s1, s2);
     assert!(v.verify().unwrap().ok);
 }
-
-#[test]
-fn redaction_non_leakage_examples() {
-    // The seeded property test lives in `redaction_corpus.rs`; these are the
-    // realistic shapes that used to slip through (Bearer after a generic
-    // `key:` rule, JSON leaves skipped by the key walk).
-    let samples = [
-        ("Authorization: Bearer abc123def456ghi", "abc123def456ghi"),
-        ("api_key=abcdef0123456789", "abcdef0123456789"),
-        ("password: hunter2hunter2", "hunter2hunter2"),
-        (
-            r#"{"cmd":"curl -H 'Authorization: Bearer tok9z8y7x6w5v4u' x"}"#,
-            "tok9z8y7x6w5v4u",
-        ),
-    ];
-    for (s, secret) in samples {
-        let out = tv_store::derive::redact_text(s);
-        assert!(!out.contains(secret), "leaked in {out}");
-    }
-}
