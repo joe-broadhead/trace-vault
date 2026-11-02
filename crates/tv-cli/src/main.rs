@@ -299,11 +299,11 @@ enum Command {
         /// Include tool output as untrusted turns (default: excluded)
         #[arg(long, default_value_t = false)]
         include_tool_output: bool,
-        /// List the files each session touched in `working_state.files`
-        /// (the default)
+        /// Include `working_state`: the files, tools and repositories the
+        /// sessions touched (the default)
         #[arg(long, overrides_with = "no_file_effects")]
         include_file_effects: bool,
-        /// Leave `working_state.files` empty
+        /// Leave out `working_state`; its bytes go to turns
         #[arg(long, overrides_with = "include_file_effects")]
         no_file_effects: bool,
         #[arg(long, value_enum, default_value = "json")]

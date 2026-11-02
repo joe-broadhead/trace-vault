@@ -797,7 +797,7 @@ pub struct IngestConfig {
     /// adapter's declared `max_record_bytes` (16 MiB, or 32 MiB for Codex).
     pub max_record_bytes: usize,
     /// Reset source cursors to start. Also lifts active tombstones for re-observed
-    /// raw ids (explicit privacy override — JOE-1422).
+    /// raw ids (an explicit privacy override).
     pub force_rescan: bool,
     /// Provider ids to skip at discovery (case-insensitive). Also loadable from
     /// vault_config key `exclude_providers` (JSON array or comma-separated).

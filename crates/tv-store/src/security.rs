@@ -1,4 +1,4 @@
-//! Path confinement, encryption, redaction, tombstones, audit (M4).
+//! Path confinement, encryption, redaction, tombstones, audit.
 
 use crate::keys::VaultKey;
 use crate::vault::{StoreError, Vault};

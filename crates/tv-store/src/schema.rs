@@ -187,7 +187,7 @@ CREATE TABLE IF NOT EXISTS process_locks (
 );
 "#;
 
-/// Schema v2 — identity, lineage, derived semantics, search (M3).
+/// Schema v2 — identity, lineage, derived semantics, search.
 pub const MIGRATION_V2: &str = r#"
 CREATE TABLE IF NOT EXISTS branches (
     id TEXT PRIMARY KEY NOT NULL,
@@ -332,7 +332,7 @@ CREATE TABLE IF NOT EXISTS search_docs (
 );
 "#;
 
-/// Schema v3 — security, audit, tombstones, encryption metadata (M4).
+/// Schema v3 — security, audit, tombstones, encryption metadata.
 pub const MIGRATION_V3: &str = r#"
 CREATE TABLE IF NOT EXISTS tombstones (
     id TEXT PRIMARY KEY NOT NULL,
