@@ -3,11 +3,12 @@
 use crate::sdk::{AdapterContext, AdapterError, JsonlLine};
 use rusqlite::Connection;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use tv_domain::canonical::{
     CanonicalEmission, CanonicalEntity, EdgeEntity, EventEntity, SessionEntity, ToolExecutionEntity,
 };
+use tv_domain::context_pack::{split_handoff_marker, HandoffMarker};
 use tv_domain::hash::ContentHash;
 use tv_domain::ids::DeterministicId;
 use tv_domain::raw::{ParseState, ProvenanceCoordinate, RawPayload, RawRecordEnvelope};
@@ -63,34 +64,154 @@ pub fn session_id(installation_id: &str, provider: &str, native: &str) -> String
     DeterministicId::from_parts("sess", &[installation_id, provider, native]).into_string()
 }
 
-/// Apply a `[trace-vault:handoff …]` marker found anywhere in `value` to the
-/// emissions produced for it: tag the (most recently emitted) session's metadata
-/// with the logical session id, and emit a canonical `handoff` edge from the
-/// origin session to it.
-///
-/// Format-agnostic on purpose. The walk accepts only a JSON string that begins
-/// with the marker, so a conversation that quotes the marker mid-text is not a
-/// handoff. Call this once per ingested row, on that row's own emissions, with
-/// the row's own value. It is a no-op unless that value contains a marker.
-pub fn apply_handoff_to_emissions(value: &Value, emissions: &mut Vec<CanonicalEmission>) {
-    let Some(marker) = handoff_marker_in(value) else {
-        return;
-    };
-    // The session this row belongs to is the most recently emitted one.
-    let mut to_session: Option<String> = None;
-    for e in emissions.iter_mut() {
-        if let CanonicalEntity::Session(s) = &mut e.entity {
-            if let Some(ls) = &marker.logical_session_id {
-                if let Value::Object(m) = &mut s.metadata {
-                    m.insert("logical_session_id".into(), json!(ls));
-                }
-            }
-            to_session = Some(s.id.clone());
+/// JSONL sources whose first user-authored message was already read.
+fn first_user_seen_set() -> &'static Mutex<HashSet<String>> {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SEEN.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Record whether the source at `source_key` ([`file_session_key`]) has
+/// already read its first user-authored message. The pipeline sets this before
+/// each read: `false` from byte 0, the persisted state when it resumes.
+pub fn set_first_user_seen(source_key: &str, seen: bool) {
+    if let Ok(mut set) = first_user_seen_set().lock() {
+        if seen {
+            set.insert(source_key.to_string());
+        } else {
+            set.remove(source_key);
         }
     }
-    let Some(to) = to_session else {
+}
+
+/// Whether the source at `source_key` has read a user-authored message.
+pub fn first_user_seen(source_key: &str) -> bool {
+    first_user_seen_set()
+        .lock()
+        .map(|set| set.contains(source_key))
+        .unwrap_or(true)
+}
+
+/// Mark the first user-authored message as read. True only for the first call.
+fn claim_first_user(source_key: &str) -> bool {
+    first_user_seen_set()
+        .lock()
+        .map(|mut set| set.insert(source_key.to_string()))
+        .unwrap_or(false)
+}
+
+/// The handoff marker that opens a message, if any.
+///
+/// The marker must be the whole first line. Only whitespace may come before
+/// it: a quote, a code fence, or any other text means the message is about a
+/// marker, not a seed.
+pub fn handoff_marker_at_start(text: &str) -> Option<HandoffMarker> {
+    split_handoff_marker(text.trim_start()).map(|(marker, _)| marker)
+}
+
+/// The text a user-authored message starts with.
+///
+/// `content` is a string or an array of content blocks. An array that holds a
+/// tool block (a call, a result, a request or a response) is not
+/// user-authored and yields `None`. Otherwise the first block's text is the
+/// start of the message, and a non-text first block yields `Some("")`.
+pub fn message_leading_text(content: &Value) -> Option<&str> {
+    match content {
+        Value::String(s) => Some(s),
+        Value::Array(blocks) => {
+            let tool_block = blocks.iter().any(|b| {
+                b.get("type")
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|t| t.to_ascii_lowercase().contains("tool"))
+            });
+            if tool_block {
+                return None;
+            }
+            let first = blocks.first()?;
+            let ty = first.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+            if matches!(ty, "text" | "input_text") {
+                Some(first.get("text").and_then(|t| t.as_str()).unwrap_or(""))
+            } else {
+                Some("")
+            }
+        }
+        _ => None,
+    }
+}
+
+/// User text of a `{type: "message", role: "user", content}` line, or the same
+/// with `role` and `content` under `message` (Pi, Prime and OpenClaw session
+/// files). A `toolResult` role is not user-authored.
+pub fn typed_message_user_text(v: &Value) -> Option<&str> {
+    if v.get("type").and_then(|t| t.as_str()) != Some("message") {
+        return None;
+    }
+    let message = v.get("message").unwrap_or(v);
+    if message.get("role").and_then(|r| r.as_str()) != Some("user") {
+        return None;
+    }
+    message_leading_text(message.get("content")?)
+}
+
+/// JSONL: apply a marker only when it opens the first user-authored message
+/// read from this source. `user_text` is `Some` when the line is a
+/// user-authored message (role user, not a tool result, not a harness
+/// injection) and holds the text it starts with.
+///
+/// A seeded native session starts its own file, so the first user-authored
+/// message in a source is the seed prompt. A later message, tool output, or
+/// file content that repeats the marker cannot forge lineage.
+fn apply_jsonl_handoff(
+    ctx: &AdapterContext,
+    user_text: Option<&str>,
+    emissions: &mut Vec<CanonicalEmission>,
+) {
+    let Some(text) = user_text else {
         return;
     };
+    if !claim_first_user(&file_session_key(ctx)) {
+        return;
+    }
+    if let Some(marker) = handoff_marker_at_start(text) {
+        apply_handoff_marker(&marker, emissions);
+    }
+}
+
+/// SQLite: apply a marker only when it opens the row's user-authored text and
+/// `is_first` confirms the row is its session's first user-authored message.
+/// `is_first` runs only when a marker is present. An error is not first.
+pub fn apply_handoff_if_first(
+    user_text: Option<&str>,
+    is_first: impl FnOnce() -> Result<bool, AdapterError>,
+    emissions: &mut Vec<CanonicalEmission>,
+) {
+    let Some(marker) = user_text.and_then(handoff_marker_at_start) else {
+        return;
+    };
+    if is_first().unwrap_or(false) {
+        apply_handoff_marker(&marker, emissions);
+    }
+}
+
+/// Tag the most recently emitted session's metadata with the marker's logical
+/// session id, and emit a canonical `handoff` edge from the origin session.
+fn apply_handoff_marker(marker: &HandoffMarker, emissions: &mut Vec<CanonicalEmission>) {
+    // The session this row belongs to is the most recently emitted one.
+    let Some(session) = emissions
+        .iter_mut()
+        .rev()
+        .find_map(|e| match &mut e.entity {
+            CanonicalEntity::Session(s) => Some(s),
+            _ => None,
+        })
+    else {
+        return;
+    };
+    if let Some(ls) = &marker.logical_session_id {
+        if let Value::Object(m) = &mut session.metadata {
+            m.insert("logical_session_id".into(), json!(ls));
+        }
+    }
+    let to = session.id.clone();
     // Inherit the row's raw id when the caller already set one (SQLite adapters);
     // JSONL adapters leave it empty here and `jsonl_base` fills it afterwards.
     let raw_record_id = emissions
@@ -115,35 +236,6 @@ pub fn apply_handoff_to_emissions(value: &Value, emissions: &mut Vec<CanonicalEm
             }),
         }),
     });
-}
-
-/// Find a handoff marker in a provider payload.
-///
-/// A real seed prompt's **first line** is the marker, so this only accepts a
-/// JSON string value that *begins* with it (after leading whitespace). A message
-/// that merely quotes the marker mid-text — e.g. a conversation *about* the
-/// marker, or a code block — must not be mistaken for an actual handoff: the
-/// original "search the whole serialized payload" version did exactly that on
-/// real data.
-fn handoff_marker_in(value: &Value) -> Option<tv_domain::context_pack::HandoffMarker> {
-    match value {
-        Value::String(s) => marker_at_string_start(s),
-        Value::Array(items) => items.iter().find_map(handoff_marker_in),
-        Value::Object(map) => map.values().find_map(handoff_marker_in),
-        _ => None,
-    }
-}
-
-fn marker_at_string_start(s: &str) -> Option<tv_domain::context_pack::HandoffMarker> {
-    // Tolerate a harness that wraps the prompt in quotes (e.g. OpenCode v2 stores
-    // a seed user message with a leading `"`), but still require the marker to be
-    // at the very start of the message, not quoted mid-text.
-    let trimmed = s.trim_start_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'');
-    if !trimmed.starts_with(tv_domain::context_pack::HANDOFF_MARKER_PREFIX) {
-        return None;
-    }
-    let end = trimmed.find(']')?;
-    tv_domain::context_pack::parse_handoff_marker(&trimmed[..=end])
 }
 
 pub fn event_id(session: &str, parts: &[&str]) -> String {
@@ -288,12 +380,16 @@ pub fn parse_jsonl_value(line: &JsonlLine) -> Result<Value, String> {
     serde_json::from_slice(&line.line_bytes).map_err(|e| e.to_string())
 }
 
+/// Normalize one JSONL line. `user_text` returns the text a user-authored
+/// message line starts with, and `None` for every other line; it decides where
+/// a handoff marker counts (see [`apply_jsonl_handoff`]).
 pub fn jsonl_base(
     ctx: &AdapterContext,
     line: &JsonlLine,
     provider: &str,
     schema_fp: &str,
     parser_version: &str,
+    user_text: fn(&Value) -> Option<&str>,
     map: impl FnOnce(
         &Value,
         &str,
@@ -314,8 +410,9 @@ pub fn jsonl_base(
         Ok(v) => {
             let (native_type, state, reason, native_id, mut emissions) =
                 map(&v, &line.content_hash.hex, provider);
-            // In-band handoff provenance: no-op unless this line carries a marker.
-            apply_handoff_to_emissions(&v, &mut emissions);
+            // In-band handoff provenance: only the source's first user-authored
+            // message may carry a marker.
+            apply_jsonl_handoff(ctx, user_text(&v), &mut emissions);
             let (raw_id, env) = raw_envelope(
                 ctx,
                 line.content_hash.clone(),
@@ -362,6 +459,36 @@ pub fn jsonl_base(
             );
             Ok((env, vec![]))
         }
+    }
+}
+
+/// A quarantined raw for a JSONL line the adapter could not normalize, or for
+/// the stub that stands in for an oversized line.
+pub fn quarantine_record(
+    ctx: &AdapterContext,
+    line: &JsonlLine,
+    reason: String,
+) -> RawRecordEnvelope {
+    let gen = ctx.source.generation.max(1);
+    let coord = format!("byte:{}-{}:g{gen}", line.byte_start, line.byte_end);
+    RawRecordEnvelope {
+        content_hash: line.content_hash.clone(),
+        payload: RawPayload::inline_utf8(&line.line_bytes),
+        native_type: "quarantine".into(),
+        observed_at: now_utc().to_rfc3339(),
+        coordinate: ProvenanceCoordinate {
+            installation_id: ctx.installation_id.clone(),
+            source_id: ctx.source.id.clone(),
+            coordinate: coord,
+            snapshot_id: None,
+            native_id: None,
+            schema_fingerprint: None,
+            parser_version: ctx.parser_version.clone(),
+            ingest_run_id: ctx.ingest_run_id.clone(),
+        },
+        parse_state: ParseState::Quarantined,
+        parse_reason: Some(reason),
+        native_json: None,
     }
 }
 

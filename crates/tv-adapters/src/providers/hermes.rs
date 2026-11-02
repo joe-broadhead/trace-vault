@@ -1,7 +1,7 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
-    apply_handoff_to_emissions, emit_event, emit_session, event_id, not_jsonl, open_ro,
-    raw_envelope, rowid_coord, session_id, table_exists, unix_time_string,
+    apply_handoff_if_first, emit_event, emit_session, event_id, not_jsonl, open_ro, raw_envelope,
+    rowid_coord, session_id, table_exists, unix_time_string,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use serde_json::{json, Value};
@@ -184,11 +184,23 @@ impl Adapter for HermesAdapter {
                     &raw_id,
                     "hermes",
                     &sid,
-                    Some(sess),
+                    Some(sess.clone()),
                     None,
                     json!({}),
                 ));
-                apply_handoff_to_emissions(&payload, &mut ems);
+                let user_text = (role == "user").then(|| content.as_deref().unwrap_or(""));
+                apply_handoff_if_first(
+                    user_text,
+                    || {
+                        Ok(conn.query_row(
+                            "SELECT NOT EXISTS (SELECT 1 FROM messages
+                             WHERE session_id=?1 AND role='user' AND rowid < ?2)",
+                            rusqlite::params![sess, rowid],
+                            |r| r.get::<_, bool>(0),
+                        )?)
+                    },
+                    &mut ems,
+                );
                 ems.push(emit_event(
                     &raw_id,
                     &event_id(&sid, &["msg", &id.to_string()]),

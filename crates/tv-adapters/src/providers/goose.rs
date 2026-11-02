@@ -6,8 +6,8 @@
 
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
-    apply_handoff_to_emissions, emit_event, emit_session, emit_tool, event_id, open_ro,
-    raw_envelope, rowid_coord, session_id, table_exists, tool_id, unix_time_string,
+    apply_handoff_if_first, emit_event, emit_session, emit_tool, event_id, message_leading_text,
+    open_ro, raw_envelope, rowid_coord, session_id, table_exists, tool_id, unix_time_string,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use rusqlite::types::ValueRef;
@@ -123,7 +123,7 @@ impl Adapter for GooseAdapter {
                     .filter(|value| !value.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| id.clone());
-                let mut batch = vec![emit_session(
+                let batch = vec![emit_session(
                     &raw_id,
                     "goose",
                     &sid,
@@ -131,7 +131,6 @@ impl Adapter for GooseAdapter {
                     None,
                     payload.clone(),
                 )];
-                apply_handoff_to_emissions(&payload, &mut batch);
                 ems.extend(batch);
                 raws.push(env);
             }
@@ -248,7 +247,16 @@ impl Adapter for GooseAdapter {
                             }
                         }
                     }
-                    apply_handoff_to_emissions(&payload, &mut batch);
+                    let user_text = if role == "user" {
+                        content.as_ref().and_then(message_leading_text)
+                    } else {
+                        None
+                    };
+                    apply_handoff_if_first(
+                        user_text,
+                        || first_user_message(&conn, &sess, rowid),
+                        &mut batch,
+                    );
                     ems.extend(batch);
                 }
                 raws.push(env);
@@ -278,6 +286,26 @@ fn parse_hw(cursor: &SourceCursor) -> Hw {
         sessions: v.get("sessions").and_then(|x| x.as_i64()).unwrap_or(0),
         messages: v.get("messages").and_then(|x| x.as_i64()).unwrap_or(0),
     }
+}
+
+/// No earlier `user` row in the session is a message the user wrote. Goose
+/// stores tool responses as `user` rows; those do not count.
+fn first_user_message(
+    conn: &rusqlite::Connection,
+    sess: &str,
+    rowid: i64,
+) -> Result<bool, AdapterError> {
+    let mut stmt = conn.prepare(
+        "SELECT content_json FROM messages WHERE session_id=?1 AND role='user' AND rowid < ?2",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![sess, rowid], |r| text_cell(r, 0))?;
+    for row in rows {
+        let content = row?.and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        if content.as_ref().and_then(message_leading_text).is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn text_cell(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Option<String>> {

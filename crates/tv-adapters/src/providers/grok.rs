@@ -1,15 +1,34 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
-    emit_event, emit_session, emit_tool, event_id, jsonl_base, session_id, tool_id,
+    emit_event, emit_session, emit_tool, event_id, jsonl_base, message_leading_text, session_id,
+    tool_id,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
-use serde_json::json;
+use serde_json::{json, Value};
 use tv_domain::canonical::CanonicalEmission;
 use tv_domain::hash::{ContentHash, HashAlgo};
 use tv_domain::raw::{ParseState, RawRecordEnvelope};
 use tv_domain::source::SourceCursor;
 
 pub struct GrokAdapter;
+
+/// Text of a user message: a `user_message` event, or a chat-history line
+/// whose role is `user`.
+fn grok_user_text(v: &Value) -> Option<&str> {
+    let ty = v.get("type").and_then(|t| t.as_str());
+    if ty == Some("user_message") {
+        return v
+            .get("text")
+            .or_else(|| v.get("content"))
+            .and_then(message_leading_text);
+    }
+    if !matches!(ty, None | Some("user" | "message"))
+        || v.get("role").and_then(|r| r.as_str()) != Some("user")
+    {
+        return None;
+    }
+    message_leading_text(v.get("content")?)
+}
 
 /// Resolve native session id for a Grok JSONL line.
 /// Live events often put the id under `params.sessionId` / `params._meta.sessionId`
@@ -85,88 +104,136 @@ impl Adapter for GrokAdapter {
     ) -> Result<(RawRecordEnvelope, Vec<CanonicalEmission>), AdapterError> {
         let fp = self.schema_fingerprint(ctx)?;
         let parser = self.parser_version();
-        jsonl_base(ctx, line, "grok", &fp, parser, |v, hash, provider| {
-            let ty = v
-                .get("type")
-                .and_then(|x| x.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            // Never collapse all files onto synthetic "default" (audit P0-5).
-            // Prefer explicit ids, then session dir name under ~/.grok/sessions/.
-            let sess = grok_native_session_id(v, ctx);
-            let sid = session_id(&ctx.installation_id, provider, &sess);
-            let mut emissions = vec![emit_session(
-                "",
-                provider,
-                &sid,
-                Some(sess.clone()),
-                None,
-                json!({"source":"grok","schema": fp}),
-            )];
-            // chat_history lines use role/content without type sometimes
-            let ty = if ty == "unknown" {
-                if v.get("role").is_some() {
-                    "chat_message".into()
+        jsonl_base(
+            ctx,
+            line,
+            "grok",
+            &fp,
+            parser,
+            grok_user_text,
+            |v, hash, provider| {
+                let ty = v
+                    .get("type")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                // Never collapse all files onto synthetic "default" (audit P0-5).
+                // Prefer explicit ids, then session dir name under ~/.grok/sessions/.
+                let sess = grok_native_session_id(v, ctx);
+                let sid = session_id(&ctx.installation_id, provider, &sess);
+                let mut emissions = vec![emit_session(
+                    "",
+                    provider,
+                    &sid,
+                    Some(sess.clone()),
+                    None,
+                    json!({"source":"grok","schema": fp}),
+                )];
+                // chat_history lines use role/content without type sometimes
+                let ty = if ty == "unknown" {
+                    if v.get("role").is_some() {
+                        "chat_message".into()
+                    } else {
+                        ty
+                    }
                 } else {
                     ty
+                };
+                let eid = event_id(&sid, &[&ty, hash]);
+                let occurred = v
+                    .get("ts")
+                    .or_else(|| v.get("timestamp"))
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string());
+                let event_type = match ty.as_str() {
+                    "user_message" | "assistant_message" | "chat_message" | "system" | "user"
+                    | "assistant" => "message",
+                    "tool_call" | "tool_started" => "tool_call",
+                    "tool_result" | "tool_completed" => "tool_result",
+                    "turn_started" | "turn_completed" => "turn",
+                    other => other,
+                };
+                emissions.push(emit_event(
+                    "",
+                    &eid,
+                    &sid,
+                    None,
+                    event_type,
+                    &ty,
+                    occurred,
+                    ContentHash {
+                        algo: HashAlgo::Sha256,
+                        hex: hash.into(),
+                    },
+                    v.clone(),
+                    None,
+                ));
+                // Pair on `call_id` or `tool_call_id`. Chat history also uses `tool_calls[]`.
+                if matches!(ty.as_str(), "tool_call" | "tool_started") {
+                    if let Some(cid) = grok_call_id(v) {
+                        let name = v
+                            .get("name")
+                            .or_else(|| v.get("tool_name"))
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string());
+                        emissions.push(emit_tool(
+                            "",
+                            &tool_id(&sid, &cid),
+                            &sid,
+                            Some(eid.clone()),
+                            None,
+                            name,
+                            "called",
+                            v.clone(),
+                        ));
+                    }
                 }
-            } else {
-                ty
-            };
-            let eid = event_id(&sid, &[&ty, hash]);
-            let occurred = v
-                .get("ts")
-                .or_else(|| v.get("timestamp"))
-                .and_then(|x| x.as_str())
-                .map(|s| s.to_string());
-            let event_type = match ty.as_str() {
-                "user_message" | "assistant_message" | "chat_message" | "system" | "user"
-                | "assistant" => "message",
-                "tool_call" | "tool_started" => "tool_call",
-                "tool_result" | "tool_completed" => "tool_result",
-                "turn_started" | "turn_completed" => "turn",
-                other => other,
-            };
-            emissions.push(emit_event(
-                "",
-                &eid,
-                &sid,
-                None,
-                event_type,
-                &ty,
-                occurred,
-                ContentHash {
-                    algo: HashAlgo::Sha256,
-                    hex: hash.into(),
-                },
-                v.clone(),
-                None,
-            ));
-            // Pair on `call_id` or `tool_call_id`. Chat history also uses `tool_calls[]`.
-            if matches!(ty.as_str(), "tool_call" | "tool_started") {
-                if let Some(cid) = grok_call_id(v) {
-                    let name = v
-                        .get("name")
-                        .or_else(|| v.get("tool_name"))
-                        .and_then(|x| x.as_str())
-                        .map(|s| s.to_string());
+                if matches!(ty.as_str(), "tool_result" | "tool_completed") {
+                    if let Some(cid) = grok_call_id(v) {
+                        emissions.push(emit_tool(
+                            "",
+                            &tool_id(&sid, &cid),
+                            &sid,
+                            None,
+                            Some(eid.clone()),
+                            None,
+                            "result",
+                            v.clone(),
+                        ));
+                    }
+                }
+                if let Some(calls) = v
+                    .get("tool_calls")
+                    .or_else(|| v.pointer("/assistant/tool_calls"))
+                    .and_then(|x| x.as_array())
+                {
+                    for call in calls {
+                        let Some(cid) = call.get("id").and_then(|x| x.as_str()) else {
+                            continue;
+                        };
+                        let name = call
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string());
+                        emissions.push(emit_tool(
+                            "",
+                            &tool_id(&sid, cid),
+                            &sid,
+                            Some(eid.clone()),
+                            None,
+                            name,
+                            "called",
+                            call.clone(),
+                        ));
+                    }
+                }
+                if let Some(cid) = v
+                    .pointer("/tool_result/tool_call_id")
+                    .and_then(|x| x.as_str())
+                {
                     emissions.push(emit_tool(
                         "",
-                        &tool_id(&sid, &cid),
-                        &sid,
-                        Some(eid.clone()),
-                        None,
-                        name,
-                        "called",
-                        v.clone(),
-                    ));
-                }
-            }
-            if matches!(ty.as_str(), "tool_result" | "tool_completed") {
-                if let Some(cid) = grok_call_id(v) {
-                    emissions.push(emit_tool(
-                        "",
-                        &tool_id(&sid, &cid),
+                        &tool_id(&sid, cid),
                         &sid,
                         None,
                         Some(eid.clone()),
@@ -175,49 +242,9 @@ impl Adapter for GrokAdapter {
                         v.clone(),
                     ));
                 }
-            }
-            if let Some(calls) = v
-                .get("tool_calls")
-                .or_else(|| v.pointer("/assistant/tool_calls"))
-                .and_then(|x| x.as_array())
-            {
-                for call in calls {
-                    let Some(cid) = call.get("id").and_then(|x| x.as_str()) else {
-                        continue;
-                    };
-                    let name = call
-                        .get("name")
-                        .and_then(|x| x.as_str())
-                        .map(|s| s.to_string());
-                    emissions.push(emit_tool(
-                        "",
-                        &tool_id(&sid, cid),
-                        &sid,
-                        Some(eid.clone()),
-                        None,
-                        name,
-                        "called",
-                        call.clone(),
-                    ));
-                }
-            }
-            if let Some(cid) = v
-                .pointer("/tool_result/tool_call_id")
-                .and_then(|x| x.as_str())
-            {
-                emissions.push(emit_tool(
-                    "",
-                    &tool_id(&sid, cid),
-                    &sid,
-                    None,
-                    Some(eid.clone()),
-                    None,
-                    "result",
-                    v.clone(),
-                ));
-            }
-            (ty, ParseState::Complete, None, Some(sess), emissions)
-        })
+                (ty, ParseState::Complete, None, Some(sess), emissions)
+            },
+        )
     }
     fn read_sqlite_batch(
         &self,

@@ -1,7 +1,7 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
-    apply_handoff_to_emissions, emit_event, emit_session, event_id, not_jsonl, open_ro,
-    raw_envelope, rowid_coord, session_id, table_exists,
+    apply_handoff_if_first, emit_event, emit_session, event_id, message_leading_text, not_jsonl,
+    open_ro, raw_envelope, rowid_coord, session_id, table_exists,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use serde_json::{json, Value};
@@ -191,7 +191,11 @@ impl Adapter for OpenCodeAdapter {
                     None,
                     json!({}),
                 ));
-                apply_handoff_to_emissions(&payload, &mut ems);
+                apply_handoff_if_first(
+                    v1_user_text(&inner),
+                    || first_v1_user_message(&conn, &sess, rowid),
+                    &mut ems,
+                );
                 // Event payload prefers the native data blob for usage derivation.
                 let event_payload = payload.get("data").cloned().unwrap_or(payload.clone());
                 ems.push(emit_event(
@@ -304,7 +308,11 @@ impl Adapter for OpenCodeAdapter {
                     None,
                     json!({}),
                 ));
-                apply_handoff_to_emissions(&full, &mut ems);
+                apply_handoff_if_first(
+                    part_user_text(&full),
+                    || part_opens_first_user_message(&conn, msg_id.as_deref(), rowid),
+                    &mut ems,
+                );
                 ems.push(emit_event(
                     &raw_id,
                     &event_id(&sid, &["part", &id]),
@@ -453,7 +461,6 @@ impl Adapter for OpenCodeAdapter {
                     parent,
                     json!({ "schema": "opencode-v2" }),
                 ));
-                apply_handoff_to_emissions(&payload, &mut ems);
                 raws.push(env);
             }
         }
@@ -532,7 +539,25 @@ impl Adapter for OpenCodeAdapter {
                     data,
                     None,
                 ));
-                apply_handoff_to_emissions(&full, &mut ems);
+                let user_text = if ty == "user" {
+                    full.pointer("/data/text")
+                        .and_then(|t| t.as_str())
+                        .or_else(|| full.pointer("/data/content").and_then(message_leading_text))
+                } else {
+                    None
+                };
+                apply_handoff_if_first(
+                    user_text,
+                    || {
+                        Ok(conn.query_row(
+                            "SELECT NOT EXISTS (SELECT 1 FROM session_message
+                             WHERE session_id=?1 AND type='user' AND rowid < ?2)",
+                            rusqlite::params![sess, rowid],
+                            |r| r.get::<_, bool>(0),
+                        )?)
+                    },
+                    &mut ems,
+                );
                 raws.push(env);
             }
         }
@@ -618,4 +643,70 @@ fn parse_hw_cursor(cursor: &SourceCursor) -> HwCursor {
         _ => {}
     }
     hw
+}
+
+/// Text of a v1 `user` message whose data carries its content.
+fn v1_user_text(data: &Value) -> Option<&str> {
+    if data.get("role").and_then(|r| r.as_str()) != Some("user") {
+        return None;
+    }
+    message_leading_text(data.get("content")?)
+}
+
+/// Text of a typed text part. A synthetic part is OpenCode's, not the user's.
+fn part_user_text(part: &Value) -> Option<&str> {
+    if part.get("type").and_then(|t| t.as_str()) != Some("text")
+        || part.get("synthetic").and_then(|s| s.as_bool()) == Some(true)
+    {
+        return None;
+    }
+    part.get("text").and_then(|t| t.as_str())
+}
+
+/// No earlier v1 message in the session has the `user` role.
+fn first_v1_user_message(
+    conn: &rusqlite::Connection,
+    sess: &str,
+    rowid: i64,
+) -> Result<bool, AdapterError> {
+    let mut stmt = conn.prepare("SELECT data FROM message WHERE session_id=?1 AND rowid < ?2")?;
+    let rows = stmt.query_map(rusqlite::params![sess, rowid], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        let data = row?;
+        let data = serde_json::from_str::<Value>(&data).unwrap_or(Value::Null);
+        if data.get("role").and_then(|r| r.as_str()) == Some("user") {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The part is the first part of a `user` message, and that message is its
+/// session's first `user` message.
+fn part_opens_first_user_message(
+    conn: &rusqlite::Connection,
+    msg_id: Option<&str>,
+    part_rowid: i64,
+) -> Result<bool, AdapterError> {
+    let Some(msg_id) = msg_id else {
+        return Ok(false);
+    };
+    let (msg_rowid, sess, data): (i64, String, String) = conn.query_row(
+        "SELECT rowid, session_id, data FROM message WHERE id=?1",
+        [msg_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let data = serde_json::from_str::<Value>(&data).unwrap_or(Value::Null);
+    if data.get("role").and_then(|r| r.as_str()) != Some("user") {
+        return Ok(false);
+    }
+    let first_part: i64 = conn.query_row(
+        "SELECT MIN(rowid) FROM part WHERE message_id=?1",
+        [msg_id],
+        |r| r.get(0),
+    )?;
+    if first_part != part_rowid {
+        return Ok(false);
+    }
+    first_v1_user_message(conn, &sess, msg_rowid)
 }

@@ -1,15 +1,34 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
-    emit_event, emit_session, emit_tool, event_id, jsonl_base, session_id, tool_id,
+    emit_event, emit_session, emit_tool, event_id, jsonl_base, message_leading_text, session_id,
+    tool_id,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
-use serde_json::json;
+use serde_json::{json, Value};
 use tv_domain::canonical::CanonicalEmission;
 use tv_domain::hash::{ContentHash, HashAlgo};
 use tv_domain::raw::{ParseState, RawRecordEnvelope};
 use tv_domain::source::SourceCursor;
 
 pub struct ClaudeCodeAdapter;
+
+/// Text of a message the user typed. Tool results (`toolUseResult` or a
+/// `tool_result` block), harness-injected meta lines, compaction summaries
+/// and subagent (sidechain) prompts are `user` lines the user did not write.
+fn claude_user_text(v: &Value) -> Option<&str> {
+    if v.get("type").and_then(|t| t.as_str()) != Some("user") || v.get("toolUseResult").is_some() {
+        return None;
+    }
+    let flagged = |key: &str| v.get(key).and_then(|x| x.as_bool()) == Some(true);
+    if flagged("isMeta") || flagged("isSidechain") || flagged("isCompactSummary") {
+        return None;
+    }
+    let message = v.get("message")?;
+    if message.get("role").and_then(|r| r.as_str()) != Some("user") {
+        return None;
+    }
+    message_leading_text(message.get("content")?)
+}
 
 impl Adapter for ClaudeCodeAdapter {
     fn name(&self) -> &str {
@@ -45,6 +64,7 @@ impl Adapter for ClaudeCodeAdapter {
             "claude-code",
             "claude-code-jsonl-v1",
             parser,
+            claude_user_text,
             |v, hash, provider| {
                 let ty = v
                     .get("type")

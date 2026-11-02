@@ -7,7 +7,7 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     emit_event, emit_session, emit_tool, event_id, file_session_key, jsonl_base,
-    recall_file_session, remember_file_session, session_id, tool_id,
+    recall_file_session, remember_file_session, session_id, tool_id, typed_message_user_text,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use serde_json::json;
@@ -51,6 +51,7 @@ impl Adapter for PrimeAdapter {
             "prime",
             "prime-jsonl-v1",
             self.parser_version(),
+            typed_message_user_text,
             |v, hash, provider| {
                 let ty = v
                     .get("type")
