@@ -91,7 +91,7 @@ keep the job token, and the workflow asks only for `contents: read`.
 None of these reads real agent history. The ones that need data ingest the
 repository fixtures into a fresh temporary vault. Most take the binary from
 `TRACE_VAULT_BIN` (default `target/release/trace-vault`); see
-[Environment](../reference/environment.md#scripts).
+[Environment](../reference/environment.md#scripts-and-tests).
 
 | Script | What it does |
 |--------|--------------|

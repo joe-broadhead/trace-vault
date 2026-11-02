@@ -41,12 +41,16 @@ trace-vault unenroll                  # remove the job and the policy; the vault
 `enroll` looks for each provider's session directory under your home
 directory: `~/.claude/projects`, `~/.codex/sessions` and
 `~/.codex/archived_sessions`, `~/.pi/agent/sessions`, `~/.grok/sessions`,
-`~/.local/share/opencode`, `~/.hermes` (and `HERMES_HOME`), `~/.openclaw`,
+`~/.local/share/opencode`, `~/.hermes`, `~/.openclaw`,
 `~/.local/share/goose/sessions`, `~/.prime/agent/sessions` and
 `sessions-archive`, `~/.harness-relay/pi-durable/sessions`, and
-`~/.dsh/sessions`. `--include-bots` adds the harness-relay bot stores. Each
-enrolled root is read only by its own provider's adapter. The full table is in
+`~/.dsh/sessions`. `--include-bots` adds the harness-relay bot stores. Each of
+these is read only by its own provider's adapter. The full table is in
 [Providers](../providers/SUPPORT_MATRIX.md#conventional-discovery-roots).
+
+`enroll` also enrolls the roots this vault already tracks (from earlier
+`ingest` or `sync --root` runs) and any `--root` you pass; files under those
+are classified one by one, as `ingest` does.
 
 `enroll --commit`:
 
@@ -69,8 +73,10 @@ every enrolled root. Running `enroll --commit` again with the same roots also
 continues from the cursors.
 
 The job runs `trace-vault --vault <vault> sync --enrolled`. Each run appends
-one line to `supervisor.log` in the vault. When another writer holds the vault
-it logs `lock_busy` and exits 0; the next run catches up.
+one line per root to `supervisor.log` in the vault, and releases the vault
+between roots so other writers are not held up for the whole pass. When
+another writer holds the vault it logs `lock_busy` and exits 0; the next run
+catches up.
 
 ### Per-provider intervals
 

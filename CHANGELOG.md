@@ -31,7 +31,7 @@ scripts, packagers or library users may rely on; see [Upgrading](#upgrading).
   `enroll --include-bots` read each bot's OpenCode, Pi Durable, dsh and
   OpenClaw stores named in `~/.harness-relay/bots/*.toml`.
   `HARNESS_RELAY_BOTS_DIR` overrides that directory, and `HERMES_HOME` adds a
-  Hermes root.
+  Hermes root to `context-pack --refresh`.
 - Global `--lock-timeout SECONDS` (default 5): how long a write command waits
   for another writer before exiting 75.
 - `status --exact`, `verify --full`, `ingest --no-rebuild`,
@@ -83,9 +83,9 @@ scripts, packagers or library users may rely on; see [Upgrading](#upgrading).
   each provider's session directory (for example `~/.claude/projects`,
   `~/.codex/sessions` and `~/.codex/archived_sessions`,
   `~/.pi/agent/sessions`) instead of whole homes. Files are classified by
-  their path below the walk root, an enrolled root is read only by its own
-  provider, and `.git`, `node_modules`, caches, virtual environments and
-  OpenCode's `snapshot/` are not walked.
+  their path below the walk root, a provider's enrolled session directory is
+  read only by that provider's adapter, and `.git`, `node_modules`, caches,
+  virtual environments and OpenCode's `snapshot/` are not walked.
 - **BREAKING:** `.jsonl` and SQLite files that no provider claims are skipped
   and counted as `unrecognized` instead of being ingested with the generic
   `reference` adapters. `--include-unrecognized` reads them.

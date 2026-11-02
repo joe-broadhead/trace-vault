@@ -47,9 +47,9 @@ command writes. A read command on a vault written by an older trace-vault
 upgrades the schema once; that one open is a write and waits for the lock.
 
 Read commands need an existing vault. `init`, `ingest`, `sync --root`,
-`watch --root`, `enroll --commit`, `config --set`, the enabling form of
-`encrypt-key`, and `restore` (for its `--vault`) create one when it does not
-exist.
+`watch --root`, `enroll --commit`, `context-pack --refresh`, `config --set`,
+the enabling form of `encrypt-key`, and `restore` (for its `--vault`) create
+one when it does not exist.
 
 ---
 

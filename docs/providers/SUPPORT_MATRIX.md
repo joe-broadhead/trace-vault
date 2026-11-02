@@ -34,7 +34,7 @@ each root's class.
 ## Conventional discovery roots
 
 `enroll` and `context-pack --refresh` walk these directories, not whole
-provider homes. Each enrolled root is read only by its own provider's adapter.
+provider homes, and read each one only with its own provider's adapter.
 
 | Provider | Typical paths |
 |----------|----------------|

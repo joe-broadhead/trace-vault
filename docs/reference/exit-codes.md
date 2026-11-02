@@ -37,7 +37,7 @@ A write command exits 75 when the lock stays held for the whole
 | `sync --enrolled` | Exits 0 and logs `event=lock_busy`. It runs on a schedule, and the next run catches up. |
 | `watch` | Skips that pass and tries again after `--interval-secs`. `watch --once` exits 75. |
 | `context-pack --refresh` | Prints `warn: refresh skipped: …` and builds the pack from what is already ingested. |
-| `enroll --commit` | Exits 75 before writing anything. |
+| `enroll --commit` | Exits 75. If the vault became busy during the ingest pass, the policy is already written and the next `sync --enrolled` resumes it. |
 | `restore` | Exits 75 when a writer holds the lock of an existing `--to`; nothing is moved. |
 
 ## Other cases

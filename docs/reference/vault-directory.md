@@ -16,7 +16,7 @@ holding evidence or keys are `0600`. Back up the whole directory, or use
 | `keys/master.key` | `encrypt-key` | The encryption key when it is kept inside the vault (the default). It travels with any copy of the directory. See [Encryption](../guides/encryption.md). |
 | `enrollment.json` | `enroll --commit` | The enrollment policy: providers, extra and excluded roots, interval, the installed job, and the bootstrap state. |
 | `enrollment-attempts.json` | `sync --enrolled` | When each provider with a `--provider-interval` was last attempted. |
-| `supervisor.log`, `supervisor.log.1` | `enroll --commit`, `sync --enrolled` | One line per enrolled pass. Rotated at a fixed size. |
+| `supervisor.log`, `supervisor.log.1` | `enroll --commit`, `sync --enrolled` | One line per root of each enrolled pass, plus busy and rebuild-failure events. Rotated to `.1` at a fixed size. |
 
 `unenroll` removes `enrollment.json`, `enrollment-attempts.json` and the
 supervisor logs. Nothing else in the directory is removed by any command
