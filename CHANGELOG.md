@@ -72,7 +72,11 @@ scripts, packagers or library users may rely on; see [Upgrading](#upgrading).
   vault that stays busy exits 75; `delete` with a blob removal still pending
   exits 2 (it was 3); `context-pack --native-session <provider>:latest` with no
   ingested session exits 5 (it was 1); an ingest pass that skipped every source
-  exits 2. The full table is `docs/reference/exit-codes.md`.
+  exits 2; `lineage` of an unknown session exits 5 (it printed an empty graph
+  and exited 0); `context-pack` without a selector exits 64 (it was 5). The
+  full table is `docs/reference/exit-codes.md`.
+- `ingest`, `sync` and `watch` refuse a `--root` that does not exist instead
+  of finishing a pass that read nothing.
 - Read commands (`status`, `verify`, `search`, `sessions`, `context-pack`
   without `--refresh`, …) take no lock, so they work while a sync is writing.
   Writers wait up to `--lock-timeout`. A `context-pack --refresh` that fails or
@@ -220,6 +224,9 @@ scripts, packagers or library users may rely on; see [Upgrading](#upgrading).
 - Shell completions list every command.
 - A blob whose path cannot be canonicalized is not unlinked by a delete.
 - The binary's version matches the release tag.
+- Error messages name the path an I/O error happened on, no longer repeat the
+  underlying error twice, and say how to find the id when `delete` is given
+  one the vault does not have.
 
 ### Security
 

@@ -11,8 +11,8 @@ here.
 | 2 | Warnings | The command finished, but part of it needs attention (per command below). |
 | 3 | Integrity | `verify` found a hard integrity failure, or `encrypt-key --status` found encryption on without a key matching the pinned fingerprint. |
 | 4 | Conformance | `conformance` found a failing adapter case. |
-| 5 | Not found | `session` or `context-pack`: no session matched the selectors, including `<provider>:latest` when that provider has no ingested session. |
-| 64 | Usage | The command line did not parse. Same value as `EX_USAGE` in `sysexits.h`. |
+| 5 | Not found | `session`, `lineage` or `context-pack`: no session matched, including `<provider>:latest` when that provider has no ingested session. |
+| 64 | Usage | The command line did not parse, for example `context-pack` without a selector. Same value as `EX_USAGE` in `sysexits.h`. |
 | 75 | Busy | Another process held `vault.lock` for the whole `--lock-timeout`. Retry later or raise `--lock-timeout`. Same value as `EX_TEMPFAIL`. |
 
 `--help` and `--version` exit 0.

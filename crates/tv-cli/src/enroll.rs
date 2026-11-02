@@ -336,7 +336,7 @@ pub(crate) fn command_show(
     };
     let file = match load_enrollment_file(&enrollment_path(vault_dir))? {
         Some(file) => file,
-        None => bail!("not enrolled"),
+        None => bail!("not enrolled; preview with `trace-vault enroll`, then `enroll --commit`"),
     };
     validate_enrollment(&file, &home)?;
     let prepared = Prepared {
@@ -433,8 +433,10 @@ pub(crate) fn command_unenroll(vault_dir: &Path) -> Result<i32> {
 pub(crate) fn command_sync_enrolled(home: &Path, vault_dir: &Path, args: &SyncArgs) -> Result<i32> {
     let home = canonical_existing(home).unwrap_or_else(|_| home.to_path_buf());
     let path = enrollment_path(vault_dir);
+    // Exit 0: a scheduled job left behind by an interrupted `unenroll` must
+    // not report failure every interval.
     let Some(file) = load_enrollment_file(&path)? else {
-        println!("not enrolled");
+        println!("not enrolled; `trace-vault enroll --commit` enrolls this machine");
         return Ok(0);
     };
     validate_enrollment(&file, &home)?;

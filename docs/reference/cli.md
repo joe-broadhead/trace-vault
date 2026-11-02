@@ -85,8 +85,9 @@ How files are classified: [Discovery](../providers/SUPPORT_MATRIX.md#how-discove
 ### `ingest`
 
 Ingest every source under each root, then rebuild the derived projections. The
-roots are recorded as tracked, so a later `sync` re-reads them. Exits 2 when a
-source failed or every source was skipped.
+roots are recorded as tracked, so a later `sync` re-reads them. A `--root`
+that does not exist is refused. Exits 2 when a source failed or every source
+was skipped.
 
 ```text
 trace-vault ingest --root <DIR>... [OPTIONS]
@@ -94,7 +95,7 @@ trace-vault ingest --root <DIR>... [OPTIONS]
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--root <DIR>` | required | A directory to walk. Repeatable. Point it at a provider's session directory, such as `~/.claude/projects`. |
+| `--root <DIR>` | required | A directory to walk; it must exist. Repeatable. Point it at a provider's session directory, such as `~/.claude/projects`. |
 | `--provider <ID>` | all | Read the roots with this provider's adapter only. Repeatable. |
 | `--batch-size <N>` | `64` | Records per committed batch. |
 | `--fail-fast` | off | Stop at the first source that fails instead of continuing with the rest. |
@@ -118,7 +119,7 @@ trace-vault sync --enrolled [--root <DIR>...]
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--root <DIR>` | tracked roots | Without `--enrolled`: read these roots and track them. With `--enrolled`: read only these roots of the enrolled set (each must already be in it). Repeatable. |
+| `--root <DIR>` | tracked roots | Without `--enrolled`: read these roots and track them; each must exist. With `--enrolled`: read only these roots of the enrolled set (each must already be in it). Repeatable. |
 | `--provider <ID>` | all | Read the roots with this provider's adapter only. Repeatable. |
 | `--batch-size <N>` | `64` | Records per committed batch. |
 | `--enrolled` | off | Re-resolve `enrollment.json` and ingest its roots, each with its own provider, without recording them as tracked. This is what the scheduled job runs. |
@@ -147,7 +148,7 @@ trace-vault watch [OPTIONS]
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--root <DIR>` | tracked roots | Watch these roots instead, and track them. Repeatable. |
+| `--root <DIR>` | tracked roots | Watch these roots instead, and track them; each must exist. Repeatable. |
 | `--provider <ID>` | all | Read the roots with this provider's adapter only. Repeatable. |
 | `--interval-secs <N>` | `5` | Seconds between passes. Minimum 1. |
 | `--once` | off | Run one pass and exit with its code (2 on a source error, 75 when busy). |
@@ -332,7 +333,7 @@ trace-vault session <ID>
 ### `lineage`
 
 Show a session's events with their parents, its branches, correlations and
-tool executions.
+tool executions. Exits 5 when no session matches.
 
 ```text
 trace-vault lineage <SESSION_ID>
@@ -383,9 +384,9 @@ trace-vault usage
 ### `context-pack`
 
 Build a bounded, deterministic Context Pack from one or more sessions, so
-another agent harness can continue the work. Exits 5 when no selector matched
-a session, including `<provider>:latest` when that provider has no ingested
-session. A selector that does not resolve while another does is recorded in
+another agent harness can continue the work. At least one selector is
+required (exit 64 without one). Exits 5 when no selector matched a session,
+including `<provider>:latest` when that provider has no ingested session. A selector that does not resolve while another does is recorded in
 the pack as an `origin` elision. Guide: [Context Packs](../guides/context-packs.md);
 contract: [Context Pack v1](../contracts/context-pack.md).
 

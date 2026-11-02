@@ -31,7 +31,7 @@ pub(crate) mod exit {
     pub(crate) const INTEGRITY: i32 = 3;
     /// `conformance` found a failing adapter case.
     pub(crate) const CONFORMANCE: i32 = 4;
-    /// No session matched the selectors.
+    /// `session`, `lineage` or `context-pack`: no session matched.
     pub(crate) const NOT_FOUND: i32 = 5;
     /// The command line did not parse. Same value as `EX_USAGE`.
     pub(crate) const USAGE: i32 = 64;
@@ -50,7 +50,7 @@ Exit codes:
   3   verify found a hard integrity failure; encrypt-key --status found
       encryption on but its key missing or not matching the pinned fingerprint
   4   conformance found a failing adapter case
-  5   session/context-pack: no session matched the selectors
+  5   session/lineage/context-pack: no session matched
   64  usage error: the command line did not parse
   75  vault busy: another process held vault.lock for the whole
       --lock-timeout; retry later
@@ -281,6 +281,12 @@ enum Command {
     /// Usage / cost summary
     Usage,
     /// Emit a bounded, deterministic Context Pack for cross-harness handoff
+    #[command(group(
+        clap::ArgGroup::new("selector")
+            .required(true)
+            .multiple(true)
+            .args(["sessions", "native_sessions", "logical_session"])
+    ))]
     ContextPack {
         /// Vault session id or native session id (repeatable)
         #[arg(long = "session")]
@@ -623,6 +629,24 @@ fn missing_vault_hint(root: &Path, err: StoreError) -> anyhow::Error {
     }
 }
 
+/// The error and its causes, joined with `: `. A cause whose text the
+/// message already ends with is skipped: `StoreError::Io` and friends print
+/// their source, which the chain would otherwise repeat.
+fn render_error(err: &anyhow::Error) -> String {
+    let mut out = String::new();
+    for cause in err.chain() {
+        let text = cause.to_string();
+        if out.ends_with(&text) {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(": ");
+        }
+        out.push_str(&text);
+    }
+    out
+}
+
 /// True when the error chain holds [`StoreError::Busy`].
 fn is_busy(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
@@ -775,6 +799,17 @@ fn run_ingest(
     ))
 }
 
+/// Refuse an explicit `--root` that does not exist. Discovery would only
+/// reject it, and the pass would succeed having read nothing.
+fn require_roots_exist(roots: &[PathBuf]) -> Result<()> {
+    for root in roots {
+        if !root.exists() {
+            bail!("--root does not exist: {}", root.display());
+        }
+    }
+    Ok(())
+}
+
 /// Roots for `sync`/`watch`: the explicit `--root`s, else the roots this vault
 /// already tracks (`None` means the vault tracks nothing yet, so the caller can
 /// guide instead of walking a store the user never opted into).
@@ -866,7 +901,7 @@ fn main() {
     let code = match run(cli) {
         Ok(c) => c,
         Err(e) if is_busy(&e) => {
-            eprintln!("error: {e:#}");
+            eprintln!("error: {}", render_error(&e));
             eprintln!(
                 "hint: another trace-vault process (sync, watch, or an enrolled job) is \
                  writing; retry, or raise --lock-timeout"
@@ -874,7 +909,7 @@ fn main() {
             exit::BUSY
         }
         Err(e) => {
-            eprintln!("error: {e:#}");
+            eprintln!("error: {}", render_error(&e));
             exit::ERROR
         }
     };
@@ -1031,23 +1066,26 @@ fn run(cli: Cli) -> Result<i32> {
             rebuild: _,
             no_rebuild,
             include_unrecognized,
-        } => run_ingest(
-            &root,
-            roots,
-            provider,
-            batch_size,
-            RunIngestOpts {
-                fail_fast,
-                force_rescan,
-                rebuild: !no_rebuild,
-                json,
-                ndjson,
-                lock_timeout,
-                include_unrecognized,
-                ..Default::default()
-            },
-        )
-        .map(|(code, _)| code),
+        } => {
+            require_roots_exist(&roots)?;
+            run_ingest(
+                &root,
+                roots,
+                provider,
+                batch_size,
+                RunIngestOpts {
+                    fail_fast,
+                    force_rescan,
+                    rebuild: !no_rebuild,
+                    json,
+                    ndjson,
+                    lock_timeout,
+                    include_unrecognized,
+                    ..Default::default()
+                },
+            )
+            .map(|(code, _)| code)
+        }
         Command::Sync {
             roots,
             provider,
@@ -1073,6 +1111,7 @@ fn run(cli: Cli) -> Result<i32> {
                     },
                 );
             }
+            require_roots_exist(&roots)?;
             let Some(roots) = resolve_sync_roots(&root, roots, lock_timeout)? else {
                 eprintln!(
                     "nothing tracked yet; run `trace-vault ingest --root <dir>` once \
@@ -1108,6 +1147,7 @@ fn run(cli: Cli) -> Result<i32> {
             if interval_secs == 0 {
                 bail!("--interval-secs must be at least 1");
             }
+            require_roots_exist(&roots)?;
             let Some(roots) = resolve_sync_roots(&root, roots, lock_timeout)? else {
                 eprintln!(
                     "nothing tracked yet; run `trace-vault ingest --root <dir>` once \
@@ -1144,7 +1184,7 @@ fn run(cli: Cli) -> Result<i32> {
                     Ok(_) => {}
                     // Another writer is ingesting; the next pass catches up.
                     Err(err) if !once && is_busy(&err) => {
-                        eprintln!("warn: {err:#}; skipping this pass");
+                        eprintln!("warn: {}; skipping this pass", render_error(&err));
                     }
                     Err(err) => return Err(err),
                 }
@@ -1374,6 +1414,10 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Command::Lineage { session_id } => {
             let v = open_existing_reader(&root, lock_timeout)?;
+            if v.get_session(&session_id)?.is_none() {
+                eprintln!("session not found: {session_id}");
+                return Ok(exit::NOT_FOUND);
+            }
             let g = v.lineage(&session_id)?;
             print_out(json, ndjson, &g, || {
                 println!("session {}", g.session_id);
@@ -1502,7 +1546,8 @@ fn run(cli: Cli) -> Result<i32> {
                     refresh_for_pack(&root, &native_sessions, refresh_roots, lock_timeout)
                 {
                     eprintln!(
-                        "warn: refresh skipped: {err:#}; building the pack from data already in the vault"
+                        "warn: refresh skipped: {}; building the pack from data already in the vault",
+                        render_error(&err)
                     );
                 }
             }
@@ -1557,7 +1602,8 @@ fn run(cli: Cli) -> Result<i32> {
             };
             match out {
                 Some(path) => {
-                    std::fs::write(&path, rendered.as_bytes())?;
+                    std::fs::write(&path, rendered.as_bytes())
+                        .with_context(|| format!("write {}", path.display()))?;
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
@@ -1578,8 +1624,11 @@ fn run(cli: Cli) -> Result<i32> {
             let v = open_existing_reader(&root, lock_timeout)?;
             if ndjson_events {
                 let path = out.join("events.ndjson");
-                std::fs::create_dir_all(&out)?;
-                let n = v.export_ndjson_events(&path, !include_raw)?;
+                std::fs::create_dir_all(&out)
+                    .with_context(|| format!("create {}", out.display()))?;
+                let n = v
+                    .export_ndjson_events(&path, !include_raw)
+                    .with_context(|| format!("export to {}", path.display()))?;
                 print_out(
                     json,
                     ndjson,
@@ -1589,7 +1638,9 @@ fn run(cli: Cli) -> Result<i32> {
                     },
                 )?;
             } else {
-                let manifest = v.export_bundle(&out, include_raw)?;
+                let manifest = v
+                    .export_bundle(&out, include_raw)
+                    .with_context(|| format!("export to {}", out.display()))?;
                 print_out(json, ndjson, &manifest, || {
                     println!(
                         "export {} files={} include_raw={include_raw} -> {}",
@@ -1603,7 +1654,9 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Command::Backup { out, include_key } => {
             let v = open_writer(&root, lock_timeout)?;
-            let rep = v.backup_to(&out, tv_store::ops::BackupOptions { include_key })?;
+            let rep = v
+                .backup_to(&out, tv_store::ops::BackupOptions { include_key })
+                .with_context(|| format!("backup to {}", out.display()))?;
             print_out(json, ndjson, &rep, || {
                 println!(
                     "backup {} bytes={} key_included={} -> {}",
@@ -1684,7 +1737,9 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Command::SupportBundle { out } => {
             let v = open_writer(&root, lock_timeout)?;
-            let path = v.support_bundle(&out)?;
+            let path = v
+                .support_bundle(&out)
+                .with_context(|| format!("support bundle to {}", out.display()))?;
             print_out(json, ndjson, &serde_json::json!({"path": path}), || {
                 println!("support bundle -> {}", path.display());
             })?;
@@ -1809,10 +1864,24 @@ fn run(cli: Cli) -> Result<i32> {
                 open_writer(&root, lock_timeout)?
             };
             let plan = match (raw_record_id.as_deref(), source_id.as_deref()) {
-                (Some(rid), None) => {
-                    v.delete_by_provenance_with_opts(rid, dry_run, expires_in_days)?
-                }
-                (None, Some(sid)) => v.delete_by_source(sid, dry_run, expires_in_days)?,
+                (Some(rid), None) => v
+                    .delete_by_provenance_with_opts(rid, dry_run, expires_in_days)
+                    .map_err(|err| match err {
+                        StoreError::NotFound(_) => anyhow::anyhow!(
+                            "no raw record {rid} in this vault; \
+                             `trace-vault --json lineage <session>` lists each event's raw_record_id"
+                        ),
+                        other => other.into(),
+                    })?,
+                (None, Some(sid)) => v
+                    .delete_by_source(sid, dry_run, expires_in_days)
+                    .map_err(|err| match err {
+                        StoreError::NotFound(_) => anyhow::anyhow!(
+                            "no source {sid} in this vault; \
+                             `trace-vault sessions` lists each session's source_id"
+                        ),
+                        other => other.into(),
+                    })?,
                 (Some(_), Some(_)) => {
                     bail!("pass either --raw-record-id or --source-id, not both")
                 }
