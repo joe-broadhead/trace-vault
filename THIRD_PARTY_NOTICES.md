@@ -1,6 +1,6 @@
 # Third-party notices
 
-Generated from `cargo metadata` on 2026-09-18.
+Generated from `cargo metadata` on 2026-11-02.
 
 This project depends on the following crates (direct and transitive).
 License strings are as reported by each package on crates.io / Cargo.toml.
@@ -17,11 +17,9 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **anstyle-query** 1.1.5 — MIT OR Apache-2.0
 - **anstyle-wincon** 3.0.11 — MIT OR Apache-2.0
 - **anyhow** 1.0.104 — MIT OR Apache-2.0
-- **arrayvec** 0.7.8 — MIT OR Apache-2.0
 - **autocfg** 1.5.1 — Apache-2.0 OR MIT
 - **base64** 0.22.1 — MIT OR Apache-2.0
 - **bitflags** 2.13.1 — MIT OR Apache-2.0
-- **blake3** 1.8.7 — CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception
 - **block-buffer** 0.12.1 — MIT OR Apache-2.0
 - **bumpalo** 3.20.3 — MIT OR Apache-2.0
 - **cc** 1.4.0 — MIT OR Apache-2.0
@@ -35,7 +33,6 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **clap_lex** 1.1.0 — MIT OR Apache-2.0
 - **colorchoice** 1.0.5 — MIT OR Apache-2.0
 - **const-oid** 0.10.2 — Apache-2.0 OR MIT
-- **constant_time_eq** 0.4.2 — CC0-1.0 OR MIT-0 OR Apache-2.0
 - **core-foundation-sys** 0.8.7 — MIT OR Apache-2.0
 - **cpufeatures** 0.2.17 — MIT OR Apache-2.0
 - **cpufeatures** 0.3.0 — MIT OR Apache-2.0
@@ -43,8 +40,6 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **crypto-common** 0.2.2 — MIT OR Apache-2.0
 - **ctr** 0.9.2 — MIT OR Apache-2.0
 - **digest** 0.11.3 — MIT OR Apache-2.0
-- **directories** 5.0.1 — MIT OR Apache-2.0
-- **dirs-sys** 0.4.1 — MIT OR Apache-2.0
 - **errno** 0.3.14 — MIT OR Apache-2.0
 - **fallible-iterator** 0.3.0 — MIT/Apache-2.0
 - **fallible-streaming-iterator** 0.1.9 — MIT/Apache-2.0
@@ -73,7 +68,6 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **jobserver** 0.1.35 — MIT OR Apache-2.0
 - **js-sys** 0.3.103 — MIT OR Apache-2.0
 - **libc** 0.2.189 — MIT OR Apache-2.0
-- **libredox** 0.1.18 — MIT
 - **libsqlite3-sys** 0.38.2 — MIT
 - **linux-raw-sys** 0.12.1 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 - **log** 0.4.33 — MIT OR Apache-2.0
@@ -82,7 +76,6 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **once_cell** 1.21.4 — MIT OR Apache-2.0
 - **once_cell_polyfill** 1.70.2 — MIT OR Apache-2.0
 - **opaque-debug** 0.3.1 — MIT OR Apache-2.0
-- **option-ext** 0.2.0 — MPL-2.0
 - **pin-project-lite** 0.2.17 — Apache-2.0 OR MIT
 - **pkg-config** 0.3.33 — MIT OR Apache-2.0
 - **polyval** 0.6.2 — Apache-2.0 OR MIT
@@ -92,7 +85,6 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **rand** 0.10.2 — MIT OR Apache-2.0
 - **rand_core** 0.6.4 — MIT OR Apache-2.0
 - **rand_core** 0.10.1 — MIT OR Apache-2.0
-- **redox_users** 0.4.6 — MIT
 - **regex** 1.13.1 — MIT OR Apache-2.0
 - **regex-automata** 0.4.16 — MIT OR Apache-2.0
 - **regex-syntax** 0.8.11 — MIT OR Apache-2.0
@@ -115,9 +107,7 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **syn** 2.0.119 — MIT OR Apache-2.0
 - **syn** 3.0.3 — MIT OR Apache-2.0
 - **tempfile** 3.27.0 — MIT OR Apache-2.0
-- **thiserror** 1.0.69 — MIT OR Apache-2.0
 - **thiserror** 2.0.20 — MIT OR Apache-2.0
-- **thiserror-impl** 1.0.69 — MIT OR Apache-2.0
 - **thiserror-impl** 2.0.20 — MIT OR Apache-2.0
 - **tv-adapters** 1.0.0 — Apache-2.0 OR MIT
 - **tv-cli** 1.0.0 — Apache-2.0 OR MIT
@@ -147,16 +137,7 @@ See also `LICENSE-APACHE` and `LICENSE-MIT` for this project's dual license.
 - **windows-link** 0.2.1 — MIT OR Apache-2.0
 - **windows-result** 0.4.1 — MIT OR Apache-2.0
 - **windows-strings** 0.5.1 — MIT OR Apache-2.0
-- **windows-sys** 0.48.0 — MIT OR Apache-2.0
 - **windows-sys** 0.61.2 — MIT OR Apache-2.0
-- **windows-targets** 0.48.5 — MIT OR Apache-2.0
-- **windows_aarch64_gnullvm** 0.48.5 — MIT OR Apache-2.0
-- **windows_aarch64_msvc** 0.48.5 — MIT OR Apache-2.0
-- **windows_i686_gnu** 0.48.5 — MIT OR Apache-2.0
-- **windows_i686_msvc** 0.48.5 — MIT OR Apache-2.0
-- **windows_x86_64_gnu** 0.48.5 — MIT OR Apache-2.0
-- **windows_x86_64_gnullvm** 0.48.5 — MIT OR Apache-2.0
-- **windows_x86_64_msvc** 0.48.5 — MIT OR Apache-2.0
 - **zmij** 1.0.23 — MIT
 - **zstd** 0.14.0 — BSD-3-Clause
 - **zstd-safe** 8.0.0 — BSD-3-Clause

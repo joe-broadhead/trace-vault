@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Content-addressed digest. Default algorithm is SHA-256; BLAKE3 is available.
+/// Content-addressed digest. SHA-256 is the only algorithm.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ContentHash {
     pub algo: HashAlgo,
@@ -12,7 +12,6 @@ pub struct ContentHash {
 #[serde(rename_all = "snake_case")]
 pub enum HashAlgo {
     Sha256,
-    Blake3,
 }
 
 impl ContentHash {
@@ -26,18 +25,9 @@ impl ContentHash {
         }
     }
 
-    pub fn blake3_bytes(bytes: &[u8]) -> Self {
-        let dig = blake3::hash(bytes);
-        Self {
-            algo: HashAlgo::Blake3,
-            hex: dig.to_hex().to_string(),
-        }
-    }
-
     pub fn verify(&self, bytes: &[u8]) -> bool {
         match self.algo {
             HashAlgo::Sha256 => Self::sha256_bytes(bytes).hex == self.hex,
-            HashAlgo::Blake3 => Self::blake3_bytes(bytes).hex == self.hex,
         }
     }
 }
@@ -53,5 +43,18 @@ mod tests {
         assert_eq!(a, b);
         assert!(a.verify(b"hello"));
         assert!(!a.verify(b"world"));
+    }
+
+    #[test]
+    fn unknown_algorithm_is_rejected() {
+        let ok: ContentHash = serde_json::from_str(r#"{"algo":"sha256","hex":"00"}"#).unwrap();
+        assert_eq!(ok.algo, HashAlgo::Sha256);
+        for algo in ["blake3", "md5", ""] {
+            let text = format!(r#"{{"algo":"{algo}","hex":"00"}}"#);
+            assert!(
+                serde_json::from_str::<ContentHash>(&text).is_err(),
+                "{algo} must not deserialize"
+            );
+        }
     }
 }

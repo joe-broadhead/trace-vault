@@ -222,10 +222,7 @@ enum OpenForIngest {
 }
 
 pub(crate) fn current_home() -> Result<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .context("HOME is not set")
+    tv_domain::source::home_dir().context("HOME is not set")
 }
 
 pub(crate) fn command_enroll(

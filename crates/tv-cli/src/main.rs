@@ -8,6 +8,7 @@ use tv_adapters::registry;
 use tv_domain::context_pack::{
     ContextPack, ContextPackSpec, NativeSessionRef, PackRedaction, TurnTrust,
 };
+use tv_domain::source::home_dir;
 use tv_ingest::{bind_dsh_roots, discover_sources, ingest, IngestConfig};
 use tv_store::vault::StoreError;
 use tv_store::verify::VerifyOptions;
@@ -417,12 +418,6 @@ fn origin_providers(native_sessions: &[String]) -> Vec<String> {
     origins
 }
 
-fn home_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from)
-}
-
 /// Human-readable rendering of a Context Pack (for operator inspection; not a
 /// wire format and not consumed by harness-relay).
 fn render_pack_markdown(pack: &ContextPack) -> String {
@@ -486,10 +481,10 @@ fn render_pack_markdown(pack: &ContextPack) -> String {
 }
 
 fn default_vault() -> PathBuf {
-    if let Some(b) = directories::BaseDirs::new() {
-        return b.home_dir().join(".trace-vault");
+    match home_dir() {
+        Some(home) => home.join(".trace-vault"),
+        None => PathBuf::from(".trace-vault"),
     }
-    PathBuf::from(".trace-vault")
 }
 
 pub(crate) fn print_out(

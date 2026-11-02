@@ -1,11 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-}
+use tv_domain::source::home_dir;
 
 /// Bot profiles. `HARNESS_RELAY_BOTS_DIR` overrides `~/.harness-relay/bots`
 /// when that directory exists, so a non-default gateway layout is visible.
