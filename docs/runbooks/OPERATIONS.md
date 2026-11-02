@@ -20,6 +20,8 @@ trace-vault support-bundle --out /tmp/tv-support
 trace-vault encrypt-key --key-file ~/Keys/trace-vault.key
 trace-vault encrypt-key --status       # source, fingerprint, leftover plaintext
 trace-vault encrypt-key --reencrypt    # encrypt data written before encryption was enabled
+# Already encrypted with keys/master.key? Move the same key out of the vault:
+trace-vault encrypt-key --key-file ~/Keys/trace-vault.key
 ```
 Back the key up separately: `backup` copies it only with `--include-key`. See
 [Privacy](PRIVACY.md#encryption-boundary) for what is and is not encrypted.

@@ -90,6 +90,17 @@ pub struct EncryptionEnabled {
 }
 
 #[derive(Debug, serde::Serialize)]
+pub struct KeyMoved {
+    pub from: KeySource,
+    pub to: KeySource,
+    pub key_location: String,
+    pub key_fingerprint: String,
+    /// The in-vault `keys/master.key` was removed after the move.
+    pub removed_in_vault_key: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
 pub struct EncryptionStatus {
     pub enabled: bool,
     pub algo: Option<String>,
@@ -131,7 +142,7 @@ impl Vault {
                 .map(|f| keys::short_fingerprint(f).to_string())
                 .unwrap_or_else(|| "unpinned".into());
             return Err(StoreError::Invalid(format!(
-                "encryption is already enabled (key {fp}); see `trace-vault encrypt-key --status`"
+                "encryption is already enabled (key {fp}); see `trace-vault encrypt-key --status`, or pass --key-file/--keychain to move the key"
             )));
         }
         let (key, key_created) = keys::provision(self.keys.runner(), &self.root, &source)?;
@@ -180,6 +191,58 @@ impl Vault {
             key_fingerprint: key.fingerprint().to_string(),
             key_created,
             plaintext_blobs,
+            warnings,
+        })
+    }
+
+    /// Move the vault's key to another source (for example out of the vault).
+    /// The key itself does not change: it is written to `to`, read back,
+    /// checked against the pin, and only then recorded as the source. A key
+    /// moved out of the vault is removed from `keys/master.key`; a key moved
+    /// from a file or the keychain is left there for the operator to delete.
+    pub fn move_key(&self, to: KeySource) -> Result<KeyMoved, StoreError> {
+        let key = self.keys.require_key(self.conn(), &self.root)?;
+        let from = keys::configured_source(&keys::read_meta(self.conn())?)?;
+        if from == to {
+            return Err(StoreError::Invalid(format!(
+                "the key is already at {}",
+                to.describe(&self.root)
+            )));
+        }
+        keys::place(self.keys.runner(), &self.root, &to, &key)?;
+        let tx = self.conn().unchecked_transaction()?;
+        keys::write_source_meta(&tx, &to, &key)?;
+        tx.commit()?;
+        self.keys.clear();
+        let mut warnings = Vec::new();
+        let removed_in_vault_key = from == KeySource::Vault;
+        if removed_in_vault_key {
+            let old = keys::vault_key_path(&self.root);
+            fs::remove_file(&old)?;
+            if let Some(dir) = old.parent() {
+                sync_dir(dir)?;
+            }
+        } else {
+            warnings.push(format!(
+                "the key is still at {}; remove it once the new location is backed up",
+                from.describe(&self.root)
+            ));
+        }
+        warnings.push("back up the key at its new location".into());
+        self.audit(
+            "encryption_key_moved",
+            serde_json::json!({
+                "from": from.label(),
+                "to": to.label(),
+                "key_fingerprint": keys::short_fingerprint(key.fingerprint()),
+            }),
+        )?;
+        Ok(KeyMoved {
+            key_location: to.describe(&self.root),
+            from,
+            to,
+            key_fingerprint: key.fingerprint().to_string(),
+            removed_in_vault_key,
             warnings,
         })
     }
@@ -808,6 +871,54 @@ mod tests {
             fx.v.open_sealed(RAW_POINTER_STUB, &line.hash.hex)
                 .unwrap_err();
         assert!(err.to_string().contains("key is missing"), "{err}");
+    }
+
+    /// An existing vault with an in-vault key can move it out of the vault.
+    #[test]
+    fn move_key_out_of_the_vault_keeps_data_readable() {
+        let mut fx = Fixture::new();
+        fx.v.enable_encryption(KeySource::Vault).unwrap();
+        let line = fx.line(&big_line(MARKER), None);
+        fx.commit(&[&line], THRESHOLD, false).unwrap();
+        let in_vault = crate::keys::vault_key_path(fx.dir.path());
+        let fp = VaultKey::parse(&fs::read(&in_vault).unwrap())
+            .unwrap()
+            .fingerprint()
+            .to_string();
+
+        let (keydir, file) = external_key_source();
+        let moved = fx.v.move_key(file.clone()).unwrap();
+        assert!(moved.removed_in_vault_key);
+        assert_eq!(moved.key_fingerprint, fp, "same key, new place");
+        assert!(!in_vault.exists());
+        assert!(fx.v.verify().unwrap().ok);
+        assert!(fx
+            .v
+            .open_sealed(RAW_POINTER_STUB, &line.hash.hex)
+            .unwrap()
+            .contains(MARKER));
+
+        // Then into the keychain; the file is left for the operator.
+        let fake = FakeKeychain::default();
+        fx.v.keys = KeyRing::with_runner(Box::new(fake.clone()));
+        let chain = KeySource::Keychain {
+            service: "trace-vault".into(),
+            account: "moved".into(),
+        };
+        let moved = fx.v.move_key(chain.clone()).unwrap();
+        assert!(!moved.removed_in_vault_key);
+        assert!(keydir.path().join("vault.key").exists());
+        assert!(fx.v.verify().unwrap().ok);
+        assert_eq!(fx.v.encryption_status().unwrap().source, Some(chain));
+
+        // A location that already holds another key is refused.
+        let other = keydir.path().join("other.key");
+        crate::keys::write_new_key_file(&other, &VaultKey::generate()).unwrap();
+        let err = fx.v.move_key(KeySource::File { path: other }).unwrap_err();
+        assert!(
+            err.to_string().contains("already holds a different key"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -115,3 +115,51 @@ fn key_file_override_is_fingerprint_checked() {
         .unwrap();
     assert_eq!(raws, 0);
 }
+
+#[test]
+fn existing_in_vault_key_moves_out_of_the_vault() {
+    let home = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let keys = tempfile::tempdir().unwrap();
+    let out = trace_vault(vault.path(), home.path(), None, &["--json", "encrypt-key"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let fp = json(&out)["key_fingerprint"].as_str().unwrap().to_string();
+    assert!(vault.path().join("keys/master.key").exists());
+
+    let dest = keys.path().join("moved.key");
+    let out = trace_vault(
+        vault.path(),
+        home.path(),
+        None,
+        &[
+            "--json",
+            "encrypt-key",
+            "--key-file",
+            dest.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let moved = json(&out);
+    assert_eq!(moved["key_fingerprint"], fp.as_str());
+    assert_eq!(moved["removed_in_vault_key"], true);
+    assert!(!vault.path().join("keys/master.key").exists());
+
+    let out = trace_vault(
+        vault.path(),
+        home.path(),
+        None,
+        &["--json", "encrypt-key", "--status"],
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let st = json(&out);
+    assert_eq!(st["source"]["kind"], "file");
+    assert_eq!(st["key_fingerprint"], fp.as_str());
+}

@@ -276,7 +276,8 @@ enum Command {
     },
     /// Enable at-rest encryption of oversized records, or inspect / migrate it.
     /// Without --key-file or --keychain the key is kept in keys/master.key
-    /// inside the vault.
+    /// inside the vault. On a vault that is already encrypted, --key-file or
+    /// --keychain moves the existing key there.
     EncryptKey {
         /// Keep the key in this file: an absolute path outside the vault.
         /// An existing key file is adopted; otherwise a new key is written (0600).
@@ -1477,6 +1478,7 @@ fn run() -> Result<i32> {
                 return Ok(0);
             }
             let v = open_or_init(&root)?;
+            let move_existing = v.encryption_enabled() && (key_file.is_some() || keychain);
             let source = if let Some(path) = key_file {
                 tv_store::keys::KeySource::File { path }
             } else if keychain {
@@ -1494,6 +1496,19 @@ fn run() -> Result<i32> {
             } else {
                 tv_store::keys::KeySource::Vault
             };
+            if move_existing {
+                let rep = v.move_key(source)?;
+                print_out(json, ndjson, &rep, || {
+                    println!(
+                        "encryption key moved to {} (fingerprint {})",
+                        rep.key_location, rep.key_fingerprint
+                    );
+                })?;
+                for w in &rep.warnings {
+                    eprintln!("warning: {w}");
+                }
+                return Ok(0);
+            }
             let rep = v.enable_encryption(source)?;
             print_out(json, ndjson, &rep, || {
                 println!(

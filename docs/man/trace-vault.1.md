@@ -24,6 +24,8 @@ Not a sole archive of native provider stores. See `docs/release/V1_SOLE_ARCHIVE_
   `keys/master.key` inside the vault. `--status` shows the source, fingerprint,
   and leftover plaintext (exit 3 when the key is missing or does not match).
   `--reencrypt [--dry-run]` encrypts data written before encryption was enabled.
+  On an already-encrypted vault, `--key-file`/`--keychain` moves the existing
+  key there (and removes `keys/master.key` when moving out of the vault).
 - `TRACE_VAULT_KEY_FILE` — load the key from this file instead of the
   configured source. It must match the vault's pinned key fingerprint.
 - `backup --out DIR [--include-key]` — the key is copied only with

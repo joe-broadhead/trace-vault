@@ -81,6 +81,11 @@ Key sources (`trace-vault encrypt-key`):
   running `/usr/bin/security` with an argument vector, never a shell.
 - default: `$VAULT/keys/master.key`.
 
+On a vault that is already encrypted, `--key-file` or `--keychain` moves the
+existing key: it is written to the new source, read back, checked against the
+pin, recorded, and then removed from `keys/master.key` (a key moved from a file
+or the keychain is left there for the operator to delete).
+
 `TRACE_VAULT_KEY_FILE` replaces the configured source for one process. It is
 fingerprint-checked like any other source and reported by
 `encrypt-key --status`.

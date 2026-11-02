@@ -52,6 +52,10 @@ Enabling encryption does not rewrite existing data. Run
 None of them protects against malware running as your user: it can read the
 key file, and it can read the keychain item with `/usr/bin/security`.
 
+To move the key of an already-encrypted vault out of `keys/`, run
+`encrypt-key --key-file /abs/path` (or `--keychain`) again: the same key is
+written there, checked, and removed from the vault. Back it up first.
+
 - The key's fingerprint is pinned in the vault. A different key, from any
   source, is refused: trace-vault never mixes keys in one vault.
 - `TRACE_VAULT_KEY_FILE=/path` replaces the configured source for one run (for

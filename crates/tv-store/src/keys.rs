@@ -408,13 +408,7 @@ impl KeyRing {
             let key = read_key_file(&path)?;
             return Ok((key, KeyOrigin::EnvOverride { path }));
         }
-        let key = match source {
-            KeySource::Vault => read_key_file(&vault_key_path(vault_root))?,
-            KeySource::File { path } => read_key_file(path)?,
-            KeySource::Keychain { service, account } => {
-                keychain_read(self.runner(), service, account)?
-            }
-        };
+        let key = load_source(self.runner(), vault_root, source)?;
         Ok((
             key,
             KeyOrigin::Configured {
@@ -545,6 +539,33 @@ pub(crate) fn write_source_meta(
     Ok(())
 }
 
+/// Key material at `source`, ignoring the environment override.
+fn load_source(
+    runner: &dyn CommandRunner,
+    vault_root: &Path,
+    source: &KeySource,
+) -> Result<Option<VaultKey>, StoreError> {
+    match source {
+        KeySource::Vault => read_key_file(&vault_key_path(vault_root)),
+        KeySource::File { path } => read_key_file(path),
+        KeySource::Keychain { service, account } => keychain_read(runner, service, account),
+    }
+}
+
+/// Write `key` to a source that holds no key yet.
+fn store_at(
+    runner: &dyn CommandRunner,
+    vault_root: &Path,
+    source: &KeySource,
+    key: &VaultKey,
+) -> Result<(), StoreError> {
+    match source {
+        KeySource::Vault => write_new_key_file(&vault_key_path(vault_root), key),
+        KeySource::File { path } => write_new_key_file(path, key),
+        KeySource::Keychain { service, account } => keychain_store(runner, service, account, key),
+    }
+}
+
 /// Obtain the key for a new source: reuse existing material at the location,
 /// or generate and store a fresh key. Returns the key and whether it was new.
 pub(crate) fn provision(
@@ -552,33 +573,45 @@ pub(crate) fn provision(
     vault_root: &Path,
     source: &KeySource,
 ) -> Result<(VaultKey, bool), StoreError> {
-    match source {
-        KeySource::Vault => {
-            let path = vault_key_path(vault_root);
-            if let Some(k) = read_key_file(&path)? {
-                return Ok((k, false));
-            }
-            let key = VaultKey::generate();
-            write_new_key_file(&path, &key)?;
-            Ok((key, true))
+    if let KeySource::File { path } = source {
+        check_external_key_path(vault_root, path)?;
+    }
+    if let Some(k) = load_source(runner, vault_root, source)? {
+        return Ok((k, false));
+    }
+    let key = VaultKey::generate();
+    store_at(runner, vault_root, source, &key)?;
+    Ok((key, true))
+}
+
+/// Put an existing `key` at `source` and read it back. A source that already
+/// holds a different key is refused, never overwritten.
+pub(crate) fn place(
+    runner: &dyn CommandRunner,
+    vault_root: &Path,
+    source: &KeySource,
+    key: &VaultKey,
+) -> Result<(), StoreError> {
+    if let KeySource::File { path } = source {
+        check_external_key_path(vault_root, path)?;
+    }
+    match load_source(runner, vault_root, source)? {
+        Some(existing) if existing.fingerprint() != key.fingerprint() => {
+            return Err(StoreError::Invalid(format!(
+                "{} already holds a different key ({}); choose another location",
+                source.describe(vault_root),
+                short_fingerprint(existing.fingerprint())
+            )));
         }
-        KeySource::File { path } => {
-            check_external_key_path(vault_root, path)?;
-            if let Some(k) = read_key_file(path)? {
-                return Ok((k, false));
-            }
-            let key = VaultKey::generate();
-            write_new_key_file(path, &key)?;
-            Ok((key, true))
-        }
-        KeySource::Keychain { service, account } => {
-            if let Some(k) = keychain_read(runner, service, account)? {
-                return Ok((k, false));
-            }
-            let key = VaultKey::generate();
-            keychain_store(runner, service, account, &key)?;
-            Ok((key, true))
-        }
+        Some(_) => return Ok(()),
+        None => store_at(runner, vault_root, source, key)?,
+    }
+    match load_source(runner, vault_root, source)? {
+        Some(back) if back.fingerprint() == key.fingerprint() => Ok(()),
+        _ => Err(StoreError::Invalid(format!(
+            "the key written to {} did not read back; the vault still uses its old key source",
+            source.describe(vault_root)
+        ))),
     }
 }
 
