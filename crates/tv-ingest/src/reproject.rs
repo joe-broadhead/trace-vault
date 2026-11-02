@@ -119,6 +119,15 @@ pub fn reproject_compare(vault: &Vault) -> Result<ReprojectReport, String> {
             report.skipped_no_payload += 1;
             continue;
         };
+        // An encrypted record keeps no native_json copy (ADR 0012); its native
+        // JSON is the decrypted blob.
+        let native_json = match (&payload, native_json) {
+            (RawPayload::Blob { .. }, None) => std::str::from_utf8(&bytes)
+                .ok()
+                .filter(|t| serde_json::from_str::<serde_json::Value>(t).is_ok())
+                .map(str::to_string),
+            (_, nj) => nj,
+        };
 
         // Content hash of sealed bytes must match catalog
         let got = ContentHash::sha256_bytes(&bytes).hex;
@@ -138,7 +147,7 @@ pub fn reproject_compare(vault: &Vault) -> Result<ReprojectReport, String> {
             if let Some(ref nj) = native_json {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(nj) {
                     // native_json may be structured projection; still require event link integrity
-                    check_events_for_raw(conn, &raw_id, Some(&v), &mut report, &mut note_budget)?;
+                    check_events_for_raw(vault, &raw_id, Some(&v), &mut report, &mut note_budget)?;
                 }
             }
             continue;
@@ -183,7 +192,13 @@ pub fn reproject_compare(vault: &Vault) -> Result<ReprojectReport, String> {
                 Ok((_env, emissions)) => {
                     for em in emissions {
                         report.emissions_compared += 1;
-                        compare_emission(conn, &raw_id, &em.entity, &mut report, &mut note_budget)?;
+                        compare_emission(
+                            vault,
+                            &raw_id,
+                            &em.entity,
+                            &mut report,
+                            &mut note_budget,
+                        )?;
                     }
                 }
                 Err(e) => {
@@ -195,7 +210,7 @@ pub fn reproject_compare(vault: &Vault) -> Result<ReprojectReport, String> {
                     if let Some(ref nj) = native_json {
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(nj) {
                             check_events_for_raw(
-                                conn,
+                                vault,
                                 &raw_id,
                                 Some(&v),
                                 &mut report,
@@ -226,12 +241,12 @@ pub fn reproject_compare(vault: &Vault) -> Result<ReprojectReport, String> {
                             note_budget -= 1;
                         }
                     }
-                    check_events_for_raw(conn, &raw_id, Some(&v), &mut report, &mut note_budget)?;
+                    check_events_for_raw(vault, &raw_id, Some(&v), &mut report, &mut note_budget)?;
                     check_sessions_for_raw(conn, &raw_id, &mut report, &mut note_budget)?;
                     check_tools_for_raw(conn, &raw_id, &mut report, &mut note_budget)?;
                 }
             } else {
-                check_events_for_raw(conn, &raw_id, None, &mut report, &mut note_budget)?;
+                check_events_for_raw(vault, &raw_id, None, &mut report, &mut note_budget)?;
             }
         }
     }
@@ -243,15 +258,17 @@ pub fn reproject_compare(vault: &Vault) -> Result<ReprojectReport, String> {
 }
 
 fn check_events_for_raw(
-    conn: &rusqlite::Connection,
+    vault: &Vault,
     raw_id: &str,
     native: Option<&serde_json::Value>,
     report: &mut ReprojectReport,
     note_budget: &mut i64,
 ) -> Result<(), String> {
+    let conn = vault.conn();
     let mut stmt = conn
         .prepare(
-            "SELECT id, content_hash_hex, payload_json, session_id FROM events WHERE raw_record_id=?1",
+            "SELECT id, content_hash_hex, payload_json, session_id, payload_sealed
+             FROM events WHERE raw_record_id=?1",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -261,11 +278,15 @@ fn check_events_for_raw(
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)? != 0,
             ))
         })
         .map_err(|e| e.to_string())?;
     for row in rows {
-        let (eid, ch, payload, _sid) = row.map_err(|e| e.to_string())?;
+        let (eid, ch, stored, _sid, sealed) = row.map_err(|e| e.to_string())?;
+        let payload = vault
+            .open_payload(&stored, sealed, &ch)
+            .map_err(|e| e.to_string())?;
         report.emissions_compared += 1;
         // Event content_hash must match linked raw (stored consistency).
         let raw_hash: String = conn
@@ -361,19 +382,20 @@ fn check_tools_for_raw(
 }
 
 fn compare_emission(
-    conn: &rusqlite::Connection,
+    vault: &Vault,
     raw_id: &str,
     entity: &CanonicalEntity,
     report: &mut ReprojectReport,
     note_budget: &mut i64,
 ) -> Result<(), String> {
+    let conn = vault.conn();
     match entity {
         CanonicalEntity::Event(e) => {
-            let row: Option<(String, String, String)> = conn
+            let row: Option<(String, String, bool)> = conn
                 .query_row(
-                    "SELECT content_hash_hex, payload_json, raw_record_id FROM events WHERE id=?1",
+                    "SELECT content_hash_hex, payload_json, payload_sealed FROM events WHERE id=?1",
                     [&e.id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
                 )
                 .ok();
             match row {
@@ -387,7 +409,10 @@ fn compare_emission(
                         *note_budget -= 1;
                     }
                 }
-                Some((ch, payload, _rid)) => {
+                Some((ch, stored, sealed)) => {
+                    let payload = vault
+                        .open_payload(&stored, sealed, &ch)
+                        .map_err(|e| e.to_string())?;
                     if ch != e.content_hash.hex {
                         report.ok = false;
                         if *note_budget > 0 {

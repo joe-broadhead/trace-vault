@@ -269,8 +269,33 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Enable optional at-rest encryption (writes keys/master.key)
-    EncryptKey,
+    /// Enable at-rest encryption of oversized records, or inspect / migrate it.
+    /// Without --key-file or --keychain the key is kept in keys/master.key
+    /// inside the vault.
+    EncryptKey {
+        /// Keep the key in this file: an absolute path outside the vault.
+        /// An existing key file is adopted; otherwise a new key is written (0600).
+        #[arg(long, conflicts_with_all = ["keychain", "status", "reencrypt"])]
+        key_file: Option<PathBuf>,
+        /// Keep the key in the macOS login keychain (read with /usr/bin/security)
+        #[arg(long, conflicts_with_all = ["status", "reencrypt"])]
+        keychain: bool,
+        /// Keychain service name for --keychain
+        #[arg(long, requires = "keychain", default_value = tv_store::keys::DEFAULT_KEYCHAIN_SERVICE)]
+        keychain_service: String,
+        /// Keychain account name for --keychain (default: the vault path)
+        #[arg(long, requires = "keychain")]
+        keychain_account: Option<String>,
+        /// Show encryption state, key source, and leftover plaintext; changes nothing
+        #[arg(long, conflicts_with = "reencrypt")]
+        status: bool,
+        /// Encrypt blobs and seal database copies written before encryption was enabled
+        #[arg(long)]
+        reencrypt: bool,
+        /// With --reencrypt: report what would change without changing it
+        #[arg(long, requires = "reencrypt")]
+        dry_run: bool,
+    },
     /// Delete by provenance (tombstone; native sources untouched)
     Delete {
         /// Raw record id (mutually exclusive with --source-id)
@@ -1393,18 +1418,89 @@ fn run() -> Result<i32> {
             })?;
             Ok(0)
         }
-        Command::EncryptKey => {
+        Command::EncryptKey {
+            key_file,
+            keychain,
+            keychain_service,
+            keychain_account,
+            status,
+            reencrypt,
+            dry_run,
+        } => {
+            if status {
+                let v = Vault::open(&root)?;
+                let st = v.encryption_status()?;
+                print_out(json, ndjson, &st, || {
+                    println!("encryption enabled={} key_ok={}", st.enabled, st.key_ok);
+                    if let Some(src) = &st.source {
+                        println!("key source: {}", src.describe(&root));
+                    }
+                    if let Some(fp) = &st.key_fingerprint {
+                        println!("key fingerprint: {fp}");
+                    }
+                    if let Some(e) = &st.key_error {
+                        println!("key error: {e}");
+                    }
+                    println!(
+                        "plaintext_blobs={} unsealed_raw_records={} sealed_events={}",
+                        st.plaintext_blobs, st.unsealed_raw_records, st.sealed_events
+                    );
+                    for w in &st.warnings {
+                        println!("warning: {w}");
+                    }
+                })?;
+                return Ok(if st.enabled && !st.key_ok { 3 } else { 0 });
+            }
+            if reencrypt {
+                let v = Vault::open(&root)?;
+                let rep = v.reencrypt(dry_run)?;
+                print_out(json, ndjson, &rep, || {
+                    println!(
+                        "reencrypt dry_run={} blobs_encrypted={} raw_records_sealed={} events_sealed={} tools_sealed={}",
+                        rep.dry_run,
+                        rep.blobs_encrypted,
+                        rep.raw_records_sealed,
+                        rep.events_sealed,
+                        rep.tools_sealed
+                    );
+                })?;
+                return Ok(0);
+            }
             let v = open_or_init(&root)?;
-            let path = v.enable_encryption()?;
-            print_out(
-                json,
-                ndjson,
-                &serde_json::json!({"key_path": path, "algo": "aes-256-gcm-v1"}),
-                || {
-                    println!("encryption enabled; key at {}", path.display());
-                    println!("set TRACE_VAULT_KEY_FILE to override key path in automation");
-                },
-            )?;
+            let source = if let Some(path) = key_file {
+                tv_store::keys::KeySource::File { path }
+            } else if keychain {
+                let account = match keychain_account {
+                    Some(a) => a,
+                    None => std::fs::canonicalize(&root)
+                        .unwrap_or_else(|_| root.clone())
+                        .display()
+                        .to_string(),
+                };
+                tv_store::keys::KeySource::Keychain {
+                    service: keychain_service,
+                    account,
+                }
+            } else {
+                tv_store::keys::KeySource::Vault
+            };
+            let rep = v.enable_encryption(source)?;
+            print_out(json, ndjson, &rep, || {
+                println!(
+                    "encryption enabled ({}); key {} at {}",
+                    rep.algo,
+                    if rep.key_created {
+                        "created"
+                    } else {
+                        "adopted"
+                    },
+                    rep.key_location
+                );
+                println!("key fingerprint: {}", rep.key_fingerprint);
+            })?;
+            for w in &rep.warnings {
+                eprintln!("warning: {w}");
+            }
             Ok(0)
         }
         Command::Delete {

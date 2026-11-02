@@ -1,4 +1,4 @@
-//! SQL migrations for the trace-vault schema, `MIGRATION_V1` through `MIGRATION_V5`.
+//! SQL migrations for the trace-vault schema, `MIGRATION_V1` onwards.
 
 pub const MIGRATION_V1: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -397,4 +397,13 @@ CREATE INDEX IF NOT EXISTS idx_blob_outbox_state ON blob_delete_outbox(state);
 pub const MIGRATION_V5: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_events_session_occurred
   ON events(session_id, occurred_at);
+"#;
+
+/// Sealed-column flags for encrypted, blob-promoted records (ADR 0012). A
+/// sealed row stores a stub instead of plaintext; readers open it through the
+/// vault key. The flag, not the stub's shape, decides: a native payload that
+/// happens to look like a stub is still plaintext.
+pub const MIGRATION_V7: &str = r#"
+ALTER TABLE events ADD COLUMN payload_sealed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tool_executions ADD COLUMN metadata_sealed INTEGER NOT NULL DEFAULT 0;
 "#;

@@ -318,7 +318,8 @@ impl Vault {
         tool_skipped: &mut usize,
     ) -> Result<(), StoreError> {
         let mut stmt = self.conn().prepare(
-            "SELECT e.id, e.event_type, e.native_type, e.occurred_at, e.payload_json
+            "SELECT e.id, e.event_type, e.native_type, e.occurred_at, e.payload_json,
+                    e.payload_sealed, e.content_hash_hex
              FROM events e
              JOIN raw_records r ON r.id = e.raw_record_id
              WHERE e.session_id = ?1
@@ -337,11 +338,14 @@ impl Vault {
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)? != 0,
+                r.get::<_, String>(6)?,
             ))
         })?;
 
         for row in rows {
-            let (eid, etype, native, occurred, payload_s) = row?;
+            let (eid, etype, native, occurred, stored, sealed, hash) = row?;
+            let payload_s = self.open_payload(&stored, sealed, &hash)?;
             let payload: Value = serde_json::from_str(&payload_s).unwrap_or(Value::Null);
             let Some(role) = event_role(&etype, &native, &payload) else {
                 continue;

@@ -10,7 +10,7 @@ use tv_domain::hash::ContentHash;
 use tv_domain::raw::{ParseState, ProvenanceCoordinate, RawPayload, RawRecordEnvelope};
 use tv_domain::source::{SourceCursor, SourceKind, SourceObject};
 use tv_domain::time::now_utc;
-use tv_store::security::{decrypt_blob, encrypt_blob, is_hostile_path};
+use tv_store::security::is_hostile_path;
 use tv_store::Vault;
 
 #[test]
@@ -470,44 +470,37 @@ fn backup_restore_roundtrip() {
     );
 }
 
+/// Owner-only modes for the vault, its database, and an in-vault key. The
+/// no-plaintext guarantees for encrypted records live in `tv-store`'s
+/// `crypto` tests and `tv-ingest/tests/encryption_at_rest.rs`.
 #[test]
-fn encryption_roundtrip_and_permissions() {
+fn encryption_key_and_vault_permissions() {
     let dir = tempdir().unwrap();
     let v = Vault::init(dir.path()).unwrap();
-    let key_path = v.enable_encryption().unwrap();
+    let rep = v
+        .enable_encryption(tv_store::keys::KeySource::Vault)
+        .unwrap();
+    assert!(rep.key_created);
+    assert!(
+        rep.warnings.iter().any(|w| w.contains("inside the vault")),
+        "an in-vault key is reported honestly: {:?}",
+        rep.warnings
+    );
+    let key_path = tv_store::keys::vault_key_path(dir.path());
     assert!(key_path.exists());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
-        let db_mode = fs::metadata(dir.path().join("vault.sqlite3"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(db_mode, 0o600);
+        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(dir.path()), 0o700);
+        assert_eq!(mode(&dir.path().join("vault.sqlite3")), 0o600);
+        assert_eq!(mode(key_path.parent().unwrap()), 0o700);
+        assert_eq!(mode(&key_path), 0o600);
     }
-    let key = {
-        let hex = fs::read_to_string(&key_path).unwrap();
-        let bytes = hex::decode(hex.trim()).unwrap();
-        let mut k = [0u8; 32];
-        k.copy_from_slice(&bytes);
-        k
-    };
-    let ct = encrypt_blob(&key, b"payload").unwrap();
-    assert_eq!(decrypt_blob(&key, &ct).unwrap(), b"payload");
-    let big = vec![b'x'; 4096];
-    let hash = v.put_blob(&big, false).unwrap();
-    let on_disk = dir
-        .path()
-        .join("blobs")
-        .join(&hash.hex[..2])
-        .join(&hash.hex);
-    let stored = fs::read(&on_disk).unwrap();
-    assert_ne!(stored, big, "encrypted blob must not equal plaintext");
-    assert!(stored.starts_with(b"TV01"), "encrypted blob magic");
-    assert_eq!(decrypt_blob(&key, &stored).unwrap(), big);
+    let err = v
+        .enable_encryption(tv_store::keys::KeySource::Vault)
+        .unwrap_err();
+    assert!(err.to_string().contains("already enabled"), "{err}");
 }
 
 #[test]

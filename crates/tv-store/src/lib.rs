@@ -2,13 +2,17 @@
 
 pub mod blob;
 pub mod context_pack;
+pub mod crypto;
 pub mod derive;
 pub mod export;
+pub mod keys;
 pub mod migrate;
 pub mod ops;
 pub mod query;
 pub mod schema;
 pub mod security;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod vault;
 pub mod verify;
 
