@@ -250,3 +250,34 @@ fn read_command_on_a_missing_vault_says_how_to_create_one() {
     );
     assert!(!missing.exists(), "a read must not create the vault");
 }
+
+/// A read command never migrates on its read-only handle. On a vault from an
+/// older build it upgrades the schema once through a writer open, which waits
+/// for the lock like any write.
+#[test]
+fn read_command_upgrades_an_older_schema_once() {
+    let fx = Fixture::ingested();
+    let older = tv_domain::SCHEMA_USER_VERSION - 1;
+    {
+        let writer = fx.hold_lock();
+        writer
+            .conn()
+            .execute_batch(&format!("PRAGMA user_version = {older};"))
+            .unwrap();
+        let out = fx.run(&["--lock-timeout", "0", "sessions"]);
+        assert_eq!(out.status.code(), Some(BUSY), "{}", render(&out));
+    }
+    assert!(matches!(
+        tv_store::Vault::open_read_only(fx.vault.path()),
+        Err(tv_store::vault::StoreError::SchemaUpgradeRequired { .. })
+    ));
+
+    let out = fx.run(&["sessions"]);
+    assert_eq!(out.status.code(), Some(0), "{}", render(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("sess-pi-1"),
+        "{}",
+        render(&out)
+    );
+    assert!(tv_store::Vault::open_read_only(fx.vault.path()).is_ok());
+}

@@ -1604,7 +1604,7 @@ fn run(cli: Cli) -> Result<i32> {
             print_out(
                 json,
                 ndjson,
-                &serde_json::json!({"key_path": path, "algo": "aes-256-gcm-v1"}),
+                &serde_json::json!({"key_path": path, "algo": tv_store::security::ENCRYPTION_ALGO}),
                 || {
                     println!("encryption enabled; key at {}", path.display());
                     println!("set TRACE_VAULT_KEY_FILE to override key path in automation");
