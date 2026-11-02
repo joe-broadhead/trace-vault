@@ -1,6 +1,6 @@
 use crate::blob::BlobStore;
 use crate::migrate::{migrate, MigrateError};
-use crate::verify::{self, VerifyReport};
+use crate::verify::{self, VerifyOptions, VerifyReport};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::BTreeMap;
 use std::fs;
@@ -1252,7 +1252,11 @@ impl Vault {
     }
 
     pub fn verify(&self) -> Result<VerifyReport, StoreError> {
-        verify::verify(&self.conn, &self.root).map_err(StoreError::Invalid)
+        self.verify_with(&VerifyOptions::default())
+    }
+
+    pub fn verify_with(&self, opts: &VerifyOptions) -> Result<VerifyReport, StoreError> {
+        verify::verify_with(&self.conn, &self.root, opts).map_err(StoreError::Invalid)
     }
 
     /// Persist a source-observation manifest for restore-grade accounting.
