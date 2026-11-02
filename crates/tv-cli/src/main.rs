@@ -14,9 +14,11 @@ use tv_store::vault::StoreError;
 use tv_store::verify::VerifyOptions;
 use tv_store::Vault;
 
+#[cfg(test)]
+mod docs_drift;
 mod enroll;
 
-/// Process exit codes. `docs/man/trace-vault.1.md` documents the same table.
+/// Process exit codes. `docs/reference/exit-codes.md` documents the same table.
 pub(crate) mod exit {
     /// Success.
     pub(crate) const OK: i32 = 0;
@@ -58,7 +60,8 @@ Read-only commands (status, verify, search, sessions, context-pack without
 
 Environment:
   TRACE_VAULT_DIR       default for --vault
-  TRACE_VAULT_KEY_FILE  encryption key file, instead of <vault>/keys/master.key";
+  TRACE_VAULT_KEY_FILE  encryption key file for this run, instead of the vault's
+                        configured key source; must match the pinned key";
 
 #[derive(Parser, Debug)]
 #[command(
