@@ -1,21 +1,83 @@
-# trace-vault(1) — private agent evidence vault (v1.0.0)
+# trace-vault(1) — local evidence vault for agent session traces
 
 ## Synopsis
 
-`trace-vault [GLOBAL] <COMMAND>`
+`trace-vault [GLOBAL OPTIONS] <COMMAND> [OPTIONS]`
+
+Run `trace-vault --help` or `trace-vault <COMMAND> --help` for every command
+and flag.
 
 ## Global options
 
-- `--vault PATH` — vault directory (default `~/.trace-vault`, env `TRACE_VAULT_DIR`)
-- `--json` — structured JSON output
-- `--ndjson` — compact JSON object line
+- `--vault PATH`: the vault directory. Default `~/.trace-vault`, or
+  `TRACE_VAULT_DIR`.
+- `--json`: pretty-printed JSON on stdout.
+- `--ndjson`: newline-delimited JSON. Each line is one compact JSON value.
+  A command that returns a list (`sessions`, `search`, `repositories`,
+  `files`, `adapters`, `config`) prints one element per line. Any other
+  command prints one line. Cannot be combined with `--json`.
+- `--lock-timeout SECONDS`: how long a write command waits for another
+  process to release `vault.lock`. Default 5. `0` tries once. When the wait
+  runs out, the command exits 75.
 
-## Notes
+## Reading and writing
 
-Run `trace-vault --help` for the current command surface and README's CLI
-cheatsheet for exit codes.
+Only one process writes to a vault at a time. A write command holds the
+exclusive OS file lock `vault.lock` until it exits. The kernel releases that
+lock when the process dies, including after `kill -9`. Never delete
+`vault.lock`: a second writer could then lock a new file while the first one
+is still writing.
 
-Not a sole archive of native provider stores. See `docs/release/V1_SOLE_ARCHIVE_DECISION.md`.
+These commands only read. They take no lock, so they work while `sync`,
+`watch` or an enrolled job is writing. They see the last committed state:
+
+`status`, `verify`, `doctor`, `discover`, `search`, `sessions`, `session`,
+`lineage`, `repositories`, `files`, `usage`, `export`, `context-pack`
+(without `--refresh`), `enroll` (preview), `enrollment`, `config` (without
+`--set`), `tombstones` (without `--purge-expired`), and the `--dry-run` forms
+of `rebuild`, `gc`, `retention` and `delete`.
+
+Every other command that opens the vault writes, and waits up to
+`--lock-timeout` for the lock.
+
+A read command on a vault written by an older trace-vault upgrades the schema
+once. That one open is a write, and waits for the lock.
+
+`context-pack --refresh` ingests before it builds the pack. If that refresh
+fails, or the vault stays busy for the whole `--lock-timeout`, it prints
+`warn: refresh skipped: …` on stderr and builds the pack from the sessions
+already in the vault.
+
+## Exit codes
+
+| Code | Meaning |
+|---:|---|
+| 0 | Success. |
+| 1 | Error. The message on stderr says why. |
+| 2 | Finished with warnings. `verify`: incompleteness only (for example open tool calls). `ingest`, `sync`, `watch --once`, `enroll --commit`: a source failed, or every source was skipped, or the derived rebuild failed. `delete`: the database rows are redacted, but removing a blob file is still pending or failed (`deletion_state` says which). |
+| 3 | `verify` found a hard integrity failure. |
+| 4 | `conformance` found a failing adapter case. |
+| 5 | `session` or `context-pack`: no session matched the selectors, including `<provider>:latest` when that provider has no ingested session. |
+| 64 | Usage error: the command line did not parse. |
+| 75 | Vault busy: another process held `vault.lock` for the whole `--lock-timeout`. Retry later, or raise `--lock-timeout`. |
+
+`sync --enrolled` is the scheduled job, so it exits 0 when it finds the vault
+busy. It logs `event=lock_busy`, and the next tick catches up.
+
+## Environment
+
+- `TRACE_VAULT_DIR`: default for `--vault`.
+- `TRACE_VAULT_KEY_FILE`: encryption key file to use instead of
+  `<vault>/keys/master.key`.
+- `HOME`, then `USERPROFILE`: the home directory, used for the default vault
+  path, for `enroll` and for `context-pack --refresh` provider roots.
+- `HERMES_HOME`: an extra Hermes root for `enroll` and refresh.
+- `HARNESS_RELAY_BOTS_DIR`: the harness-relay bot profiles directory, instead
+  of `~/.harness-relay/bots`, for `enroll --include-bots`.
+
+Test builds only: `TRACE_VAULT_INJECT_COMMIT_FAIL` and
+`TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER` make batch commits fail. Only a build
+with the `fault-inject` cargo feature reads them. Release builds ignore them.
 
 ## Enrollment
 
@@ -34,4 +96,4 @@ unit and deletes the policy file, not the evidence.
 
 ## See also
 
-README.md, docs/providers/SUPPORT_MATRIX.md, docs/providers/HARNESS_PARITY.md, docs/release/STATUS.md
+README.md, docs/providers/SUPPORT_MATRIX.md, docs/providers/HARNESS_PARITY.md

@@ -35,7 +35,7 @@ pub struct MultiConformanceReport {
     pub matrix: serde_json::Value,
 }
 
-pub fn run_reference_suite() -> ConformanceReport {
+fn run_reference_suite() -> ConformanceReport {
     run_jsonl_adapter_suite(&ReferenceJsonlAdapter, "reference")
 }
 

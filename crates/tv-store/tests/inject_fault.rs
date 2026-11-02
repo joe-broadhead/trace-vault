@@ -1,4 +1,6 @@
 //! Fault-injection via TRACE_VAULT_INJECT_* env (deterministic, no process kill).
+//! The hooks exist only with the `fault-inject` feature, which tv-store's
+//! dev-dependency on itself turns on for its tests.
 
 use std::path::Path;
 use tempfile::tempdir;

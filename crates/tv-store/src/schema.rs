@@ -1,4 +1,5 @@
-//! SQL migrations for the trace-vault schema, `MIGRATION_V1` through `MIGRATION_V5`.
+//! SQL migrations for the trace-vault schema, applied in order by `migrate`.
+//! A shipped migration is never edited; a schema change is a new one.
 
 pub const MIGRATION_V1: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -397,4 +398,16 @@ CREATE INDEX IF NOT EXISTS idx_blob_outbox_state ON blob_delete_outbox(state);
 pub const MIGRATION_V5: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_events_session_occurred
   ON events(session_id, occurred_at);
+"#;
+
+/// v9: drop tables that nothing uses. `snapshots` and `process_locks` were
+/// never written (SQLite snapshots are files under `$VAULT/snapshots`, and the
+/// writer lock is `vault.lock`). `path_allowlist` was never written (path
+/// policy lives in `vault_config`). `schema_observations` was written on every
+/// ingest but never read.
+pub const MIGRATION_V9: &str = r#"
+DROP TABLE IF EXISTS snapshots;
+DROP TABLE IF EXISTS process_locks;
+DROP TABLE IF EXISTS path_allowlist;
+DROP TABLE IF EXISTS schema_observations;
 "#;

@@ -13,16 +13,6 @@ use tv_domain::time::now_utc;
 
 pub const ENCRYPTION_ALGO: &str = "aes-256-gcm-v1";
 
-/// DDL for the blob-delete outbox. Runtime call sites ensure the table exists
-/// before enqueueing/draining; the authoritative schema lives in the v4 migration.
-pub(crate) const BLOB_DELETE_OUTBOX_DDL: &str = "CREATE TABLE IF NOT EXISTS blob_delete_outbox (
-    hash_hex TEXT PRIMARY KEY NOT NULL,
-    path TEXT,
-    state TEXT NOT NULL,
-    enqueued_at TEXT NOT NULL,
-    last_error TEXT
-);";
-
 /// A descendant handoff seed reached from a deleted origin session.
 struct DescendantSeed {
     raw_id: String,
@@ -157,7 +147,7 @@ fn parse_key(bytes: &[u8]) -> Result<Option<[u8; 32]>, StoreError> {
     ))
 }
 
-pub fn generate_and_store_key(vault_root: &Path) -> Result<PathBuf, StoreError> {
+pub(crate) fn generate_and_store_key(vault_root: &Path) -> Result<PathBuf, StoreError> {
     let dir = vault_root.join("keys");
     fs::create_dir_all(&dir)?;
     #[cfg(unix)]
@@ -513,8 +503,6 @@ impl Vault {
 
         // Blob deletion outbox (audit re-P0-4): never remove files before SQLite
         // commit. Mark pending_delete, commit, then remove and finalize.
-        // Ensure outbox table exists (soft; formalized in v4 migration when present).
-        tx.execute_batch(BLOB_DELETE_OUTBOX_DDL)?;
         let now = now_utc().to_rfc3339();
         for (hex, rel, _size) in &orphan_blobs {
             tx.execute(
@@ -825,7 +813,6 @@ impl Vault {
 
     /// Retry pending blob deletions (call on vault open / support).
     pub fn drain_blob_delete_outbox(&self) -> Result<usize, StoreError> {
-        self.conn().execute_batch(BLOB_DELETE_OUTBOX_DDL)?;
         let rows: Vec<(String, Option<String>)> = {
             let mut stmt = self.conn().prepare(
                 "SELECT hash_hex, path FROM blob_delete_outbox WHERE state IN ('pending_delete','failed')",

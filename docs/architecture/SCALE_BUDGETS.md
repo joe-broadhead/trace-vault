@@ -1,6 +1,8 @@
-# Scale budgets (M4)
+# Scale budgets
 
-Measured in CI/debug on developer hardware; release claims must restate environment.
+Measured on developer hardware; release claims must restate environment. The
+budget test asserts wall-clock time, so the default `cargo test` skips it. Run
+it with `cargo test --release -p tv-store --test scale_budgets -- --ignored`.
 
 | Scenario | Budget |
 |----------|--------|

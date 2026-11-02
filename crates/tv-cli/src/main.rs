@@ -2,34 +2,92 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tv_adapters::conformance;
 use tv_adapters::registry;
 use tv_domain::context_pack::{
     ContextPack, ContextPackSpec, NativeSessionRef, PackRedaction, TurnTrust,
 };
+use tv_domain::source::home_dir;
 use tv_ingest::{bind_dsh_roots, discover_sources, ingest, IngestConfig};
+use tv_store::vault::StoreError;
+use tv_store::verify::VerifyOptions;
 use tv_store::Vault;
 
 mod enroll;
+
+/// Process exit codes. `docs/man/trace-vault.1.md` documents the same table.
+pub(crate) mod exit {
+    /// Success.
+    pub(crate) const OK: i32 = 0;
+    /// The command failed. The message on stderr says why.
+    pub(crate) const ERROR: i32 = 1;
+    /// The command finished, but part of it needs attention.
+    pub(crate) const PARTIAL: i32 = 2;
+    /// `verify` found a hard integrity failure.
+    pub(crate) const INTEGRITY: i32 = 3;
+    /// `conformance` found a failing adapter case.
+    pub(crate) const CONFORMANCE: i32 = 4;
+    /// No session matched the selectors.
+    pub(crate) const NOT_FOUND: i32 = 5;
+    /// The command line did not parse. Same value as `EX_USAGE`.
+    pub(crate) const USAGE: i32 = 64;
+    /// Another process held `vault.lock` for the whole `--lock-timeout`.
+    /// Retry later. Same value as `EX_TEMPFAIL` in sysexits.h.
+    pub(crate) const BUSY: i32 = 75;
+}
+
+const EXIT_CODES_HELP: &str = "\
+Exit codes:
+  0   success
+  1   error (the message on stderr says why)
+  2   finished with warnings: verify incompleteness; ingest/sync/watch/enroll
+      source errors or every source skipped; delete blob removal pending or
+      failed; enroll rebuild failure
+  3   verify found a hard integrity failure
+  4   conformance found a failing adapter case
+  5   session/context-pack: no session matched the selectors
+  64  usage error: the command line did not parse
+  75  vault busy: another process held vault.lock for the whole
+      --lock-timeout; retry later
+
+Read-only commands (status, verify, search, sessions, context-pack without
+--refresh, ...) never take vault.lock, so they run while a sync is writing.
+
+Environment:
+  TRACE_VAULT_DIR       default for --vault
+  TRACE_VAULT_KEY_FILE  encryption key file, instead of <vault>/keys/master.key";
 
 #[derive(Parser, Debug)]
 #[command(
     name = "trace-vault",
     version,
-    about = "Private, read-only agent trace warehouse (M3 product surface)"
+    about = "Local, read-only evidence vault for coding-agent session traces",
+    after_long_help = EXIT_CODES_HELP
 )]
 struct Cli {
     /// Vault directory (default: ~/.trace-vault)
     #[arg(long, global = true, env = "TRACE_VAULT_DIR")]
     vault: Option<PathBuf>,
 
-    /// Emit machine-readable JSON
-    #[arg(long, global = true)]
+    /// Emit pretty-printed JSON
+    #[arg(long, global = true, conflicts_with = "ndjson")]
     json: bool,
 
-    /// Emit NDJSON (where supported)
+    /// Emit newline-delimited JSON: one compact JSON value per line. Commands
+    /// that return a list print one element per line.
     #[arg(long, global = true)]
     ndjson: bool,
+
+    /// Seconds a write command waits for another process to release
+    /// vault.lock before it exits 75 (busy). 0 tries once.
+    #[arg(
+        long,
+        global = true,
+        value_name = "SECONDS",
+        default_value_t = tv_store::vault::DEFAULT_LOCK_TIMEOUT.as_secs()
+    )]
+    lock_timeout: u64,
 
     #[command(subcommand)]
     cmd: Command,
@@ -48,8 +106,13 @@ enum Command {
         #[arg(long)]
         get: Option<String>,
     },
-    /// Show vault status
-    Status,
+    /// Show vault status from cached counts
+    Status {
+        /// Recount every table instead of reading the cached counts. Slow on
+        /// a large vault.
+        #[arg(long)]
+        exact: bool,
+    },
     /// Discover trace sources under roots
     Discover {
         #[arg(long = "root", required = true)]
@@ -69,9 +132,12 @@ enum Command {
         fail_fast: bool,
         #[arg(long)]
         force_rescan: bool,
-        /// Rebuild derived projections after ingest
-        #[arg(long, default_value_t = true)]
+        /// Rebuild derived projections after ingest (the default)
+        #[arg(long, overrides_with = "no_rebuild")]
         rebuild: bool,
+        /// Skip the derived rebuild. Run `rebuild` (or `sync`) later.
+        #[arg(long, overrides_with = "rebuild")]
+        no_rebuild: bool,
     },
     /// Incrementally re-ingest roots this vault already tracks.
     /// Cursors mean only new or changed data is read. Pass `--root` to track
@@ -90,7 +156,8 @@ enum Command {
         enrolled: bool,
     },
     /// Continuously ingest the roots this vault tracks (foreground; **not** a
-    /// daemon). Ctrl-C stops it. Each pass is incremental, so it is cheap.
+    /// daemon). Ctrl-C stops it. Each pass reads only data the cursors have
+    /// not consumed. A pass that finds the vault busy is skipped.
     Watch {
         /// Explicit roots; when omitted, the roots this vault already tracks.
         #[arg(long = "root")]
@@ -148,7 +215,12 @@ enum Command {
     /// Does not delete vault evidence.
     Unenroll,
     /// Verify raw/canonical integrity (read-only; exit 0 clean, 2 warnings, 3 integrity fail)
-    Verify,
+    Verify {
+        /// Run SQLite's full integrity_check and scan every row. By default a
+        /// large vault gets quick_check and scans capped at 250k rows.
+        #[arg(long)]
+        full: bool,
+    },
     /// Doctor: health + adapter matrix
     Doctor,
     /// Run adapter conformance suite
@@ -209,9 +281,13 @@ enum Command {
         /// Include tool output as untrusted turns (default: excluded)
         #[arg(long, default_value_t = false)]
         include_tool_output: bool,
-        /// Include derived file effects / repositories / tools
-        #[arg(long, default_value_t = true)]
+        /// List the files each session touched in `working_state.files`
+        /// (the default)
+        #[arg(long, overrides_with = "no_file_effects")]
         include_file_effects: bool,
+        /// Leave `working_state.files` empty
+        #[arg(long, overrides_with = "include_file_effects")]
+        no_file_effects: bool,
         #[arg(long, value_enum, default_value = "json")]
         format: PackFormatArg,
         /// Write to a file instead of stdout
@@ -219,7 +295,8 @@ enum Command {
         out: Option<PathBuf>,
         /// Ingest the origin providers' default stores, plus roots this vault
         /// already tracks, before building the pack. With `--refresh-root`,
-        /// only those roots are read.
+        /// only those roots are read. A refresh that fails or finds the vault
+        /// busy is a warning: the pack is built from data already ingested.
         #[arg(long, default_value_t = false)]
         refresh: bool,
         /// Root(s) to refresh from; repeatable. Only used with `--refresh`.
@@ -279,7 +356,8 @@ enum Command {
         /// Delete all raw records for a source object id
         #[arg(long)]
         source_id: Option<String>,
-        /// Optional tombstone auto-expiry in days (omit = permanent until force_rescan/lift)
+        /// Tombstone expiry in days. Omit for a tombstone that stays until
+        /// `ingest --force-rescan` re-reads the record and removes it.
         #[arg(long)]
         expires_in_days: Option<u64>,
         #[arg(long)]
@@ -339,12 +417,6 @@ fn origin_providers(native_sessions: &[String]) -> Vec<String> {
         }
     }
     origins
-}
-
-fn home_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from)
 }
 
 /// Human-readable rendering of a Context Pack (for operator inspection; not a
@@ -410,10 +482,10 @@ fn render_pack_markdown(pack: &ContextPack) -> String {
 }
 
 fn default_vault() -> PathBuf {
-    if let Some(b) = directories::BaseDirs::new() {
-        return b.home_dir().join(".trace-vault");
+    match home_dir() {
+        Some(home) => home.join(".trace-vault"),
+        None => PathBuf::from(".trace-vault"),
     }
-    PathBuf::from(".trace-vault")
 }
 
 pub(crate) fn print_out(
@@ -425,15 +497,84 @@ pub(crate) fn print_out(
     if json {
         println!("{}", serde_json::to_string_pretty(value)?);
     } else if ndjson {
-        println!("{}", serde_json::to_string(value)?);
+        print!("{}", ndjson_lines(value)?);
     } else {
         human();
     }
     Ok(())
 }
 
-fn open_or_init(root: &Path) -> Result<Vault> {
-    Ok(Vault::open(root).or_else(|_| Vault::init(root))?)
+/// One compact JSON value per line: each element of a top-level array, or
+/// the whole value otherwise.
+fn ndjson_lines(value: &impl serde::Serialize) -> Result<String> {
+    let mut out = String::new();
+    match serde_json::to_value(value)? {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                out.push_str(&serde_json::to_string(&item)?);
+                out.push('\n');
+            }
+        }
+        other => {
+            out.push_str(&serde_json::to_string(&other)?);
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+/// Open the vault for a command that only reads. No `vault.lock` is taken.
+///
+/// A vault written by an older build is upgraded once through a writer open,
+/// which waits for `vault.lock` like any write command; the read itself then
+/// runs on a read-only handle.
+pub(crate) fn open_reader(root: &Path, lock_timeout: Duration) -> Result<Vault, StoreError> {
+    match Vault::open_read_only(root) {
+        Err(StoreError::SchemaUpgradeRequired { .. }) => {
+            drop(Vault::open_with_lock_timeout(root, lock_timeout)?);
+            Vault::open_read_only(root)
+        }
+        other => other,
+    }
+}
+
+/// [`open_reader`] for a command that needs an existing vault.
+fn open_existing_reader(root: &Path, lock_timeout: Duration) -> Result<Vault> {
+    open_reader(root, lock_timeout).map_err(|err| missing_vault_hint(root, err))
+}
+
+/// Open an existing vault for writing, waiting up to `lock_timeout`.
+fn open_writer(root: &Path, lock_timeout: Duration) -> Result<Vault> {
+    Vault::open_with_lock_timeout(root, lock_timeout).map_err(|err| missing_vault_hint(root, err))
+}
+
+/// Open the vault for writing, creating it only when it does not exist yet.
+/// Any other open error (busy, newer schema, corruption) is returned as is.
+fn open_or_init(root: &Path, lock_timeout: Duration) -> Result<Vault> {
+    match Vault::open_with_lock_timeout(root, lock_timeout) {
+        Err(StoreError::NotFound(_)) => Ok(Vault::init_with_lock_timeout(root, lock_timeout)?),
+        other => Ok(other?),
+    }
+}
+
+fn missing_vault_hint(root: &Path, err: StoreError) -> anyhow::Error {
+    match err {
+        StoreError::NotFound(_) => anyhow::anyhow!(
+            "no vault at {}; run `trace-vault init` (or `ingest --root <dir>`) first",
+            root.display()
+        ),
+        other => other.into(),
+    }
+}
+
+/// True when the error chain holds [`StoreError::Busy`].
+fn is_busy(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<StoreError>(),
+            Some(StoreError::Busy { .. })
+        )
+    })
 }
 
 fn apply_vault_exclusions(v: &Vault, cfg: &mut IngestConfig) {
@@ -453,6 +594,8 @@ struct RunIngestOpts {
     /// Default true so `..Default::default()` stays on the recording path.
     /// Enrolled passes set this false; there is no CLI flag for it yet.
     record_roots: bool,
+    /// How long to wait for `vault.lock`.
+    lock_timeout: Duration,
 }
 
 impl Default for RunIngestOpts {
@@ -466,6 +609,7 @@ impl Default for RunIngestOpts {
             ndjson: false,
             quiet: false,
             record_roots: true,
+            lock_timeout: tv_store::vault::DEFAULT_LOCK_TIMEOUT,
         }
     }
 }
@@ -480,7 +624,7 @@ fn run_ingest(
     batch_size: usize,
     opts: RunIngestOpts,
 ) -> Result<(i32, u64)> {
-    let mut v = open_or_init(root)?;
+    let mut v = open_or_init(root, opts.lock_timeout)?;
     let mut cfg = IngestConfig {
         roots,
         batch_size,
@@ -558,9 +702,9 @@ fn run_ingest(
     }
     Ok((
         if out.errors.is_empty() && !dropped {
-            0
+            exit::OK
         } else {
-            2
+            exit::PARTIAL
         },
         out.stats.inserted,
     ))
@@ -569,35 +713,118 @@ fn run_ingest(
 /// Roots for `sync`/`watch`: the explicit `--root`s, else the roots this vault
 /// already tracks (`None` means the vault tracks nothing yet, so the caller can
 /// guide instead of walking a store the user never opted into).
-fn resolve_sync_roots(root: &Path, explicit: Vec<PathBuf>) -> Result<Option<Vec<PathBuf>>> {
+fn resolve_sync_roots(
+    root: &Path,
+    explicit: Vec<PathBuf>,
+    lock_timeout: Duration,
+) -> Result<Option<Vec<PathBuf>>> {
     if !explicit.is_empty() {
         return Ok(Some(explicit));
     }
-    let v = open_or_init(root)?;
-    let known = v.known_roots()?;
+    let known = match open_reader(root, lock_timeout) {
+        Ok(v) => v.known_roots()?,
+        Err(StoreError::NotFound(_)) => Vec::new(),
+        Err(err) => return Err(err.into()),
+    };
     Ok(if known.is_empty() { None } else { Some(known) })
 }
 
+/// `context-pack --refresh`: ingest the origin providers' stores and the
+/// roots this vault tracks, or only `refresh_roots` when given.
+fn refresh_for_pack(
+    root: &Path,
+    native_sessions: &[String],
+    refresh_roots: Vec<PathBuf>,
+    lock_timeout: Duration,
+) -> Result<()> {
+    // Ingest only: a Context Pack reads canonical events, so it does not need
+    // the global derived rebuild (which scans every event, seconds to minutes
+    // on a large vault). Derived projections are refreshed by
+    // `sync`/`watch`/`rebuild`.
+    let quiet = || RunIngestOpts {
+        quiet: true,
+        lock_timeout,
+        ..Default::default()
+    };
+    if !refresh_roots.is_empty() {
+        // `--refresh-root` is the entire set. The origin provider is not
+        // forced onto it: the operator named these paths.
+        run_ingest(root, refresh_roots, Vec::new(), 64, quiet())?;
+        return Ok(());
+    }
+    let known = match open_reader(root, lock_timeout) {
+        Ok(v) => v.known_roots()?,
+        Err(StoreError::NotFound(_)) => Vec::new(),
+        Err(err) => return Err(err.into()),
+    };
+    // Force each origin only onto that provider's own stores. An absolute
+    // OpenClaw `state_dir` does not contain the word "openclaw", so a union
+    // with an empty provider list would classify it as reference. Tracked
+    // roots stay unforced.
+    let mut covered = Vec::new();
+    if let Some(home) = home_dir() {
+        for provider in origin_providers(native_sessions) {
+            let fresh: Vec<PathBuf> = tv_ingest::refresh_roots(&home, &[provider.as_str()], &[])
+                .into_iter()
+                .filter(|path| !covered.iter().any(|have: &PathBuf| have == path))
+                .collect();
+            if fresh.is_empty() {
+                continue;
+            }
+            covered.extend(fresh.iter().cloned());
+            run_ingest(root, fresh, vec![provider], 64, quiet())?;
+        }
+    }
+    let rest: Vec<PathBuf> = known
+        .into_iter()
+        .filter(|path| path.exists() && !covered.iter().any(|have| have == path))
+        .collect();
+    if !rest.is_empty() {
+        run_ingest(root, rest, Vec::new(), 64, quiet())?;
+    }
+    Ok(())
+}
+
 fn main() {
-    let code = match run() {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            // `--help` and `--version` print to stdout and succeed.
+            let _ = err.print();
+            std::process::exit(if err.use_stderr() {
+                exit::USAGE
+            } else {
+                exit::OK
+            });
+        }
+    };
+    let code = match run(cli) {
         Ok(c) => c,
+        Err(e) if is_busy(&e) => {
+            eprintln!("error: {e:#}");
+            eprintln!(
+                "hint: another trace-vault process (sync, watch, or an enrolled job) is \
+                 writing; retry, or raise --lock-timeout"
+            );
+            exit::BUSY
+        }
         Err(e) => {
             eprintln!("error: {e:#}");
-            1
+            exit::ERROR
         }
     };
     std::process::exit(code);
 }
 
-fn run() -> Result<i32> {
-    let cli = Cli::parse();
+fn run(cli: Cli) -> Result<i32> {
     let root = cli.vault.unwrap_or_else(default_vault);
     let json = cli.json;
     let ndjson = cli.ndjson;
+    let lock_timeout = Duration::from_secs(cli.lock_timeout);
 
     match cli.cmd {
         Command::Init => {
-            let v = Vault::init(&root).context("init vault")?;
+            let v = Vault::init_with_lock_timeout(&root, lock_timeout).context("init vault")?;
             let status = v.status()?;
             print_out(json, ndjson, &status, || {
                 println!("initialized vault at {}", status.root.display());
@@ -606,12 +833,12 @@ fn run() -> Result<i32> {
                     status.contract_version, status.schema_user_version
                 );
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Config { set, value, get } => {
-            let v = open_or_init(&root)?;
             if let Some(k) = set {
                 let val = value.context("--value required with --set")?;
+                let v = open_or_init(&root, lock_timeout)?;
                 v.set_config(&k, &val)?;
                 print_out(
                     json,
@@ -621,8 +848,9 @@ fn run() -> Result<i32> {
                         println!("set {k}={val}");
                     },
                 )?;
-                return Ok(0);
+                return Ok(exit::OK);
             }
+            let v = open_existing_reader(&root, lock_timeout)?;
             if let Some(k) = get {
                 let val = v.get_config(&k)?;
                 print_out(
@@ -634,7 +862,7 @@ fn run() -> Result<i32> {
                         None => println!("{k}=(unset)"),
                     },
                 )?;
-                return Ok(0);
+                return Ok(exit::OK);
             }
             let all = v.list_config()?;
             print_out(json, ndjson, &all, || {
@@ -645,11 +873,15 @@ fn run() -> Result<i32> {
                     println!("{k}={val}");
                 }
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
-        Command::Status => {
-            let v = Vault::open(&root).context("open vault (run init first)")?;
-            let status = v.status()?;
+        Command::Status { exact } => {
+            let v = open_existing_reader(&root, lock_timeout)?;
+            let status = if exact {
+                v.status_exact()?
+            } else {
+                v.status()?
+            };
             print_out(json, ndjson, &status, || {
                 println!("vault: {}", status.root.display());
                 println!(
@@ -680,7 +912,7 @@ fn run() -> Result<i32> {
                     }
                 }
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Discover { roots, provider } => {
             let mut cfg = IngestConfig {
@@ -692,7 +924,7 @@ fn run() -> Result<i32> {
             }
             bind_dsh_roots(&mut cfg, None);
             // Optional exclusion policy from vault config when vault exists.
-            if let Ok(v) = Vault::open(&root) {
+            if let Ok(v) = open_reader(&root, lock_timeout) {
                 apply_vault_exclusions(&v, &mut cfg);
             }
             let report = discover_sources(&cfg);
@@ -711,7 +943,7 @@ fn run() -> Result<i32> {
                     println!("{:?} {} — {}", r.decision, path, r.reason);
                 }
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Ingest {
             roots,
@@ -719,7 +951,8 @@ fn run() -> Result<i32> {
             batch_size,
             fail_fast,
             force_rescan,
-            rebuild,
+            rebuild: _,
+            no_rebuild,
         } => run_ingest(
             &root,
             roots,
@@ -728,9 +961,10 @@ fn run() -> Result<i32> {
             RunIngestOpts {
                 fail_fast,
                 force_rescan,
-                rebuild,
+                rebuild: !no_rebuild,
                 json,
                 ndjson,
+                lock_timeout,
                 ..Default::default()
             },
         )
@@ -752,15 +986,16 @@ fn run() -> Result<i32> {
                     &enroll::SyncArgs {
                         only_roots: roots,
                         batch_size,
+                        lock_timeout,
                     },
                 );
             }
-            let Some(roots) = resolve_sync_roots(&root, roots)? else {
+            let Some(roots) = resolve_sync_roots(&root, roots, lock_timeout)? else {
                 eprintln!(
                     "nothing tracked yet; run `trace-vault ingest --root <dir>` once \
                      (or `sync --root <dir>`), then `sync` keeps it fresh"
                 );
-                return Ok(0);
+                return Ok(exit::OK);
             };
             run_ingest(
                 &root,
@@ -772,6 +1007,7 @@ fn run() -> Result<i32> {
                     rebuild_if_changed: true,
                     json,
                     ndjson,
+                    lock_timeout,
                     ..Default::default()
                 },
             )
@@ -787,12 +1023,12 @@ fn run() -> Result<i32> {
             if interval_secs == 0 {
                 bail!("--interval-secs must be at least 1");
             }
-            let Some(roots) = resolve_sync_roots(&root, roots)? else {
+            let Some(roots) = resolve_sync_roots(&root, roots, lock_timeout)? else {
                 eprintln!(
                     "nothing tracked yet; run `trace-vault ingest --root <dir>` once \
                      (or `watch --root <dir>`), then `watch` keeps it fresh"
                 );
-                return Ok(0);
+                return Ok(exit::OK);
             };
             eprintln!(
                 "watching {} root(s) every {}s (foreground; Ctrl-C to stop):{}",
@@ -804,7 +1040,7 @@ fn run() -> Result<i32> {
                     .collect::<String>()
             );
             loop {
-                let (code, _) = run_ingest(
+                let pass = run_ingest(
                     &root,
                     roots.clone(),
                     provider.clone(),
@@ -813,13 +1049,20 @@ fn run() -> Result<i32> {
                         rebuild: true,
                         rebuild_if_changed: true,
                         quiet: true,
+                        lock_timeout,
                         ..Default::default()
                     },
-                )?;
-                if once {
-                    return Ok(code);
+                );
+                match pass {
+                    Ok((code, _)) if once => return Ok(code),
+                    Ok(_) => {}
+                    // Another writer is ingesting; the next pass catches up.
+                    Err(err) if !once && is_busy(&err) => {
+                        eprintln!("warn: {err:#}; skipping this pass");
+                    }
+                    Err(err) => return Err(err),
                 }
-                std::thread::sleep(std::time::Duration::from_secs(interval_secs));
+                std::thread::sleep(Duration::from_secs(interval_secs));
             }
         }
         Command::Enroll {
@@ -851,6 +1094,7 @@ fn run() -> Result<i32> {
                     interval_secs,
                     batch_size: 64,
                     provider_intervals,
+                    lock_timeout,
                 },
                 json,
                 ndjson,
@@ -858,12 +1102,14 @@ fn run() -> Result<i32> {
         }
         Command::Enrollment => {
             let home = enroll::current_home()?;
-            enroll::command_show(&home, &root, json, ndjson)
+            enroll::command_show(&home, &root, json, ndjson, lock_timeout)
         }
         Command::Unenroll => enroll::command_unenroll(&root),
-        Command::Verify => {
-            let v = Vault::open(&root)?;
-            let report = v.verify()?;
+        Command::Verify { full } => {
+            let v = open_existing_reader(&root, lock_timeout)?;
+            let report = v.verify_with(&VerifyOptions {
+                full_integrity: full,
+            })?;
             print_out(json, ndjson, &report, || {
                 println!(
                     "ok={} raw={} quarantine={} fk_violations={}",
@@ -883,16 +1129,16 @@ fn run() -> Result<i32> {
                     .iter()
                     .any(|n| n.starts_with("incompleteness:"));
             Ok(if !report.ok {
-                3
+                exit::INTEGRITY
             } else if incompleteness {
-                2
+                exit::PARTIAL
             } else {
-                0
+                exit::OK
             })
         }
         Command::Doctor => {
             let mut notes = vec![];
-            match Vault::open(&root) {
+            match open_reader(&root, lock_timeout) {
                 Ok(v) => {
                     let s = v.status()?;
                     notes.push(format!("vault_ok root={}", s.root.display()));
@@ -904,7 +1150,7 @@ fn run() -> Result<i32> {
                         .unwrap_or(0);
                     notes.push(format!("search_docs={docs}"));
                 }
-                Err(e) => notes.push(format!("vault_missing_or_locked: {e}")),
+                Err(e) => notes.push(format!("vault_unavailable: {e}")),
             }
             let manifests = registry::list_manifests();
             notes.push(format!("adapters={}", manifests.len()));
@@ -920,7 +1166,7 @@ fn run() -> Result<i32> {
                     );
                 }
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Conformance => {
             let report = conformance::run_all_suites();
@@ -938,7 +1184,11 @@ fn run() -> Result<i32> {
                     }
                 }
             })?;
-            Ok(if report.passed { 0 } else { 4 })
+            Ok(if report.passed {
+                exit::OK
+            } else {
+                exit::CONFORMANCE
+            })
         }
         Command::Adapters => {
             let manifests = registry::list_manifests();
@@ -947,11 +1197,11 @@ fn run() -> Result<i32> {
                     println!("{} ({})", m.name, m.provider);
                 }
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Rebuild { dry_run } => {
-            let v = Vault::open(&root)?;
             if dry_run {
+                open_existing_reader(&root, lock_timeout)?;
                 let payload = serde_json::json!({
                     "dry_run": true,
                     "would_rebuild": ["turns","branches","correlations","usage","file_effects","repositories","search_fts"],
@@ -963,8 +1213,9 @@ fn run() -> Result<i32> {
                         tv_store::DERIVATION_VERSION
                     );
                 })?;
-                return Ok(0);
+                return Ok(exit::OK);
             }
+            let v = open_writer(&root, lock_timeout)?;
             let stats = v.rebuild_derived()?;
             print_out(json, ndjson, &stats, || {
                 println!(
@@ -978,10 +1229,10 @@ fn run() -> Result<i32> {
                     stats.repositories
                 );
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Search { query, limit } => {
-            let v = Vault::open(&root)?;
+            let v = open_existing_reader(&root, lock_timeout)?;
             let hits = v.search(&query, limit)?;
             print_out(json, ndjson, &hits, || {
                 if hits.is_empty() {
@@ -998,10 +1249,10 @@ fn run() -> Result<i32> {
                     );
                 }
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Sessions { limit } => {
-            let v = Vault::open(&root)?;
+            let v = open_existing_reader(&root, lock_timeout)?;
             let rows = v.list_sessions(limit)?;
             print_out(json, ndjson, &rows, || {
                 for s in &rows {
@@ -1016,26 +1267,26 @@ fn run() -> Result<i32> {
                     );
                 }
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Session { id } => {
-            let v = Vault::open(&root)?;
+            let v = open_existing_reader(&root, lock_timeout)?;
             let row = v.get_session(&id)?;
             match row {
                 Some(s) => {
                     print_out(json, ndjson, &s, || {
                         println!("{}", serde_json::to_string_pretty(&s).unwrap());
                     })?;
-                    Ok(0)
+                    Ok(exit::OK)
                 }
                 None => {
                     eprintln!("session not found: {id}");
-                    Ok(5)
+                    Ok(exit::NOT_FOUND)
                 }
             }
         }
         Command::Lineage { session_id } => {
-            let v = Vault::open(&root)?;
+            let v = open_existing_reader(&root, lock_timeout)?;
             let g = v.lineage(&session_id)?;
             print_out(json, ndjson, &g, || {
                 println!("session {}", g.session_id);
@@ -1056,30 +1307,30 @@ fn run() -> Result<i32> {
                     );
                 }
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Repositories { limit } => {
-            let v = Vault::open(&root)?;
+            let v = open_existing_reader(&root, lock_timeout)?;
             let rows = v.list_repositories(limit)?;
             print_out(json, ndjson, &rows, || {
                 for r in &rows {
                     println!("{}", serde_json::to_string(r).unwrap());
                 }
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Files { limit } => {
-            let v = Vault::open(&root)?;
+            let v = open_existing_reader(&root, lock_timeout)?;
             let rows = v.list_file_effects(limit)?;
             print_out(json, ndjson, &rows, || {
                 for r in &rows {
                     println!("{}", serde_json::to_string(r).unwrap());
                 }
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Usage => {
-            let v = Vault::open(&root)?;
+            let v = open_existing_reader(&root, lock_timeout)?;
             let rows = v.usage_summary()?;
             let totals = v.usage_totals()?;
             let payload = serde_json::json!({ "totals": totals, "by_session": rows });
@@ -1140,7 +1391,7 @@ fn run() -> Result<i32> {
                     );
                 }
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::ContextPack {
             sessions,
@@ -1150,82 +1401,25 @@ fn run() -> Result<i32> {
             max_pack_bytes,
             redaction,
             include_tool_output,
-            include_file_effects,
+            include_file_effects: _,
+            no_file_effects,
             format,
             out,
             refresh,
             refresh_roots,
         } => {
             if refresh {
-                // Ingest only: a Context Pack reads canonical events, so it
-                // does not need the global derived rebuild (which scans
-                // every event — seconds to minutes on a large vault). Derived
-                // projections are refreshed by `sync`/`watch`/`rebuild`.
-                let quiet = RunIngestOpts {
-                    quiet: true,
-                    ..Default::default()
-                };
-                if !refresh_roots.is_empty() {
-                    // `--refresh-root` is the entire set. The origin provider
-                    // is not forced onto it: the operator named these paths.
-                    let _ = run_ingest(&root, refresh_roots, Vec::new(), 64, quiet)?;
-                } else {
-                    // Drop the vault before ingest so this pass does not hold
-                    // vault.lock across the refresh.
-                    let known = {
-                        let vv = open_or_init(&root)?;
-                        vv.known_roots()?
-                    };
-                    // Force each origin only onto that provider's own stores.
-                    // An absolute OpenClaw `state_dir` does not contain the
-                    // word "openclaw", so a union with an empty provider list
-                    // would classify it as reference. Tracked roots stay
-                    // unforced.
-                    let mut covered = Vec::new();
-                    if let Some(home) = home_dir() {
-                        for provider in origin_providers(&native_sessions) {
-                            let fresh: Vec<PathBuf> =
-                                tv_ingest::refresh_roots(&home, &[provider.as_str()], &[])
-                                    .into_iter()
-                                    .filter(|path| {
-                                        !covered.iter().any(|have: &PathBuf| have == path)
-                                    })
-                                    .collect();
-                            if fresh.is_empty() {
-                                continue;
-                            }
-                            covered.extend(fresh.iter().cloned());
-                            let _ = run_ingest(
-                                &root,
-                                fresh,
-                                vec![provider],
-                                64,
-                                RunIngestOpts {
-                                    quiet: true,
-                                    ..Default::default()
-                                },
-                            )?;
-                        }
-                    }
-                    let rest: Vec<PathBuf> = known
-                        .into_iter()
-                        .filter(|path| path.exists() && !covered.iter().any(|have| have == path))
-                        .collect();
-                    if !rest.is_empty() {
-                        let _ = run_ingest(
-                            &root,
-                            rest,
-                            Vec::new(),
-                            64,
-                            RunIngestOpts {
-                                quiet: true,
-                                ..Default::default()
-                            },
-                        )?;
-                    }
+                // Refresh is best-effort: a busy vault or a failed ingest
+                // still leaves the sessions already ingested usable.
+                if let Err(err) =
+                    refresh_for_pack(&root, &native_sessions, refresh_roots, lock_timeout)
+                {
+                    eprintln!(
+                        "warn: refresh skipped: {err:#}; building the pack from data already in the vault"
+                    );
                 }
             }
-            let v = Vault::open(&root)?;
+            let v = open_existing_reader(&root, lock_timeout)?;
             let mut native_refs = Vec::new();
             for raw in &native_sessions {
                 let (provider, native) = native_session_parts(raw)?;
@@ -1233,12 +1427,16 @@ fn run() -> Result<i32> {
                 // provider (after any `--refresh`), so a caller needn't know the id.
                 // The provider is canonical: `claude:latest` reads `claude-code` rows.
                 let native = if native == "latest" {
-                    v.latest_native_session(provider)?.ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "no ingested {provider} session to use as 'latest' \
+                    match v.latest_native_session(provider)? {
+                        Some(native) => native,
+                        None => {
+                            eprintln!(
+                                "no ingested {provider} session to use as 'latest' \
                                  (run `trace-vault sync --root <dir>` once)"
-                        )
-                    })?
+                            );
+                            return Ok(exit::NOT_FOUND);
+                        }
+                    }
                 } else {
                     native.to_string()
                 };
@@ -1259,12 +1457,12 @@ fn run() -> Result<i32> {
                     RedactionArg::None => PackRedaction::None,
                 },
                 include_tool_output,
-                include_file_effects,
+                include_file_effects: !no_file_effects,
             };
             let pack = v.build_context_pack(&spec)?;
             if pack.origin.segments.is_empty() {
                 eprintln!("no sessions matched the given selectors");
-                return Ok(5);
+                return Ok(exit::NOT_FOUND);
             }
             let rendered = match format {
                 PackFormatArg::Json => serde_json::to_string_pretty(&pack)?,
@@ -1283,14 +1481,14 @@ fn run() -> Result<i32> {
                 }
                 None => println!("{rendered}"),
             }
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Export {
             out,
             include_raw,
             ndjson_events,
         } => {
-            let v = Vault::open(&root)?;
+            let v = open_existing_reader(&root, lock_timeout)?;
             if ndjson_events {
                 let path = out.join("events.ndjson");
                 std::fs::create_dir_all(&out)?;
@@ -1314,10 +1512,10 @@ fn run() -> Result<i32> {
                     );
                 })?;
             }
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Backup { out } => {
-            let v = Vault::open(&root)?;
+            let v = open_writer(&root, lock_timeout)?;
             let rep = v.backup_to(&out)?;
             print_out(json, ndjson, &rep, || {
                 println!(
@@ -1327,16 +1525,16 @@ fn run() -> Result<i32> {
                     rep.path.display()
                 );
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Restore { from, to } => {
             if !from.exists() {
                 bail!("backup not found: {}", from.display());
             }
             let helper = if root.exists() {
-                Vault::open(&root)?
+                open_writer(&root, lock_timeout)?
             } else {
-                Vault::init(&root)?
+                Vault::init_with_lock_timeout(&root, lock_timeout)?
             };
             // Adapter reproject compare against sealed raw before adopt (audit re-P0-3).
             let path = helper.restore_from_with_reproject(&from, &to, |staged| {
@@ -1358,10 +1556,14 @@ fn run() -> Result<i32> {
                     println!("restored vault to {}", path.display());
                 },
             )?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Gc { dry_run } => {
-            let v = Vault::open(&root)?;
+            let v = if dry_run {
+                open_existing_reader(&root, lock_timeout)?
+            } else {
+                open_writer(&root, lock_timeout)?
+            };
             let rep = v.gc(dry_run)?;
             print_out(json, ndjson, &rep, || {
                 println!(
@@ -1369,13 +1571,17 @@ fn run() -> Result<i32> {
                     rep.dry_run, rep.blobs_removed
                 );
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Retention {
             older_than_days,
             dry_run,
         } => {
-            let v = Vault::open(&root)?;
+            let v = if dry_run {
+                open_existing_reader(&root, lock_timeout)?
+            } else {
+                open_writer(&root, lock_timeout)?
+            };
             let rep = v.retention_quarantine(older_than_days, dry_run)?;
             print_out(json, ndjson, &rep, || {
                 println!(
@@ -1383,29 +1589,29 @@ fn run() -> Result<i32> {
                     rep.dry_run, rep.older_than_days, rep.raw_tombstoned
                 );
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::SupportBundle { out } => {
-            let v = Vault::open(&root)?;
+            let v = open_writer(&root, lock_timeout)?;
             let path = v.support_bundle(&out)?;
             print_out(json, ndjson, &serde_json::json!({"path": path}), || {
                 println!("support bundle -> {}", path.display());
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::EncryptKey => {
-            let v = open_or_init(&root)?;
+            let v = open_or_init(&root, lock_timeout)?;
             let path = v.enable_encryption()?;
             print_out(
                 json,
                 ndjson,
-                &serde_json::json!({"key_path": path, "algo": "aes-256-gcm-v1"}),
+                &serde_json::json!({"key_path": path, "algo": tv_store::security::ENCRYPTION_ALGO}),
                 || {
                     println!("encryption enabled; key at {}", path.display());
                     println!("set TRACE_VAULT_KEY_FILE to override key path in automation");
                 },
             )?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Delete {
             raw_record_id,
@@ -1413,7 +1619,11 @@ fn run() -> Result<i32> {
             expires_in_days,
             dry_run,
         } => {
-            let v = Vault::open(&root)?;
+            let v = if dry_run {
+                open_existing_reader(&root, lock_timeout)?
+            } else {
+                open_writer(&root, lock_timeout)?
+            };
             let plan = match (raw_record_id.as_deref(), source_id.as_deref()) {
                 (Some(rid), None) => {
                     v.delete_by_provenance_with_opts(rid, dry_run, expires_in_days)?
@@ -1427,21 +1637,24 @@ fn run() -> Result<i32> {
             print_out(json, ndjson, &plan, || {
                 println!("{}", serde_json::to_string_pretty(&plan).unwrap());
             })?;
-            // Non-zero when blob outbox still pending/failed (audit re-P0-5).
+            // Blob removal still pending or failed is a warning: the
+            // database rows are redacted, and `deletion_state` says which.
             let state = plan
                 .get("deletion_state")
                 .and_then(|x| x.as_str())
                 .unwrap_or("completed");
-            if dry_run || state == "completed" {
-                Ok(0)
-            } else if state == "failed" {
-                Ok(2)
+            Ok(if dry_run || state == "completed" {
+                exit::OK
             } else {
-                Ok(3) // pending
-            }
+                exit::PARTIAL
+            })
         }
         Command::Tombstones { purge_expired } => {
-            let v = Vault::open(&root)?;
+            let v = if purge_expired {
+                open_writer(&root, lock_timeout)?
+            } else {
+                open_existing_reader(&root, lock_timeout)?
+            };
             let purged = if purge_expired {
                 v.purge_expired_tombstones()?
             } else {
@@ -1463,7 +1676,7 @@ fn run() -> Result<i32> {
                     println!("{}", r);
                 }
             })?;
-            Ok(0)
+            Ok(exit::OK)
         }
         Command::Completions { shell } => {
             // Deterministic minimal completion scripts (no clap_complete dep)
@@ -1478,7 +1691,7 @@ fn run() -> Result<i32> {
                     println!("{}", include_str!("../completions/trace-vault.fish"));
                 }
             }
-            Ok(0)
+            Ok(exit::OK)
         }
     }
 }

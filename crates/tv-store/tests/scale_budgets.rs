@@ -1,4 +1,10 @@
-//! Declared scale budgets for M4 qualification (reproducible, CI-friendly).
+//! Declared scale budgets. These assert wall-clock time, so they are left
+//! out of the default suite, where a loaded machine makes them flaky. Run them
+//! on purpose, ideally in release mode:
+//!
+//! ```sh
+//! cargo test --release -p tv-store --test scale_budgets -- --ignored
+//! ```
 
 use std::time::Instant;
 use tempfile::tempdir;
@@ -10,6 +16,7 @@ use tv_store::Vault;
 
 /// Budget: ingest 2000 small records under 30s debug; peak logical count exact.
 #[test]
+#[ignore = "wall-clock budget; run with --ignored (see the module docs)"]
 fn ingest_2k_records_within_budget() {
     let dir = tempdir().unwrap();
     let mut v = Vault::init(dir.path()).unwrap();

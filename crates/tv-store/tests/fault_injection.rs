@@ -1,7 +1,7 @@
-//! Product durability / fault-boundary tests (M4).
-//! Named boundaries: batch atomicity, backup/restore, encryption write path,
-//! hostile inputs, lock contention simulation, mid-sequence interrupt
-//! (second process cannot take lock). Migrate fail-closed lives in
+//! Product durability / fault-boundary tests.
+//! Named boundaries: batch idempotence, deletion and tombstones,
+//! backup/restore, encryption write path, hostile inputs, sequential commits.
+//! Lock contention lives in `vault_lock.rs`; migrate fail-closed in
 //! `migrate.rs`.
 
 use std::fs;
@@ -13,8 +13,10 @@ use tv_domain::time::now_utc;
 use tv_store::security::{decrypt_blob, encrypt_blob, is_hostile_path};
 use tv_store::Vault;
 
+/// Committing the same record again counts it as previously seen and does not
+/// insert a second raw row.
 #[test]
-fn crash_boundary_batch_idempotent() {
+fn recommitted_batch_is_previously_seen_not_reinserted() {
     let dir = tempdir().unwrap();
     let mut v = Vault::init(dir.path()).unwrap();
     let inst = tv_domain::source::make_installation(vec![dir.path().to_path_buf()]);
@@ -539,18 +541,9 @@ fn support_bundle_has_no_raw_payload_field() {
     assert!(body.contains("[REDACTED]") || body.contains("redacted"));
 }
 
-/// Second open while first holds lock must fail (multi-process boundary).
+/// Five sequential batch commits leave verify clean and the status counts exact.
 #[test]
-fn exclusive_lock_rejects_second_open() {
-    let dir = tempdir().unwrap();
-    let _v1 = Vault::init(dir.path()).unwrap();
-    let err = Vault::open(dir.path());
-    assert!(err.is_err(), "second open should fail while lock held");
-}
-
-/// After N successful commits, vault remains consistent (crash-boundary durable output).
-#[test]
-fn post_commit_interrupt_leaves_consistent_counts() {
+fn sequential_commits_verify_clean_with_exact_counts() {
     let dir = tempdir().unwrap();
     let mut v = Vault::init(dir.path()).unwrap();
     let inst = tv_domain::source::make_installation(vec![dir.path().to_path_buf()]);

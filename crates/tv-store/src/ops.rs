@@ -6,29 +6,6 @@ use std::path::{Path, PathBuf};
 use tv_domain::time::now_utc;
 use uuid::Uuid;
 
-/// Restores a process-global env var to its prior value on drop.
-struct EnvVarGuard {
-    key: &'static str,
-    prev: Option<String>,
-}
-
-impl EnvVarGuard {
-    fn set(key: &'static str, value: &str) -> Self {
-        let prev = std::env::var(key).ok();
-        std::env::set_var(key, value);
-        Self { key, prev }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        match &self.prev {
-            Some(v) => std::env::set_var(self.key, v),
-            None => std::env::remove_var(self.key),
-        }
-    }
-}
-
 #[derive(Debug, serde::Serialize)]
 pub struct BackupReport {
     pub backup_id: String,
@@ -232,9 +209,10 @@ impl Vault {
         // Open + migrate + full-integrity verify + reproject gate before adopt
         // (audit re-P0-2 / re-P0-5 / re-P0-16).
         {
-            let _full_integrity = EnvVarGuard::set("TRACE_VAULT_FULL_INTEGRITY", "1");
             let staged = Vault::open(&staging)?;
-            let rep = staged.verify()?;
+            let rep = staged.verify_with(&crate::verify::VerifyOptions {
+                full_integrity: true,
+            })?;
             let provisional = rep.notes.iter().any(|n| n.contains("provisional=true"));
             if !rep.ok || rep.sqlite_hwm_issues > 0 || rep.raw_hash_mismatches > 0 || provisional {
                 drop(staged);
@@ -308,8 +286,6 @@ impl Vault {
             });
         }
         let now = now_utc().to_rfc3339();
-        self.conn()
-            .execute_batch(crate::security::BLOB_DELETE_OUTBOX_DDL)?;
         {
             let tx = self.conn().unchecked_transaction()?;
             for (hex, rel) in &candidates {

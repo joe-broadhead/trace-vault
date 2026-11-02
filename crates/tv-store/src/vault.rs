@@ -1,10 +1,11 @@
 use crate::blob::BlobStore;
 use crate::migrate::{migrate, MigrateError};
-use crate::verify::{self, VerifyReport};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::verify::{self, VerifyOptions, VerifyReport};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tv_domain::canonical::CanonicalEmission;
 use tv_domain::hash::ContentHash;
 use tv_domain::raw::{ParseState, RawPayload, RawRecordEnvelope};
@@ -23,8 +24,23 @@ pub enum StoreError {
     Migrate(#[from] MigrateError),
     #[error("blob: {0}")]
     Blob(#[from] crate::blob::BlobError),
-    #[error("lock: {0}")]
-    Lock(String),
+    /// Another process held `vault.lock` for the whole lock timeout.
+    #[error(
+        "vault is busy: another trace-vault process holds {} (waited {:.1}s)",
+        lock_path.display(),
+        waited.as_secs_f64()
+    )]
+    Busy {
+        lock_path: PathBuf,
+        waited: Duration,
+    },
+    /// A read-only open found a schema older than this build. Readers never
+    /// migrate; a write command upgrades the vault.
+    #[error(
+        "vault schema user_version={found} is older than this build ({supported}); \
+         run any write command (for example `trace-vault sync`) once to upgrade it"
+    )]
+    SchemaUpgradeRequired { found: i32, supported: i32 },
     #[error("not found: {0}")]
     NotFound(String),
     #[error("invalid: {0}")]
@@ -35,7 +51,8 @@ pub struct Vault {
     pub root: PathBuf,
     pub db_path: PathBuf,
     conn: Connection,
-    _lock_file: Option<fs::File>,
+    /// The held `vault.lock` for a writer; `None` for a read-only handle.
+    lock_file: Option<fs::File>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -103,7 +120,17 @@ fn bump_status_cache(tx: &Connection, inserted: u64, quarantined: u64) -> Result
     Ok(())
 }
 
-fn acquire_lock(root: &Path) -> Result<fs::File, StoreError> {
+/// How long a writer waits for `vault.lock` before it reports the vault busy.
+pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest pause between two attempts to take `vault.lock`.
+const LOCK_POLL_MAX: Duration = Duration::from_millis(200);
+
+/// Take the exclusive writer lock, polling until `timeout` has elapsed.
+///
+/// The lock is an OS file lock, so the kernel releases it when the holder
+/// exits, even after `kill -9`. A zero timeout makes a single attempt.
+fn acquire_lock(root: &Path, timeout: Duration) -> Result<fs::File, StoreError> {
     let lock_path = root.join("vault.lock");
     let lock_file = fs::OpenOptions::new()
         .create(true)
@@ -111,12 +138,37 @@ fn acquire_lock(root: &Path) -> Result<fs::File, StoreError> {
         .read(true)
         .write(true)
         .open(&lock_path)?;
-    fs2::FileExt::try_lock_exclusive(&lock_file).map_err(|e| StoreError::Lock(e.to_string()))?;
-    Ok(lock_file)
+    let contended = fs2::lock_contended_error().raw_os_error();
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(10);
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&lock_file) {
+            Ok(()) => return Ok(lock_file),
+            Err(err) if err.raw_os_error() == contended => {
+                let waited = started.elapsed();
+                if waited >= timeout {
+                    return Err(StoreError::Busy { lock_path, waited });
+                }
+                std::thread::sleep(pause.min(timeout - waited));
+                pause = (pause * 2).min(LOCK_POLL_MAX);
+            }
+            Err(err) => return Err(StoreError::Io(err)),
+        }
+    }
 }
 
 impl Vault {
+    /// Create the vault if needed and open it for writing. Waits up to
+    /// [`DEFAULT_LOCK_TIMEOUT`] for `vault.lock`.
     pub fn init(root: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::init_with_lock_timeout(root, DEFAULT_LOCK_TIMEOUT)
+    }
+
+    /// [`Vault::init`] with an explicit wait for `vault.lock`.
+    pub fn init_with_lock_timeout(
+        root: impl AsRef<Path>,
+        lock_timeout: Duration,
+    ) -> Result<Self, StoreError> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
         #[cfg(unix)]
@@ -125,7 +177,7 @@ impl Vault {
             let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
         }
         let db_path = root.join("vault.sqlite3");
-        let lock_file = acquire_lock(&root)?;
+        let lock_file = acquire_lock(&root, lock_timeout)?;
 
         let conn = Connection::open(&db_path)?;
         #[cfg(unix)]
@@ -139,17 +191,29 @@ impl Vault {
             root,
             db_path,
             conn,
-            _lock_file: Some(lock_file),
+            lock_file: Some(lock_file),
         })
     }
 
+    /// Open an existing vault for writing. Waits up to
+    /// [`DEFAULT_LOCK_TIMEOUT`] for `vault.lock`.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_with_lock_timeout(root, DEFAULT_LOCK_TIMEOUT)
+    }
+
+    /// Open an existing vault for writing: take `vault.lock` (waiting up to
+    /// `lock_timeout`, then [`StoreError::Busy`]), migrate, and retry pending
+    /// blob removals.
+    pub fn open_with_lock_timeout(
+        root: impl AsRef<Path>,
+        lock_timeout: Duration,
+    ) -> Result<Self, StoreError> {
         let root = root.as_ref().to_path_buf();
         let db_path = root.join("vault.sqlite3");
         if !db_path.exists() {
             return Err(StoreError::NotFound(db_path.display().to_string()));
         }
-        let lock_file = acquire_lock(&root)?;
+        let lock_file = acquire_lock(&root, lock_timeout)?;
         let conn = Connection::open(&db_path)?;
         migrate(&conn)?;
         let _ = BlobStore::open(&root)?;
@@ -157,31 +221,80 @@ impl Vault {
             root,
             db_path,
             conn,
-            _lock_file: Some(lock_file),
+            lock_file: Some(lock_file),
         };
         // Retry any pending blob file removals left by prior crashes (audit re-P0-4).
         let _ = v.drain_blob_delete_outbox();
         Ok(v)
     }
 
+    /// Open an existing vault for reading only.
+    ///
+    /// Takes no `vault.lock`, so it works while a writer such as `sync` holds
+    /// the lock: WAL lets a reader see the last committed state. SQLite is
+    /// opened read-only, the schema is never migrated, and the blob-delete
+    /// outbox is not drained. A schema older than this build returns
+    /// [`StoreError::SchemaUpgradeRequired`]; a newer one fails closed.
+    pub fn open_read_only(root: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let root = root.as_ref().to_path_buf();
+        let db_path = root.join("vault.sqlite3");
+        if !db_path.exists() {
+            return Err(StoreError::NotFound(db_path.display().to_string()));
+        }
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let found: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if found > SCHEMA_USER_VERSION {
+            return Err(MigrateError::NewerSchema {
+                found,
+                supported: SCHEMA_USER_VERSION,
+            }
+            .into());
+        }
+        if found < SCHEMA_USER_VERSION {
+            return Err(StoreError::SchemaUpgradeRequired {
+                found,
+                supported: SCHEMA_USER_VERSION,
+            });
+        }
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA trusted_schema = OFF;
+             PRAGMA query_only = ON;",
+        )?;
+        Ok(Self {
+            root,
+            db_path,
+            conn,
+            lock_file: None,
+        })
+    }
+
+    /// True when this handle came from [`Vault::open_read_only`].
+    pub fn is_read_only(&self) -> bool {
+        self.lock_file.is_none()
+    }
+
     pub fn conn(&self) -> &Connection {
         &self.conn
     }
 
+    /// Entity counts from the meta cache, recounting only when the cache is
+    /// missing. [`Vault::status_exact`] always recounts.
     pub fn status(&self) -> Result<VaultStatus, StoreError> {
-        // Exact COUNT(*) on multi‑GB dogfood vaults can take minutes and blocks
-        // exclusive vault.lock (soak status timeout). Prefer meta cache unless
-        // TRACE_VAULT_STATUS_EXACT=1 forces a full recount.
-        let force_exact = std::env::var("TRACE_VAULT_STATUS_EXACT")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        if !force_exact {
-            if let Some(cached) = self.status_from_meta_cache()? {
-                return Ok(cached);
-            }
+        // Exact COUNT(*) on multi-GB vaults can take minutes, so prefer the
+        // meta cache that every batch commit keeps current.
+        if let Some(cached) = self.status_from_meta_cache()? {
+            return Ok(cached);
         }
         let st = self.status_exact()?;
-        let _ = self.write_status_meta_cache(&st);
+        // A read-only handle cannot refresh the cache; the next writer will.
+        if !self.is_read_only() {
+            let _ = self.write_status_meta_cache(&st);
+        }
         Ok(st)
     }
 
@@ -554,24 +667,8 @@ impl Vault {
         inline_threshold: usize,
         force_rescan: bool,
     ) -> Result<IngestStats, StoreError> {
-        // Test-only fault injection (never set in production packaging).
-        if std::env::var("TRACE_VAULT_INJECT_COMMIT_FAIL")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-        {
-            return Err(StoreError::Invalid(
-                "injected commit failure (TRACE_VAULT_INJECT_COMMIT_FAIL)".into(),
-            ));
-        }
-        if let Ok(n) = std::env::var("TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER") {
-            if let Ok(threshold) = n.parse::<u32>() {
-                if batch_index >= threshold {
-                    return Err(StoreError::Invalid(format!(
-                        "injected commit failure after batch {threshold} (TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER)"
-                    )));
-                }
-            }
-        }
+        #[cfg(feature = "fault-inject")]
+        injected_commit_failure(batch_index)?;
         let tx = self.conn.unchecked_transaction()?;
         let mut stats = IngestStats::default();
         // Raw ids quarantined specifically as JSONL mid-file rewrites (audit re-P0-4 /
@@ -1088,29 +1185,16 @@ impl Vault {
             && !cursor_after.position.starts_with("done:");
         if advanced {
             let gen = cursor_after.generation.max(1);
-            let has: i64 = self
+            let present: i64 = self
                 .conn
                 .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='source_observation_manifests'",
-                    [],
+                    "SELECT COUNT(*) FROM source_observation_manifests
+                     WHERE source_id=?1 AND generation=?2",
+                    params![source_id, gen as i64],
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
-            let missing = if has == 0 {
-                true
-            } else {
-                let n: i64 = self
-                    .conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM source_observation_manifests
-                         WHERE source_id=?1 AND generation=?2",
-                        params![source_id, gen as i64],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                n == 0
-            };
-            if missing {
+            if present == 0 {
                 let raw_count: i64 = self
                     .conn
                     .query_row(
@@ -1139,11 +1223,15 @@ impl Vault {
     }
 
     pub fn verify(&self) -> Result<VerifyReport, StoreError> {
-        verify::verify(&self.conn, &self.root).map_err(StoreError::Invalid)
+        self.verify_with(&VerifyOptions::default())
+    }
+
+    pub fn verify_with(&self, opts: &VerifyOptions) -> Result<VerifyReport, StoreError> {
+        verify::verify_with(&self.conn, &self.root, opts).map_err(StoreError::Invalid)
     }
 
     /// Persist a source-observation manifest for restore-grade accounting.
-    /// Soft-creates the table so older vaults upgrade without a schema bump.
+    /// The table comes from the v4 migration.
     pub fn record_source_observation_manifest(
         &self,
         source_id: &str,
@@ -1151,19 +1239,6 @@ impl Vault {
         kind: &str,
         manifest: &serde_json::Value,
     ) -> Result<(), StoreError> {
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS source_observation_manifests (
-                id TEXT PRIMARY KEY NOT NULL,
-                source_id TEXT NOT NULL,
-                generation INTEGER NOT NULL,
-                kind TEXT NOT NULL,
-                manifest_json TEXT NOT NULL,
-                content_hash_hex TEXT NOT NULL,
-                observed_at TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_src_obs_manifest
-               ON source_observation_manifests(source_id, generation);",
-        )?;
         let body = manifest.to_string();
         let hash = ContentHash::sha256_bytes(body.as_bytes());
         // Stable id per (source_id, generation) so re-ingest *replaces* the prior
@@ -1198,29 +1273,6 @@ impl Vault {
         Ok(())
     }
 
-    pub fn record_schema_observation(
-        &self,
-        source_id: &str,
-        provider: &str,
-        fingerprint: &str,
-        details: &serde_json::Value,
-    ) -> Result<(), StoreError> {
-        let id = Uuid::new_v4().to_string();
-        self.conn.execute(
-            "INSERT OR IGNORE INTO schema_observations(id, source_id, fingerprint, provider, details_json, observed_at)
-             VALUES (?1,?2,?3,?4,?5,?6)",
-            params![
-                id,
-                source_id,
-                fingerprint,
-                provider,
-                details.to_string(),
-                now_utc().to_rfc3339()
-            ],
-        )?;
-        Ok(())
-    }
-
     pub fn put_blob(&self, bytes: &[u8], compress: bool) -> Result<ContentHash, StoreError> {
         // Always use the encryption-aware path, which handles encrypted and
         // plaintext (zstd/plain) storage alike.
@@ -1248,6 +1300,31 @@ impl Vault {
         let expires = prov.get("expires_at").and_then(|x| x.as_str());
         Ok(crate::security::tombstone_not_expired(expires))
     }
+}
+
+/// Test-only commit failures, compiled in only with the `fault-inject`
+/// feature. `TRACE_VAULT_INJECT_COMMIT_FAIL=1` fails every batch;
+/// `TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER=N` fails batch N and later.
+#[cfg(feature = "fault-inject")]
+fn injected_commit_failure(batch_index: u32) -> Result<(), StoreError> {
+    if std::env::var("TRACE_VAULT_INJECT_COMMIT_FAIL")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return Err(StoreError::Invalid(
+            "injected commit failure (TRACE_VAULT_INJECT_COMMIT_FAIL)".into(),
+        ));
+    }
+    if let Ok(n) = std::env::var("TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER") {
+        if let Ok(threshold) = n.parse::<u32>() {
+            if batch_index >= threshold {
+                return Err(StoreError::Invalid(format!(
+                    "injected commit failure after batch {threshold} (TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER)"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn source_kind_str(k: &tv_domain::source::SourceKind) -> &'static str {

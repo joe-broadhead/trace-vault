@@ -14,11 +14,12 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 use tv_ingest::{
     bind_dsh_roots, ingest, machine_roots_in, IngestConfig, MachineRoot, MachineRoots,
     MachineRootsOpts, RefusedRoot, RootOrigin, ENROLLABLE_PROVIDERS,
 };
-use tv_store::vault::StoreError;
+use tv_store::vault::{StoreError, DEFAULT_LOCK_TIMEOUT};
 use tv_store::Vault;
 
 const JSONL_PROVIDERS: &[&str] = &["pi", "claude-code", "codex", "grok", "prime", "dsh"];
@@ -42,6 +43,8 @@ pub(crate) struct EnrollArgs {
     pub batch_size: usize,
     /// Repeatable `provider=seconds`. Empty keeps one global interval.
     pub provider_intervals: Vec<String>,
+    /// How long a pass waits for `vault.lock`.
+    pub lock_timeout: Duration,
 }
 
 impl Default for EnrollArgs {
@@ -55,6 +58,7 @@ impl Default for EnrollArgs {
             interval_secs: 60,
             batch_size: 64,
             provider_intervals: Vec::new(),
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
         }
     }
 }
@@ -62,6 +66,8 @@ impl Default for EnrollArgs {
 pub(crate) struct SyncArgs {
     pub only_roots: Vec<PathBuf>,
     pub batch_size: usize,
+    /// How long a pass waits for `vault.lock`.
+    pub lock_timeout: Duration,
 }
 
 struct Prepared {
@@ -216,10 +222,7 @@ enum OpenForIngest {
 }
 
 pub(crate) fn current_home() -> Result<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .context("HOME is not set")
+    tv_domain::source::home_dir().context("HOME is not set")
 }
 
 pub(crate) fn command_enroll(
@@ -231,10 +234,10 @@ pub(crate) fn command_enroll(
 ) -> Result<i32> {
     let home = canonical_existing(home).unwrap_or_else(|_| home.to_path_buf());
     let prepared = preflight(args, &home)?;
-    let policy = match read_policy(vault_dir, false)? {
+    let policy = match read_policy(vault_dir, false, args.lock_timeout)? {
         PolicyRead::Locked => {
             eprintln!("event=lock_busy");
-            return Ok(1);
+            return Ok(crate::exit::BUSY);
         }
         other => other,
     };
@@ -294,7 +297,7 @@ pub(crate) fn command_enroll(
             }
         }
     }
-    let stop = run_enrolled_pass(vault_dir, &roots.enroll, args.batch_size)?;
+    let stop = run_enrolled_pass(vault_dir, &roots.enroll, args.batch_size, args.lock_timeout)?;
     let (code, clean) = commit_status(stop);
     if clean && !unit_failed {
         file.bootstrap = Bootstrap::Complete;
@@ -310,14 +313,20 @@ pub(crate) fn command_enroll(
     Ok(code)
 }
 
-pub(crate) fn command_show(home: &Path, vault_dir: &Path, json: bool, ndjson: bool) -> Result<i32> {
+pub(crate) fn command_show(
+    home: &Path,
+    vault_dir: &Path,
+    json: bool,
+    ndjson: bool,
+    lock_timeout: Duration,
+) -> Result<i32> {
     let home = canonical_existing(home).unwrap_or_else(|_| home.to_path_buf());
     // Lock busy wins over a missing file so a held vault.lock cannot be
     // mistaken for "not enrolled".
-    let policy = match read_policy(vault_dir, true)? {
+    let policy = match read_policy(vault_dir, true, lock_timeout)? {
         PolicyRead::Locked => {
             eprintln!("event=lock_busy");
-            return Ok(1);
+            return Ok(crate::exit::BUSY);
         }
         other => other,
     };
@@ -432,7 +441,7 @@ pub(crate) fn command_sync_enrolled(home: &Path, vault_dir: &Path, args: &SyncAr
             return Ok(0);
         }
     }
-    let policy = match read_policy(vault_dir, false)? {
+    let policy = match read_policy(vault_dir, false, args.lock_timeout)? {
         PolicyRead::Locked => {
             eprintln!("event=lock_busy");
             return Ok(0);
@@ -466,7 +475,7 @@ pub(crate) fn command_sync_enrolled(home: &Path, vault_dir: &Path, args: &SyncAr
         record_attempts(vault_dir, &attempted)?;
     }
     eprint_paths(&ordered);
-    let stop = run_enrolled_pass(vault_dir, &ordered, args.batch_size)?;
+    let stop = run_enrolled_pass(vault_dir, &ordered, args.batch_size, args.lock_timeout)?;
     Ok(sync_status(stop))
 }
 
@@ -749,6 +758,7 @@ fn run_enrolled_pass(
     vault_dir: &Path,
     roots: &[MachineRoot],
     batch_size: usize,
+    lock_timeout: Duration,
 ) -> Result<PassStop> {
     let ordered = ordered_enroll(roots);
     let mut any_inserted = false;
@@ -757,7 +767,7 @@ fn run_enrolled_pass(
     let mut saw_vault = false;
 
     for root in ordered {
-        let mut vault = match open_for_ingest(vault_dir) {
+        let mut vault = match open_for_ingest(vault_dir, lock_timeout) {
             OpenForIngest::Locked => {
                 eprintln!("event=lock_busy");
                 log_pass(vault_dir, "lock_busy", "lock");
@@ -783,9 +793,9 @@ fn run_enrolled_pass(
     }
 
     if saw_vault && (any_inserted || never_derived) {
-        let vault = match Vault::open(vault_dir) {
+        let vault = match Vault::open_with_lock_timeout(vault_dir, lock_timeout) {
             Ok(vault) => vault,
-            Err(StoreError::Lock(_)) => {
+            Err(StoreError::Busy { .. }) => {
                 eprintln!("event=lock_busy");
                 log_pass(vault_dir, "lock_busy", "lock");
                 return Ok(PassStop::LockBusy { any_error });
@@ -794,7 +804,7 @@ fn run_enrolled_pass(
         };
         if let Err(err) = vault.rebuild_derived() {
             drop(vault);
-            if matches!(err, StoreError::Lock(_)) {
+            if matches!(err, StoreError::Busy { .. }) {
                 eprintln!("event=lock_busy");
                 log_pass(vault_dir, "lock_busy", "lock");
                 return Ok(PassStop::LockBusy { any_error });
@@ -807,15 +817,15 @@ fn run_enrolled_pass(
     Ok(PassStop::Completed { any_error })
 }
 
-fn open_for_ingest(vault_dir: &Path) -> OpenForIngest {
+fn open_for_ingest(vault_dir: &Path, lock_timeout: Duration) -> OpenForIngest {
     let opened = if vault_dir.join("vault.sqlite3").is_file() {
-        Vault::open(vault_dir)
+        Vault::open_with_lock_timeout(vault_dir, lock_timeout)
     } else {
-        Vault::init(vault_dir)
+        Vault::init_with_lock_timeout(vault_dir, lock_timeout)
     };
     match opened {
         Ok(vault) => OpenForIngest::Ready(vault),
-        Err(StoreError::Lock(_)) => OpenForIngest::Locked,
+        Err(StoreError::Busy { .. }) => OpenForIngest::Locked,
         Err(err) => OpenForIngest::Failed(err.into()),
     }
 }
@@ -861,7 +871,7 @@ fn ingest_one(vault: &mut Vault, root: &MachineRoot, batch_size: usize) -> Resul
 /// becomes `complete`. A failed pass leaves the file at `in_progress`.
 fn commit_status(stop: PassStop) -> (i32, bool) {
     match stop {
-        PassStop::LockBusy { any_error: false } => (1, false),
+        PassStop::LockBusy { any_error: false } => (crate::exit::BUSY, false),
         PassStop::LockBusy { any_error: true } => (2, false),
         PassStop::RebuildFailed { any_error } => (rebuild_failed(any_error), false),
         PassStop::Completed { any_error: false } => (0, true),
@@ -885,14 +895,16 @@ fn rebuild_failed(any_error: bool) -> i32 {
     2
 }
 
-fn read_policy(vault_dir: &Path, with_status: bool) -> Result<PolicyRead> {
+fn read_policy(vault_dir: &Path, with_status: bool, lock_timeout: Duration) -> Result<PolicyRead> {
     // A missing database must not take vault.lock or create the file.
     if !vault_dir.join("vault.sqlite3").is_file() {
         return Ok(PolicyRead::Absent);
     }
-    let vault = match Vault::open(vault_dir) {
+    // Read-only: no vault.lock, so a running pass does not block a preview.
+    // Only a one-time schema upgrade waits for the lock.
+    let vault = match crate::open_reader(vault_dir, lock_timeout) {
         Ok(vault) => vault,
-        Err(StoreError::Lock(_)) => return Ok(PolicyRead::Locked),
+        Err(StoreError::Busy { .. }) => return Ok(PolicyRead::Locked),
         Err(err) => return Err(err.into()),
     };
     let known = vault.known_roots()?;
@@ -914,7 +926,7 @@ fn read_policy(vault_dir: &Path, with_status: bool) -> Result<PolicyRead> {
         last_run_id,
         last_run_state,
     };
-    drop(vault); // release vault.lock before printing or ingesting
+    drop(vault);
     Ok(PolicyRead::Ready(ready))
 }
 
@@ -2192,6 +2204,7 @@ mod tests {
                 &SyncArgs {
                     only_roots: vec![],
                     batch_size: 64,
+                    lock_timeout: DEFAULT_LOCK_TIMEOUT,
                 },
             )
             .unwrap_err();
@@ -2212,7 +2225,14 @@ mod tests {
                 "case {index} took the lock"
             );
         }
-        let show = command_show(home.path(), vault.path(), false, false).unwrap_err();
+        let show = command_show(
+            home.path(),
+            vault.path(),
+            false,
+            false,
+            DEFAULT_LOCK_TIMEOUT,
+        )
+        .unwrap_err();
         assert!(
             !vault.path().join("vault.sqlite3").exists(),
             "show scanned: {show}"
@@ -2245,6 +2265,7 @@ mod tests {
             &SyncArgs {
                 only_roots: vec![],
                 batch_size: 64,
+                lock_timeout: DEFAULT_LOCK_TIMEOUT,
             },
         )
         .unwrap();
@@ -2272,6 +2293,7 @@ mod tests {
             &SyncArgs {
                 only_roots: vec![],
                 batch_size: 64,
+                lock_timeout: DEFAULT_LOCK_TIMEOUT,
             },
         )
         .unwrap();
@@ -2297,6 +2319,7 @@ mod tests {
             &SyncArgs {
                 only_roots: vec![sessions.clone()],
                 batch_size: 64,
+                lock_timeout: DEFAULT_LOCK_TIMEOUT,
             },
         )
         .unwrap_err();
@@ -2312,6 +2335,7 @@ mod tests {
             &SyncArgs {
                 only_roots: vec![pi],
                 batch_size: 64,
+                lock_timeout: DEFAULT_LOCK_TIMEOUT,
             },
         )
         .unwrap();
@@ -2782,6 +2806,7 @@ mod tests {
             &SyncArgs {
                 only_roots: vec![],
                 batch_size: 64,
+                lock_timeout: DEFAULT_LOCK_TIMEOUT,
             },
         )
         .unwrap();
@@ -2832,6 +2857,7 @@ mod tests {
             &SyncArgs {
                 only_roots: vec![],
                 batch_size: 64,
+                lock_timeout: DEFAULT_LOCK_TIMEOUT,
             },
         )
         .unwrap();
@@ -3098,6 +3124,7 @@ mod tests {
             &SyncArgs {
                 only_roots: vec![],
                 batch_size: 64,
+                lock_timeout: DEFAULT_LOCK_TIMEOUT,
             },
         )
         .unwrap();

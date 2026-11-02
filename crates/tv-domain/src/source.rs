@@ -105,13 +105,22 @@ impl IngestStats {
     }
 }
 
-/// Helper used by install fingerprinting.
+/// The user's home directory: `HOME`, then `USERPROFILE`. Every crate uses
+/// this one lookup.
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// `path` with the home directory replaced by `~`, for install fingerprinting
+/// and source identity. Without a home directory the path is unchanged.
 pub fn path_portable(path: &std::path::Path) -> String {
-    let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("/"));
-    if let Ok(stripped) = path.strip_prefix(&home) {
-        return format!("~/{}", stripped.display());
+    if let Some(home) = home_dir() {
+        if let Ok(stripped) = path.strip_prefix(&home) {
+            return format!("~/{}", stripped.display());
+        }
     }
     path.display().to_string()
 }

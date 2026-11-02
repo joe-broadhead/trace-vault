@@ -20,16 +20,17 @@ fn tune_verify_connection(conn: &Connection) {
     );
 }
 
-/// True when TRACE_VAULT_FULL_INTEGRITY requests a full (uncapped) scan.
-fn full_integrity_requested() -> bool {
-    std::env::var("TRACE_VAULT_FULL_INTEGRITY")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+/// How deep [`verify_with`] checks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VerifyOptions {
+    /// Run SQLite's full `integrity_check` and scan every row. Without it a
+    /// large vault gets `quick_check` and row scans capped at 250k.
+    pub full_integrity: bool,
 }
 
 /// Cap a full-table scan at 250k rows unless full integrity is requested.
-fn capped_limit(total: i64) -> i64 {
-    if full_integrity_requested() || total <= 250_000 {
+fn capped_limit(total: i64, full_integrity: bool) -> i64 {
+    if full_integrity || total <= 250_000 {
         total
     } else {
         250_000
@@ -112,7 +113,16 @@ pub struct VerifyReport {
     pub notes: Vec<String>,
 }
 
+/// [`verify_with`] at the default depth.
 pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
+    verify_with(conn, root, &VerifyOptions::default())
+}
+
+pub fn verify_with(
+    conn: &Connection,
+    root: &Path,
+    opts: &VerifyOptions,
+) -> Result<VerifyReport, String> {
     tune_verify_connection(conn);
 
     let user_version: i32 = conn
@@ -123,16 +133,16 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
 
     // SQLite page integrity. Full integrity_check is O(file size) and multi-hour
     // on multi-GB vaults; use quick_check above a page threshold unless
-    // TRACE_VAULT_FULL_INTEGRITY=1 is set.
+    // `full_integrity` is set.
     let page_count: i64 = conn
         .query_row("PRAGMA page_count", [], |r| r.get(0))
         .unwrap_or(0);
-    let full_integrity = full_integrity_requested();
+    let full_integrity = opts.full_integrity;
     let integrity_pragma = if full_integrity || page_count <= 100_000 {
         "PRAGMA integrity_check"
     } else {
         notes.push(format!(
-            "integrity: using quick_check (page_count={page_count}; set TRACE_VAULT_FULL_INTEGRITY=1 for full integrity_check)"
+            "integrity: using quick_check (page_count={page_count}; run `verify --full` for full integrity_check)"
         ));
         "PRAGMA quick_check"
     };
@@ -672,12 +682,12 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
     }
 
     // search_docs body must equal redacted(event.payload_json). Prefer full scan
-    // (audit re-P0-2). Cap at 250k for multi-GB vaults unless FULL_INTEGRITY.
+    // (audit re-P0-2). Cap at 250k for multi-GB vaults unless full_integrity.
     let search_payload_mismatches = {
         let total_docs: i64 = conn
             .query_row("SELECT COUNT(*) FROM search_docs", [], |r| r.get(0))
             .unwrap_or(0);
-        let limit = capped_limit(total_docs);
+        let limit = capped_limit(total_docs, full_integrity);
         let mut n = 0i64;
         let mut stmt = conn
             .prepare(
@@ -887,7 +897,7 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
     }
 
     // JSONL events: payload_json must equal sealed native_json when present (audit re-P0-2).
-    // Prefer full comparison; cap at 250k unless TRACE_VAULT_FULL_INTEGRITY=1.
+    // Prefer full comparison; cap at 250k unless full_integrity.
     let event_payload_mismatches = {
         let total: i64 = conn
             .query_row(
@@ -902,7 +912,7 @@ pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let limit = capped_limit(total);
+        let limit = capped_limit(total, full_integrity);
         let mut n = 0i64;
         let mut stmt = conn
             .prepare(
@@ -1149,7 +1159,7 @@ pub(crate) fn parse_byte_coordinate(coord: &str) -> Option<ByteRange> {
 /// openclaw acp_replay/subagent), discarding any generation suffix.
 /// For the generation-aware form (`table:rowid:N:gG`), see
 /// [`parse_rowid_coordinate_gen`].
-pub fn parse_rowid_coordinate_gen(coord: &str) -> Option<(String, i64, u64)> {
+pub(crate) fn parse_rowid_coordinate_gen(coord: &str) -> Option<(String, i64, u64)> {
     let parts: Vec<&str> = coord.split(':').collect();
     // `table:rowid:N` or `table:rowid:N:gG`
     if parts.len() >= 3 && parts[1] == "rowid" {

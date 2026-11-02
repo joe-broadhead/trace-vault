@@ -69,8 +69,11 @@ pub fn support_matrix() -> serde_json::Value {
 mod tests {
     use super::{canonical_provider, get, list_manifests};
 
+    /// Pins each manifest's declared flags and the alias lookups. It does
+    /// not run fixtures, so it cannot catch a flag that disagrees with what
+    /// the adapter emits.
     #[test]
-    fn capability_flags_match_emitted_rows() {
+    fn manifest_flags_and_provider_aliases_are_pinned() {
         let manifests = list_manifests();
         let flag = |name: &str| {
             let m = manifests
