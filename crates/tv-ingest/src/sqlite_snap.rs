@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use tv_domain::hash::ContentHash;
 use uuid::Uuid;
 
+// Per thread: tests run in parallel, and each ingest snapshots on its own thread.
 #[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
-
-#[cfg(test)]
-static SNAPSHOT_CALLS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static SNAPSHOT_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
@@ -25,7 +25,7 @@ pub enum SnapshotError {
 /// accumulate under the vault (audit re-P0 privacy/lifecycle).
 pub fn snapshot_sqlite(source: &Path, dest_dir: &Path) -> Result<PathBuf, SnapshotError> {
     #[cfg(test)]
-    SNAPSHOT_CALLS.fetch_add(1, Ordering::Relaxed);
+    SNAPSHOT_CALLS.with(|n| n.set(n.get() + 1));
     fs::create_dir_all(dest_dir)?;
     let dest = dest_dir.join(format!("snap-{}.sqlite3", Uuid::new_v4()));
 
@@ -89,17 +89,16 @@ fn hwm_key_to_table(key: &str) -> Option<&'static str> {
     }
 }
 
-/// How many times [`snapshot_sqlite`] has been entered in this process.
+/// How many times [`snapshot_sqlite`] has been entered on this thread.
 #[cfg(test)]
 pub fn snapshot_calls() -> u64 {
-    SNAPSHOT_CALLS.load(Ordering::Relaxed)
+    SNAPSHOT_CALLS.with(|n| n.get())
 }
 
-/// Reset the [`snapshot_sqlite`] counter. Tests that share a process must
-/// call this before they assert a count.
+/// Reset this thread's [`snapshot_sqlite`] counter.
 #[cfg(test)]
 pub fn reset_snapshot_calls() {
-    SNAPSHOT_CALLS.store(0, Ordering::Relaxed);
+    SNAPSHOT_CALLS.with(|n| n.set(0));
 }
 
 /// Live SQLite identity, including the `-wal` sidecar.
