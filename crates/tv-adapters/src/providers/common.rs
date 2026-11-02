@@ -238,6 +238,25 @@ fn apply_handoff_marker(marker: &HandoffMarker, emissions: &mut Vec<CanonicalEmi
     });
 }
 
+/// Bits of the byte offset kept below the millisecond in [`time_ordered_sequence`].
+const OFFSET_BITS: u32 = 21;
+
+/// Event order key across files: the event's RFC 3339 time in milliseconds,
+/// then its byte offset for events in the same millisecond. `None` when the
+/// time is missing or outside 1970..2109; the byte offset then orders the
+/// event. Only the low 21 bits of the offset are kept, so two events in one
+/// millisecond that straddle a 2 MiB boundary of the file can swap.
+pub fn time_ordered_sequence(timestamp: Option<&str>, byte_start: u64) -> Option<i64> {
+    let ms = chrono::DateTime::parse_from_rfc3339(timestamp?)
+        .ok()?
+        .timestamp_millis();
+    if ms <= 0 || ms >= 1 << (63 - OFFSET_BITS) {
+        return None;
+    }
+    let offset = (byte_start & ((1 << OFFSET_BITS) - 1)) as i64;
+    Some((ms << OFFSET_BITS) | offset)
+}
+
 pub fn event_id(session: &str, parts: &[&str]) -> String {
     let mut v = vec![session];
     v.extend_from_slice(parts);

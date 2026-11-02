@@ -1,7 +1,7 @@
 use crate::capability::CapabilityManifest;
 use crate::providers::common::{
     emit_event, emit_session, emit_tool, event_id, jsonl_base, message_leading_text, session_id,
-    tool_id,
+    time_ordered_sequence, tool_id,
 };
 use crate::sdk::{Adapter, AdapterContext, AdapterError, JsonlLine};
 use serde_json::{json, Value};
@@ -11,6 +11,30 @@ use tv_domain::raw::{ParseState, RawRecordEnvelope};
 use tv_domain::source::SourceCursor;
 
 pub struct ClaudeCodeAdapter;
+
+/// Native id of the subagent (sidechain) session a line belongs to, under the
+/// parent `session`: its `agentId`, else an `agent-<id>.jsonl` file name, else
+/// one sidechain per parent for older inline logs that carry neither.
+fn sidechain_native_id(v: &Value, ctx: &AdapterContext, session: &str) -> String {
+    let agent = v
+        .get("agentId")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            ctx.source
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|stem| stem.strip_prefix("agent-"))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    match agent {
+        Some(agent) => format!("{session}/agent/{agent}"),
+        None => format!("{session}/sidechain"),
+    }
+}
 
 /// Text of a message the user typed. Tool results (`toolUseResult` or a
 /// `tool_result` block), harness-injected meta lines, compaction summaries
@@ -35,7 +59,7 @@ impl Adapter for ClaudeCodeAdapter {
         "claude-code"
     }
     fn parser_version(&self) -> &str {
-        "0.2.0"
+        "0.3.0"
     }
     fn capabilities(&self) -> CapabilityManifest {
         CapabilityManifest::new(
@@ -43,7 +67,7 @@ impl Adapter for ClaudeCodeAdapter {
             self.parser_version(),
             vec!["jsonl_file".into()],
             true,
-            false,
+            true,
             true,
             16 * 1024 * 1024,
             vec!["claude-code-jsonl-v1".into()],
@@ -79,18 +103,37 @@ impl Adapter for ClaudeCodeAdapter {
                     .get("sessionId")
                     .and_then(|x| x.as_str())
                     .unwrap_or("default");
-                let sid = session_id(&ctx.installation_id, provider, sess);
+                let parent_sid = session_id(&ctx.installation_id, provider, sess);
                 let mut emissions = vec![emit_session(
                     "",
                     provider,
-                    &sid,
+                    &parent_sid,
                     Some(sess.into()),
                     None,
-                    json!({
-                        "isSidechain": v.get("isSidechain"),
-                        "source": "claude-code"
-                    }),
+                    json!({"source": "claude-code"}),
                 )];
+                // A subagent's turns are its own session, linked to the parent.
+                // The parent is emitted too, so the link resolves even when the
+                // subagent file is read first or alone.
+                let sid = if v.get("isSidechain").and_then(|x| x.as_bool()) == Some(true) {
+                    let child = sidechain_native_id(v, ctx, sess);
+                    let child_sid = session_id(&ctx.installation_id, provider, &child);
+                    emissions.push(emit_session(
+                        "",
+                        provider,
+                        &child_sid,
+                        Some(child),
+                        Some(parent_sid),
+                        json!({
+                            "isSidechain": true,
+                            "agentId": v.get("agentId"),
+                            "source": "claude-code"
+                        }),
+                    ));
+                    child_sid
+                } else {
+                    parent_sid
+                };
                 let parent = v
                     .get("parentUuid")
                     .and_then(|x| x.as_str())
@@ -100,6 +143,9 @@ impl Adapter for ClaudeCodeAdapter {
                     .get("timestamp")
                     .and_then(|x| x.as_str())
                     .map(|s| s.to_string());
+                // A session's lines can come from several files (a resumed
+                // session, subagent logs), so time orders before byte offset.
+                let sequence = time_ordered_sequence(occurred.as_deref(), line.byte_start);
                 let event_type = match ty.as_str() {
                     "user" | "assistant" => "message",
                     other => other,
@@ -108,7 +154,7 @@ impl Adapter for ClaudeCodeAdapter {
                     "",
                     &eid,
                     &sid,
-                    None,
+                    sequence,
                     event_type,
                     &ty,
                     occurred,
