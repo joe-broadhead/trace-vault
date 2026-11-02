@@ -1,13 +1,13 @@
-# ADR 0006 — Redaction and encryption boundaries
+# ADR 0006: Redaction and encryption boundaries
 
-**Status:** the encryption half is superseded by
-[ADR 0012](0012-encryption-at-rest.md). The redaction decisions stand.
+## Status
+Accepted. The encryption decision is **superseded by [ADR 0012](0012-encryption-at-rest.md)**; the redaction decisions stand.
 
 ## Decision
-- Search/FTS and support bundles use redacted projections only
-- Optional AES-256-GCM encrypts **oversized blob files** when `encrypt-key` is enabled (superseded: ADR 0012 also removes the plaintext database copies of those records)
-- Small inline SQLite payload rows remain plaintext at rest (documented residual)
+- Search (FTS) and support bundles use redacted projections only.
+- Redaction is pattern-based and fails closed: if its rules cannot be loaded, text is withheld, not passed through.
+- ~~Optional AES-256-GCM encrypts oversized blob files; small inline SQLite rows remain plaintext.~~ Superseded: ADR 0012 also removes the plaintext database copies of encrypted records and moves the key out of the vault.
 
 ## Consequences
-- Operators must not treat FTS as secret-safe
-- Key loss loses encrypted blobs only (superseded: see ADR 0012)
+- Operators must not treat the search index as secret-free.
+- Context Packs carry a `redaction.policy`; consumers that need more than the default ask for `strict` ([contract](../contracts/context-pack.md#redaction)).

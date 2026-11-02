@@ -1,12 +1,12 @@
-# ADR 0001: SQLite as the v0.1 canonical store
+# ADR 0001: SQLite as the canonical store
 
 ## Status
-Accepted (M1)
+Accepted.
 
 ## Decision
-Use a single local SQLite database (`vault.sqlite3`) as the transactional store for source, raw, and canonical layers, with optional content-addressed blobs on the filesystem.
+Use a single local SQLite database (`vault.sqlite3`) as the transactional store for the source, raw, canonical and derived layers, with content-addressed blob files beside it for large payloads ([ADR 0009](0009-raw-blob-policy.md)).
 
 ## Consequences
-- Simple single-user local operation
-- Transactional batch ingest with atomic cursors
-- Online backup API for read-only SQLite source snapshots
+- Simple single-user local operation, backed up with ordinary tools or `trace-vault backup`.
+- Batches commit transactionally together with their cursors.
+- Native SQLite sources are read from copies made with SQLite's online backup API ([ADR 0003](0003-read-only-collection.md)).

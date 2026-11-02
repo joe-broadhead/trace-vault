@@ -1,8 +1,12 @@
-# ADR 0005 — Schema migration policy
+# ADR 0005: Schema migration policy
+
+## Status
+Accepted.
 
 ## Decision
-SQLite `PRAGMA user_version` migrations are strictly forward; newer schemas fail closed. At M1 the v0.1 schema supported upgrades 1→2→3.
+The vault schema is versioned with SQLite `PRAGMA user_version`. Migrations are ordered, transactional and forward only; a shipped migration is never edited, and a change is a new migration. A vault with a newer `user_version` than the binary supports fails closed without being touched.
 
 ## Consequences
-- No silent downgrade
-- Compatibility matrix documents supported user_versions
+- No silent downgrade: an older binary refuses a newer vault.
+- A write command upgrades an older vault in place. A read command that finds an older vault upgrades it once through a writer open ([ADR 0013](0013-lock-model.md)).
+- The current version and the table list are in the [data model](../reference/data-model.md#versions-and-compatibility).

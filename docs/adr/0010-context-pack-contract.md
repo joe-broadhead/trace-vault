@@ -2,7 +2,8 @@
 
 ## Status
 Accepted. Amended: trust levels and fenced rendering, open-schema
-compatibility, origin elisions, primary-first budgeting, golden pack.
+compatibility, origin elisions, primary-first budgeting, golden pack, and the
+first-line, first-user-message rule for the handoff marker.
 
 ## Context
 An operator working in one harness (e.g. grok) wants to continue the same
@@ -44,6 +45,13 @@ and consumer are in [`docs/contracts/context-pack.md`](../contracts/context-pack
 - Provenance is in-band: the seed carries a `[trace-vault:handoff …]` marker, and
   adapters emit a canonical `handoff` edge from the origin segment on ingest, making the
   handoff self-observing evidence.
+- The marker counts only as the whole first line (after optional whitespace)
+  of the seeded session's **first user-authored message**. In tool output,
+  file contents, harness-injected context, subagent prompts, assistant text or
+  any later message it is ordinary text. Trace content is attacker-influenced,
+  and a marker accepted anywhere would let a crafted file join a logical
+  session, forge lineage and steer deletion cascades. A consumer therefore
+  writes the marker on line 1, before any persona or instructions.
 - A committed golden pack (`docs/contracts/fixtures/context-pack.v1.golden.json`),
   rebuilt by a test from synthetic sources, is the cross-repo fixture.
 
