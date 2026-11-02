@@ -3,7 +3,7 @@
 <div align="center">
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-[![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange.svg?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust 1.85+](https://img.shields.io/badge/Rust-1.85%2B-orange.svg?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Docs](https://img.shields.io/badge/docs-mkdocs%20material-blue.svg?logo=materialformkdocs&logoColor=white)](https://joe-broadhead.github.io/trace-vault/)
 [![CI](https://github.com/joe-broadhead/trace-vault/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/joe-broadhead/trace-vault/actions/workflows/ci.yml)
 
@@ -20,224 +20,129 @@
           One private vault.
 ```
 
-<div align="center">
+**trace-vault copies the session history your coding agents keep on your
+machine into one local database you can search, check, back up and export.**
 
-**The local evidence plane for agent work.**
-Point it at your agent home directories and get a private, **read-only** SQLite
-vault with exact provenance, rebuildable search and lineage, and trustworthy
-export / backup / deletion.
+Claude Code, Codex, OpenCode, Pi, Grok and other agents each store their
+sessions in their own format and place. trace-vault reads those files (it
+never changes them), keeps an exact copy of every record with a hash and the
+place it came from, and gives you one view across all of them: search,
+sessions, tool calls, file changes, token usage, lineage between sessions, and
+Context Packs that hand a session to a different agent. It is a single binary
+with no service, no account and no network access.
 
-[Docs](https://joe-broadhead.github.io/trace-vault/) ·
-[Quickstart](docs/user/QUICKSTART.md) ·
-[Context Packs](docs/user/CONTEXT_PACK.md) ·
-[Providers](docs/providers/SUPPORT_MATRIX.md) ·
-[Security](docs/security/THREAT_MODEL.md)
+It is **for** developers and teams who run several coding agents and want a
+private, verifiable record of what those agents did. It is **not** an agent
+harness, a memory or RAG system, a hosted service, or a replacement for your
+agents' own history: keep that too.
 
-</div>
+> **Status: pre-release.** Interfaces may still change between versions; see
+> the [changelog](CHANGELOG.md).
 
----
+## Install
 
-## What it does
+Download the archive for your platform from
+[GitHub Releases](https://github.com/joe-broadhead/trace-vault/releases),
+verify it against the release's cosign-signed `SHA256SUMS`
+([how](docs/getting-started/install.md#verifying-a-download)), and put
+`bin/trace-vault` on your `PATH`. Or build from source with Rust 1.85 or newer:
 
-trace-vault is a **private CLI and Rust library** for agent work traces:
-
-1. **Discovers** the native stores of supported agent harnesses (JSONL and SQLite).
-2. **Ingests them read-only** — it never writes a native store. SQLite ingest takes a shared lock through the online backup API. JSONL ingest does not lock.
-3. **Preserves every observed record** with exact provenance (raw bytes, content
-   hashes, coordinates) and a hash-chained evidence trail.
-4. **Reconstructs canonical** sessions, events, tools, and occurrences, then
-   **rebuilds derived** turns, lineage, usage, and full-text search.
-5. **Serves** `search`, `sessions`, `lineage`, `usage`, `export`, `backup`,
-   `restore`, and provenance-aware `delete`.
-
-It is the **evidence plane**, not a harness: agent work is fragmented across Pi,
-OpenCode, Grok, Claude Code, Codex, Hermes, OpenClaw, Goose, Prime, Pi Durable,
-and dsh, and each keeps partial history. trace-vault unifies that evidence
-**without becoming the source of truth** for any native tool.
-
-| It is | It is not |
-|-------|-----------|
-| Local CLI + embeddable Rust library | Hosted SaaS or multi-tenant service |
-| Read-only collector | Agent harness or long-running process |
-| Rebuildable derived index | Replacement for a native session replay UI |
-| Privacy-first private vault | A perfect secret detector |
-| Evidence graph | Model memory / RAG system |
-
-> **Not a system of record and not a sole archive.** Provider depth varies (see
-> the support matrix), verification is strong but is not a complete zero-drop
-> certificate on multi-GB vaults, and the repository is **private until the S3
-> GO**. There is no required daemon, and installing the binary still does nothing. Ingest stays explicit; `enroll --commit` may install an optional external oneshot.
-
-## Highlights
-
-- **One vault, many harnesses** — unify Pi, Claude Code, Grok, OpenCode, Codex,
-  Hermes, OpenClaw, Goose, Prime, Pi Durable, and dsh traces without becoming
-  the source of truth for any of them. A generic argv harness has no store of
-  its own.
-- **Evidence, not inference** — seal what was observed with hashes and
-  coordinates, then rebuild search, turns, and lineage on demand.
-- **Local and private** — owner-only filesystem modes, no network calls, and
-  provenance-aware deletion that survives rebuild.
-- **Verifiable by default** — `verify`, backup/restore drills, and a
-  claim→evidence matrix back the guarantees.
-
-The binding invariants and product boundary live in the development contract
-([AGENTS.md](AGENTS.md) / [VISION.md](docs/VISION.md)).
-
-## 30-second quickstart
-
-```bash
+```sh
 git clone https://github.com/joe-broadhead/trace-vault && cd trace-vault
-cargo build --locked --release            # Rust 1.85+
+cargo install --locked --path crates/tv-cli
+trace-vault --version
+trace-vault conformance       # every adapter against its built-in fixtures; reads nothing of yours
+```
 
-export TRACE_VAULT_DIR=~/.trace-vault     # optional; this is the default
-trace-vault init
-trace-vault discover --root ~/.claude --root ~/.codex --root ~/.pi
-trace-vault ingest   --root ~/.claude --root ~/.codex --root ~/.pi
-trace-vault status
-trace-vault search "migration"
-trace-vault sessions --limit 20
-trace-vault verify
+Releases are built for macOS (Apple silicon) and Linux (x86_64). Other
+platforms: [Install](docs/getting-started/install.md).
+
+## Quickstart
+
+```sh
+trace-vault enroll                     # preview the agent session directories found; reads and writes nothing
+trace-vault enroll --commit            # create ~/.trace-vault, ingest them, and schedule a refresh every 60 s
+trace-vault status                     # what was collected
+trace-vault sessions --limit 20        # newest sessions across every agent
+trace-vault search "migration"         # full-text search over redacted text
+trace-vault verify                     # 0 clean · 2 incompleteness (normal on live data) · 3 integrity failure
 trace-vault backup --out ~/Backups/trace-vault
 ```
 
-Example `verify` shape (abridged):
+The scheduled refresh is a per-user launchd agent or systemd timer that runs
+`trace-vault sync --enrolled` and exits. Prefer to run it yourself? Add
+`--no-supervisor`, or skip enrollment and name directories:
 
-```text
-trace-vault verify
-ok=true raw=1421 quarantine=0 fk_violations=0
-note: verify is read-only: does not repair evidence, cursors, or blobs
+```sh
+trace-vault ingest --root ~/.claude/projects --root ~/.codex/sessions --root ~/.pi/agent/sessions
+trace-vault sync                       # later: re-reads only what changed
 ```
 
-The default vault lives at `~/.trace-vault` (mode `0700`, DB `0600` on Unix).
-Prefer a packaged build (checksums + SBOM) by running
-`./scripts/release-candidate.sh`; artifacts land under `dist/`.
+Undo with `trace-vault unenroll` (removes the scheduled job) and
+`rm -rf ~/.trace-vault`. More: [Quickstart](docs/getting-started/quickstart.md).
 
-## Providers
+## What you get
 
-| Provider | Storage | Class |
-|----------|---------|-------|
-| Pi | JSONL | **GA** |
-| Claude Code | JSONL | **GA** |
-| Grok | events JSONL | **GA** (usage ticks provisional) |
-| OpenCode | SQLite (v1 tables and OpenCode 2 `session_v2` / `session_message`, including a v2-only bot database) | **GA** |
-| Codex | rollout JSONL | **Supported** (shallow session model) |
-| Hermes | SQLite | **Supported** (messages and sessions only) |
-| OpenClaw | SQLite + JSONL | **Supported** (no live store on 2026-10-20) |
-| Goose | SQLite | **Supported** (sessions and messages only) |
-| Prime | JSONL | **Supported** |
-| Pi Durable | SQLite | **Supported** (separate from Pi) |
-| dsh | JSONL | **Supported** (highest generation, including checksummed `.jsonl.zstd`) |
+- **Eleven agents in one place.** Pi, Claude Code, Grok and OpenCode (GA);
+  Codex, Hermes, OpenClaw, Goose, Prime, Pi Durable and dsh (Supported, with
+  per-provider limits). [Providers](docs/providers/SUPPORT_MATRIX.md).
+- **Exact, incremental collection.** Each record keeps its bytes, SHA-256 and
+  coordinate. Cursors mean a refresh reads only what changed; a record that
+  cannot be parsed is quarantined and counted, never silently dropped.
+- **Search and inspection.** Sessions, lineage, tool calls, file effects,
+  repositories and token usage, rebuilt from the evidence on demand.
+- **Context Packs.** A bounded, deterministic, trust-labelled JSON handoff of
+  one or more sessions, so another agent can continue the work.
+  [Guide](docs/guides/context-packs.md) ·
+  [contract](docs/contracts/context-pack.md).
+- **Verify, backup, restore.** `verify` checks hashes, cursors, byte ranges and
+  references; `restore` verifies a backup before adopting it.
+- **Deletion by provenance.** `delete` redacts a record and everything derived
+  from it, and a tombstone keeps it from coming back on the next ingest.
 
-Full capability rows, fingerprints, parser versions, and class definitions live in
-the [support matrix](docs/providers/SUPPORT_MATRIX.md). What harness-relay can
-hand off, including OpenCode bot homes, is
-[harness parity](docs/providers/HARNESS_PARITY.md). Adapters are isolated behind
-one trait — see [adapter authoring](docs/providers/ADAPTER_AUTHORING.md).
-
-## Cross-harness context
-
-trace-vault can emit a **Context Pack** — a versioned, content-addressed JSON
-document describing a logical session and its lineage — so a live gateway can
-continue that work in a **different** harness without re-explaining it. Seeded
-sessions carry an in-band marker that the adapters turn back into a canonical
-`handoff` edge on ingest, so lineage is self-observed and re-ingest is idempotent.
-
-See [Context Packs](docs/user/CONTEXT_PACK.md), ADR
-[0010](docs/adr/0010-context-pack-contract.md), and the frozen
-[contract schema](docs/contracts/context-pack.v1.schema.json).
-
-## Workspace
-
-| Crate | Role |
-|-------|------|
-| [`tv-domain`](crates/tv-domain) | Pure contracts: IDs, hashing, canonical/raw/source types |
-| [`tv-adapters`](crates/tv-adapters) | Per-provider adapters, registry, and conformance suites |
-| [`tv-ingest`](crates/tv-ingest) | Discovery, JSONL cursors, SQLite snapshots, ingest pipeline |
-| [`tv-store`](crates/tv-store) | SQLite schema + migrations, commit engine, verify, export, security |
-| [`tv-cli`](crates/tv-cli) | The `trace-vault` binary (clap surface only) |
-
-Dependency direction is enforced: `tv-domain` ← `tv-store`/`tv-adapters` ←
-`tv-ingest` ← `tv-cli` (`scripts/check_deps.sh`, run in CI).
-
-## CLI cheatsheet
-
-```bash
-trace-vault init [--vault DIR]
-trace-vault discover --root DIR [--root DIR ...]
-trace-vault ingest   --root DIR [--rebuild]
-trace-vault sync     [--root DIR]      # re-ingest tracked roots incrementally
-trace-vault watch    [--interval-secs N] [--once]  # foreground continuous ingest (not a daemon)
-trace-vault status | verify | doctor | rebuild
-
-trace-vault search "query"          # FTS over redacted canonical text
-trace-vault sessions [--limit N] | session <id> | lineage <id>
-trace-vault repositories | files | usage | context-pack
-
-trace-vault export --out DIR | backup --out DIR | restore --from BACKUP --to DIR | gc | retention
-trace-vault delete --raw-record-id <id>      # provenance tombstone
-trace-vault tombstones
-trace-vault encrypt-key | support-bundle --out FILE
-trace-vault adapters | conformance | completions <shell>
-```
-
-Exit codes: `0` ok · `1` error · `2` verify incompleteness, or a blob delete
-whose `deletion_state` is `failed` · `3` hard verify failure, or a blob delete
-still `pending` · `4` conformance failure · `5` not found. The full command
-surface is in the [CLI manual](docs/man/trace-vault.1.md).
-
-## Documentation
-
-| Topic | Link |
-|-------|------|
-| Quickstart | [docs/user/QUICKSTART.md](docs/user/QUICKSTART.md) |
-| Concepts | [docs/concepts/OVERVIEW.md](docs/concepts/OVERVIEW.md) |
-| Context Packs | [docs/user/CONTEXT_PACK.md](docs/user/CONTEXT_PACK.md) |
-| Providers | [docs/providers/SUPPORT_MATRIX.md](docs/providers/SUPPORT_MATRIX.md) |
-| Layers | [docs/architecture/LAYERS.md](docs/architecture/LAYERS.md) |
-| Data model | [docs/architecture/DATA_MODEL.md](docs/architecture/DATA_MODEL.md) |
-| Security / threat model | [docs/security/THREAT_MODEL.md](docs/security/THREAT_MODEL.md) |
-| Vision | [docs/VISION.md](docs/VISION.md) |
-| Glossary | [docs/GLOSSARY.md](docs/GLOSSARY.md) |
-| CI | [docs/development/ci.md](docs/development/ci.md) |
-| Release process | [docs/development/release.md](docs/development/release.md) |
-
-Site: **https://joe-broadhead.github.io/trace-vault/** (published when the
-repository becomes public).
+Honest limits: hashes detect corruption, not tampering; redaction is
+pattern-based; usage costs are estimates; `verify` is not a proof of
+completeness. See [Limitations](docs/concepts/limitations.md) and the
+[claim matrix](docs/concepts/claim-matrix.md), which ties each claim to its
+tests.
 
 ## Security
 
-- Private defaults; **no network, no telemetry, no cloud services**.
-- Optional AES-256-GCM blob encryption (`trace-vault encrypt-key`); inline
-  `payload_json`, metadata, and FTS remain plaintext by design and are stated
-  as such in the [threat model](docs/security/THREAT_MODEL.md).
-- Redacted full-text search and support bundles that exclude raw payloads.
-- Provenance tombstones: `delete --raw-record-id` redacts the body and cascades
-  to descendant handoff seeds, so `rebuild` can never resurrect it.
+trace-vault never writes to your agents' files and makes no network
+connections. The vault is a directory only your user can read (`0700`, files
+`0600`). The search index, Context Packs and support bundles hold redacted
+text. Optional AES-256-GCM encryption covers records larger than 64 KiB, with
+the key in a file outside the vault or the macOS keychain; smaller records,
+metadata and derived data stay plaintext, and nothing protects the vault from
+software running as your own user. Details: the
+[threat model](docs/security/THREAT_MODEL.md) and
+[encryption guide](docs/guides/encryption.md). Report vulnerabilities
+privately as described in [SECURITY.md](SECURITY.md).
 
-Report issues per [SECURITY.md](SECURITY.md); full policy in
-[docs/security/SECURITY.md](docs/security/SECURITY.md).
+## Documentation
 
-## Development
+The site is <https://joe-broadhead.github.io/trace-vault/>, built from
+[`docs/`](docs/index.md).
 
-```bash
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo fmt --all -- --check
-make ci                    # fmt + lint + test + version-check + smoke + deps + regression
-./scripts/version_check.sh
-mkdocs build --strict      # docs site
+| | |
+|---|---|
+| Getting started | [Install](docs/getting-started/install.md) · [Quickstart](docs/getting-started/quickstart.md) |
+| Guides | [Keeping it fresh](docs/guides/keeping-fresh.md) · [Context Packs](docs/guides/context-packs.md) · [Backup and restore](docs/guides/backup-and-restore.md) · [Encryption](docs/guides/encryption.md) · [Deleting data](docs/guides/deleting-data.md) · [Troubleshooting](docs/guides/troubleshooting.md) |
+| Reference | [CLI](docs/reference/cli.md) · [Exit codes](docs/reference/exit-codes.md) · [Environment](docs/reference/environment.md) · [Vault directory](docs/reference/vault-directory.md) · [Data model](docs/reference/data-model.md) |
+| Concepts | [How it works](docs/concepts/overview.md) · [Limitations](docs/concepts/limitations.md) · [Glossary](docs/concepts/glossary.md) · [Vision](docs/concepts/vision.md) |
+| Decisions | [ADRs](docs/adr/) |
+
+## Contributing
+
+```sh
+make ci       # fmt, clippy, tests, version/pin/dependency checks, release-tooling self-test, smoke, regression, cargo deny
+make docs     # mkdocs build --strict
 ```
 
-Contributor conventions: [CONTRIBUTING.md](CONTRIBUTING.md) and
-[AGENTS.md](AGENTS.md).
-
-## Release status
-
-Ship track **v1.0.0**. Status [docs/release/STATUS.md](docs/release/STATUS.md),
-gate [docs/release/RC_GATE.md](docs/release/RC_GATE.md). **Hard rule:** no
-automation may make this repository public — only Joseph may change visibility
-and authorize a public release.
+See [CONTRIBUTING.md](CONTRIBUTING.md), the
+[development guide](docs/contributing/development.md), and
+[AGENTS.md](AGENTS.md) for the rules coding agents follow here. Everyone
+taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 
