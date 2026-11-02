@@ -156,6 +156,10 @@ scripts, packagers or library users may rely on; see [Upgrading](#upgrading).
   `v` + `VERSION`, so the binary reports the tagged version.
 - The documentation site deploys from `master` only.
 - `--help` uses public wording and lists the exit codes and environment.
+  Every command and option has help text, and each command's summary fits on
+  one line. `delete` without exactly one of `--raw-record-id` and
+  `--source-id`, and `config --set` without `--value`, are usage errors
+  (exit 64).
 - **BREAKING (Rust API):** `Vault::open` waits for the writer lock and can
   return `StoreError::Busy`; `Elision` has a `selector` field; `TurnTrust` has
   a `HarnessInjected` variant; `rebuild_search_index` is private.

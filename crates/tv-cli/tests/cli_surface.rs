@@ -157,6 +157,9 @@ fn usage_errors_exit_64_and_help_exits_0() {
         vec!["--json", "--ndjson", "status"],
         vec!["ingest"],
         vec!["context-pack"],
+        vec!["delete"],
+        vec!["delete", "--raw-record-id", "a", "--source-id", "b"],
+        vec!["config", "--set", "k"],
         vec!["status", "--no-such-flag"],
     ] {
         let out = fx.run(&args);

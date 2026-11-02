@@ -72,7 +72,7 @@ Environment:
 )]
 struct Cli {
     /// Vault directory (default: ~/.trace-vault)
-    #[arg(long, global = true, env = "TRACE_VAULT_DIR")]
+    #[arg(long, global = true, value_name = "DIR", env = "TRACE_VAULT_DIR")]
     vault: Option<PathBuf>,
 
     /// Emit pretty-printed JSON
@@ -100,187 +100,226 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Create an empty vault
+    /// Create an empty vault (or upgrade an existing vault's schema)
     Init,
     /// Show or set vault configuration
+    ///
+    /// With no option, list every key.
     Config {
-        #[arg(long)]
+        /// Set this key; requires --value
+        #[arg(long, value_name = "KEY", requires = "value")]
         set: Option<String>,
-        #[arg(long)]
+        /// The value for --set
+        #[arg(long, requires = "set")]
         value: Option<String>,
-        #[arg(long)]
+        /// Print one key
+        #[arg(long, value_name = "KEY", conflicts_with = "set")]
         get: Option<String>,
     },
-    /// Show vault status from cached counts
+    /// Show vault counts, the last run and each provider's newest cursor time
     Status {
         /// Recount every table instead of reading the cached counts. Slow on
-        /// a large vault.
+        /// a large vault
         #[arg(long)]
         exact: bool,
     },
-    /// Discover trace sources under roots
+    /// List the sources under roots and how each would be read, ingesting nothing
     Discover {
-        #[arg(long = "root", required = true)]
+        /// Directory to walk. Repeatable
+        #[arg(long = "root", value_name = "DIR", required = true)]
         roots: Vec<PathBuf>,
-        #[arg(long)]
+        /// Read the roots with this provider's adapter only. Repeatable
+        #[arg(long, value_name = "ID")]
         provider: Vec<String>,
-        /// Also ingest `.jsonl` and SQLite files no provider claims, with the
-        /// generic reference adapters. Without it they are skipped and counted.
+        /// Also list `.jsonl` and SQLite files no provider claims, as
+        /// `reference` sources. Without it they are skipped and counted
         #[arg(long)]
         include_unrecognized: bool,
     },
-    /// Ingest discovered sources
+    /// Ingest every source under roots, then rebuild derived projections
+    ///
+    /// The roots are recorded as tracked, so a later `sync` re-reads them.
     Ingest {
-        #[arg(long = "root", required = true)]
+        /// Directory to walk; it must exist. Repeatable
+        #[arg(long = "root", value_name = "DIR", required = true)]
         roots: Vec<PathBuf>,
-        #[arg(long)]
+        /// Read the roots with this provider's adapter only. Repeatable
+        #[arg(long, value_name = "ID")]
         provider: Vec<String>,
-        #[arg(long, default_value_t = 64)]
+        /// Records per committed batch
+        #[arg(long, value_name = "N", default_value_t = 64)]
         batch_size: usize,
+        /// Stop at the first source that fails instead of continuing
         #[arg(long)]
         fail_fast: bool,
+        /// Read every source found from the start, and lift the tombstones of
+        /// deleted records it observes again (each lift is audit-logged)
         #[arg(long)]
         force_rescan: bool,
         /// Rebuild derived projections after ingest (the default)
         #[arg(long, overrides_with = "no_rebuild")]
         rebuild: bool,
-        /// Skip the derived rebuild. Run `rebuild` (or `sync`) later.
+        /// Skip the derived rebuild. Run `rebuild` (or `sync`) later
         #[arg(long, overrides_with = "rebuild")]
         no_rebuild: bool,
         /// Also ingest `.jsonl` and SQLite files no provider claims, with the
-        /// generic reference adapters. Without it they are skipped and counted.
+        /// generic reference adapters. Without it they are skipped and counted
         #[arg(long)]
         include_unrecognized: bool,
     },
-    /// Incrementally re-ingest roots this vault already tracks.
-    /// Cursors mean only new or changed data is read. Pass `--root` to track
-    /// a store this vault has not ingested before.
+    /// Re-ingest the roots this vault tracks, reading only new or changed data
+    ///
+    /// Pass `--root` to track a store this vault has not ingested before.
+    /// `--enrolled` runs the pass the scheduled job runs.
     Sync {
-        /// Explicit roots. When omitted, only roots already stored on the vault.
-        /// With `--enrolled`, each path must already be in that set and is not recorded.
-        #[arg(long = "root")]
+        /// Without --enrolled: read these roots and track them; each must
+        /// exist. With --enrolled: read only these roots of the enrolled set.
+        /// Repeatable
+        #[arg(long = "root", value_name = "DIR")]
         roots: Vec<PathBuf>,
-        #[arg(long)]
+        /// Read the roots with this provider's adapter only. Repeatable
+        #[arg(long, value_name = "ID")]
         provider: Vec<String>,
-        #[arg(long, default_value_t = 64)]
+        /// Records per committed batch
+        #[arg(long, value_name = "N", default_value_t = 64)]
         batch_size: usize,
-        /// Re-resolve `enrollment.json` and ingest without recording roots.
+        /// Ingest the roots in `enrollment.json`, each with its own provider,
+        /// without recording them as tracked
         #[arg(long)]
         enrolled: bool,
         /// Also ingest `.jsonl` and SQLite files no provider claims, with the
-        /// generic reference adapters. Without it they are skipped and counted.
+        /// generic reference adapters. Without it they are skipped and counted
         #[arg(long)]
         include_unrecognized: bool,
     },
-    /// Continuously ingest the roots this vault tracks (foreground; **not** a
-    /// daemon). Ctrl-C stops it. Each pass reads only data the cursors have
-    /// not consumed. A pass that finds the vault busy is skipped.
+    /// Run `sync` every few seconds in the foreground until Ctrl-C
+    ///
+    /// Not a daemon. Each pass reads only data the cursors have not consumed,
+    /// and a pass that finds the vault busy is skipped.
     Watch {
-        /// Explicit roots; when omitted, the roots this vault already tracks.
-        #[arg(long = "root")]
+        /// Watch these roots instead of the tracked ones, and track them;
+        /// each must exist. Repeatable
+        #[arg(long = "root", value_name = "DIR")]
         roots: Vec<PathBuf>,
-        #[arg(long)]
+        /// Read the roots with this provider's adapter only. Repeatable
+        #[arg(long, value_name = "ID")]
         provider: Vec<String>,
-        /// Seconds between incremental passes.
-        #[arg(long, default_value_t = 5)]
+        /// Seconds between passes
+        #[arg(long, value_name = "N", default_value_t = 5)]
         interval_secs: u64,
-        /// Run one pass and exit (useful for scripts and tests).
+        /// Run one pass and exit with its code
         #[arg(long)]
         once: bool,
-        #[arg(long, default_value_t = 64)]
+        /// Records per committed batch
+        #[arg(long, value_name = "N", default_value_t = 64)]
         batch_size: usize,
         /// Also ingest `.jsonl` and SQLite files no provider claims, with the
-        /// generic reference adapters. Without it they are skipped and counted.
+        /// generic reference adapters. Without it they are skipped and counted
         #[arg(long)]
         include_unrecognized: bool,
     },
-    /// Preview harness roots on this machine. `--commit` ingests them and
-    /// writes enrollment policy, then installs a user scheduler unit unless
-    /// `--no-supervisor` is set or the host is Windows.
+    /// Preview the agent session directories on this machine; --commit enrolls them
+    ///
+    /// `--commit` writes the enrollment policy, ingests the roots, then
+    /// installs a per-user scheduled job (launchd or systemd) that runs
+    /// `sync --enrolled`, unless `--no-supervisor` is set or the host is
+    /// Windows.
     Enroll {
-        /// Ingest resolved roots and write `enrollment.json`. Without this, preview only.
+        /// Ingest resolved roots and write `enrollment.json`. Without this, preview only
         #[arg(long)]
         commit: bool,
-        /// Preview only. Wins over `--commit`.
+        /// Preview only. Wins over `--commit`
         #[arg(long)]
         dry_run: bool,
-        /// Also resolve the four harness-relay bot stores. Default is desktop roots only.
+        /// Also resolve the harness-relay bot stores. Default is desktop roots only
         #[arg(long)]
         include_bots: bool,
-        /// Provider to enroll. Repeatable. `claude` is stored as `claude-code`.
-        #[arg(long = "provider")]
+        /// Provider to enroll. Repeatable. `claude` is stored as `claude-code`
+        #[arg(long = "provider", value_name = "ID")]
         providers: Vec<String>,
         /// Extra root to enroll. Repeatable. Refused when missing, or when it
-        /// is the home directory or the filesystem root.
-        #[arg(long = "root")]
+        /// is the home directory or the filesystem root
+        #[arg(long = "root", value_name = "DIR")]
         roots: Vec<PathBuf>,
-        /// Resolved path to leave out of the enrolled set. Repeatable.
-        #[arg(long = "exclude-root")]
+        /// Resolved path to leave out of the enrolled set. Repeatable
+        #[arg(long = "exclude-root", value_name = "DIR")]
         exclude_roots: Vec<PathBuf>,
-        /// Supervisor interval in seconds. Default 60. Minimum 15.
-        /// This is the launchd or systemd period. It is not per provider.
-        #[arg(long, default_value_t = 60)]
+        /// The scheduled job's period in seconds. Minimum 15
+        #[arg(long, value_name = "N", default_value_t = 60)]
         interval_secs: u64,
-        /// Extra interval for one provider, as `provider=seconds`. Repeatable.
+        /// Longer interval for one provider, as `provider=seconds`. Repeatable.
         /// Minimum 15. `sync --enrolled` skips that provider until the interval
-        /// has elapsed. The unit still fires at `--interval-secs`.
-        #[arg(long = "provider-interval")]
+        /// has elapsed; the job still runs every --interval-secs
+        #[arg(long = "provider-interval", value_name = "ID=N")]
         provider_intervals: Vec<String>,
-        /// Do not install a supervisor.
+        /// Do not install the scheduled job. The policy is still written
         #[arg(long)]
         no_supervisor: bool,
     },
-    /// Print enrollment policy and the roots it resolves to now.
+    /// Print the enrollment policy and the roots it resolves to now
     Enrollment,
-    /// Delete enrollment policy and a recorded supervisor unit.
-    /// Does not delete vault evidence.
+    /// Remove the enrollment policy and its scheduled job; the vault is kept
     Unenroll,
-    /// Verify raw/canonical integrity (read-only; exit 0 clean, 2 warnings, 3 integrity fail)
+    /// Check raw and canonical integrity (exit 0 clean, 2 warnings, 3 failure)
     Verify {
         /// Run SQLite's full integrity_check and scan every row. By default a
-        /// large vault gets quick_check and scans capped at 250k rows.
+        /// large vault gets quick_check and scans capped at 250k rows
         #[arg(long)]
         full: bool,
     },
-    /// Doctor: health + adapter matrix
+    /// Show whether the vault opens, a verify summary and the adapter list
     Doctor,
-    /// Run adapter conformance suite
+    /// Run every adapter against its embedded synthetic fixtures
     Conformance,
     /// List adapter capability manifests
     Adapters,
-    /// Rebuild derived projections (turns, FTS, lineage helpers)
+    /// Rebuild derived projections (turns, search index, usage, lineage helpers)
     Rebuild {
+        /// Print what would be rebuilt; change nothing
         #[arg(long)]
         dry_run: bool,
     },
-    /// Full-text search over redacted documents
+    /// Full-text search over the redacted search index
     Search {
+        /// The search terms. Each is matched as a phrase; `word*` is a prefix
         query: String,
-        #[arg(long, default_value_t = 20)]
+        /// Most hits to print
+        #[arg(long, value_name = "N", default_value_t = 20)]
         limit: usize,
     },
-    /// List sessions
+    /// List sessions, newest first, with their source ids and paths
     Sessions {
-        #[arg(long, default_value_t = 50)]
+        /// Most sessions to print
+        #[arg(long, value_name = "N", default_value_t = 50)]
         limit: usize,
     },
-    /// Show one session
-    Session { id: String },
-    /// Show lineage graph for a session
-    Lineage { session_id: String },
-    /// List repositories
+    /// Show one session as JSON
+    Session {
+        /// A vault session id (`sess_…`) or a native session id
+        id: String,
+    },
+    /// Show a session's events, branches, correlations and tools
+    Lineage {
+        /// A vault session id (`sess_…`) or a native session id
+        session_id: String,
+    },
+    /// List repositories the sessions worked in
     Repositories {
-        #[arg(long, default_value_t = 50)]
+        /// Most rows to print
+        #[arg(long, value_name = "N", default_value_t = 50)]
         limit: usize,
     },
-    /// List file effects
+    /// List file effects: the files the sessions read or changed
     Files {
-        #[arg(long, default_value_t = 50)]
+        /// Most rows to print
+        #[arg(long, value_name = "N", default_value_t = 50)]
         limit: usize,
     },
-    /// Usage / cost summary
+    /// Show token and estimated cost totals, per session and model
     Usage,
-    /// Emit a bounded, deterministic Context Pack for cross-harness handoff
+    /// Build a bounded, deterministic Context Pack for a cross-harness handoff
+    ///
+    /// Needs at least one of --session, --native-session or --logical-session.
     #[command(group(
         clap::ArgGroup::new("selector")
             .required(true)
@@ -288,22 +327,25 @@ enum Command {
             .args(["sessions", "native_sessions", "logical_session"])
     ))]
     ContextPack {
-        /// Vault session id or native session id (repeatable)
-        #[arg(long = "session")]
+        /// Vault session id or native session id. Repeatable
+        #[arg(long = "session", value_name = "ID")]
         sessions: Vec<String>,
-        /// Origin session as `provider:native_session_id` (repeatable)
-        #[arg(long = "native-session")]
+        /// Origin session as `provider:native_session_id`; `provider:latest`
+        /// is that provider's newest session. Repeatable
+        #[arg(long = "native-session", value_name = "PROVIDER:ID")]
         native_sessions: Vec<String>,
-        /// Resolve every session tagged with this logical session id
-        #[arg(long)]
+        /// Every session tagged with this logical session id
+        #[arg(long, value_name = "ID")]
         logical_session: Option<String>,
         /// Soft token budget; every drop is recorded in the pack
-        #[arg(long, default_value_t = 12000)]
+        #[arg(long, value_name = "N", default_value_t = 12000)]
         budget_tokens: usize,
-        /// Hard serialized-size cap in bytes
-        #[arg(long, default_value_t = 262144)]
+        /// Hard cap on the serialized size, in bytes
+        #[arg(long, value_name = "N", default_value_t = 262144)]
         max_pack_bytes: usize,
-        #[arg(long, value_enum, default_value = "default")]
+        /// `default` masks known credential formats, `strict` also masks
+        /// random-looking tokens, `none` masks nothing
+        #[arg(long, value_enum, value_name = "POLICY", default_value = "default")]
         redaction: RedactionArg,
         /// Include tool output as untrusted turns (default: excluded)
         #[arg(long, default_value_t = false)]
@@ -315,89 +357,104 @@ enum Command {
         /// Leave out `working_state`; its bytes go to turns
         #[arg(long, overrides_with = "include_file_effects")]
         no_file_effects: bool,
+        /// `json`, or `markdown` for reading (not a wire format)
         #[arg(long, value_enum, default_value = "json")]
         format: PackFormatArg,
-        /// Write to a file instead of stdout
-        #[arg(long)]
+        /// Write the pack to this file (mode 0600) instead of stdout
+        #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
         /// Ingest the origin providers' default stores, plus roots this vault
         /// already tracks, before building the pack. With `--refresh-root`,
         /// only those roots are read. A refresh that fails or finds the vault
-        /// busy is a warning: the pack is built from data already ingested.
+        /// busy is a warning: the pack is built from data already ingested
         #[arg(long, default_value_t = false)]
         refresh: bool,
-        /// Root(s) to refresh from; repeatable. Only used with `--refresh`.
-        #[arg(long = "refresh-root")]
+        /// Root to refresh from instead; repeatable. Only used with `--refresh`
+        #[arg(long = "refresh-root", value_name = "DIR")]
         refresh_roots: Vec<PathBuf>,
     },
-    /// Export evidence bundle
+    /// Export sessions, events, correlations and turns as JSON files
     Export {
-        #[arg(long)]
+        /// Directory to write the export to
+        #[arg(long, value_name = "DIR")]
         out: PathBuf,
+        /// Also export raw payloads; with --ndjson-events, unredacted event payloads
         #[arg(long)]
         include_raw: bool,
+        /// Write `events.ndjson` (one redacted event per line) instead of the bundle
         #[arg(long)]
         ndjson_events: bool,
     },
-    /// Backup vault database and blobs. The encryption key is not copied
-    /// unless --include-key is given; back it up separately.
+    /// Back up the vault database and blobs
+    ///
+    /// The encryption key is not copied unless --include-key is given; back
+    /// it up separately.
     Backup {
-        #[arg(long)]
+        /// Directory to write the backup to
+        #[arg(long, value_name = "DIR")]
         out: PathBuf,
         /// Copy the encryption key into the backup (keys-<id>/master.key)
         #[arg(long)]
         include_key: bool,
     },
-    /// Restore a backup into a vault directory. An existing directory is moved
-    /// aside and kept, never deleted. `--vault` is not opened; only its
-    /// encryption key, if any, is read.
+    /// Restore a backup into a vault directory, keeping any vault it replaces
+    ///
+    /// The backup is staged, verified and re-projected before it is adopted.
+    /// An existing directory is moved aside and kept, never deleted. `--vault`
+    /// is not opened; only its encryption key, if any, is read.
     Restore {
         /// The `vault-backup-<id>.sqlite3` file written by `backup`
-        #[arg(long)]
+        #[arg(long, value_name = "FILE")]
         from: PathBuf,
         /// The vault directory to create or replace
-        #[arg(long)]
+        #[arg(long, value_name = "DIR")]
         to: PathBuf,
     },
-    /// Garbage-collect unreferenced blobs
+    /// Remove blob files no record references
     Gc {
+        /// Report what would be removed; remove nothing
         #[arg(long)]
         dry_run: bool,
     },
-    /// Retention policy for old quarantine rows
+    /// Mark old quarantined records excluded (their payloads are kept)
     Retention {
-        #[arg(long, default_value_t = 90)]
+        /// Age cutoff in days
+        #[arg(long, value_name = "N", default_value_t = 90)]
         older_than_days: u64,
+        /// Count what would change; change nothing
         #[arg(long)]
         dry_run: bool,
     },
-    /// Print shell completions
+    /// Print a shell completion script
     Completions {
+        /// The shell to complete for
         #[arg(value_enum)]
         shell: ShellKind,
     },
-    /// Generate a redacted support bundle (no raw payloads)
+    /// Write a redacted support bundle (no raw payloads)
     SupportBundle {
-        #[arg(long)]
+        /// Directory to write the bundle to
+        #[arg(long, value_name = "DIR")]
         out: PathBuf,
     },
-    /// Enable at-rest encryption of oversized records, or inspect / migrate it.
+    /// Enable at-rest encryption of oversized records, or inspect or move its key
+    ///
     /// Without --key-file or --keychain the key is kept in keys/master.key
     /// inside the vault. On a vault that is already encrypted, --key-file or
     /// --keychain moves the existing key there.
     EncryptKey {
         /// Keep the key in this file: an absolute path outside the vault.
-        /// An existing key file is adopted; otherwise a new key is written (0600).
-        #[arg(long, conflicts_with_all = ["keychain", "status", "reencrypt"])]
+        /// An existing key file is adopted; otherwise a new key is written (0600)
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["keychain", "status", "reencrypt"])]
         key_file: Option<PathBuf>,
         /// Keep the key in the macOS login keychain (read with /usr/bin/security)
         #[arg(long, conflicts_with_all = ["status", "reencrypt"])]
         keychain: bool,
         /// Keychain service name for --keychain
-        #[arg(long, requires = "keychain", default_value = tv_store::keys::DEFAULT_KEYCHAIN_SERVICE)]
+        #[arg(long, value_name = "NAME", requires = "keychain", default_value = tv_store::keys::DEFAULT_KEYCHAIN_SERVICE)]
         keychain_service: String,
         /// Keychain account name for --keychain (default: the vault path)
-        #[arg(long, requires = "keychain")]
+        #[arg(long, value_name = "NAME", requires = "keychain")]
         keychain_account: Option<String>,
         /// Show encryption state, key source, and leftover plaintext; changes nothing
         #[arg(long, conflicts_with = "reencrypt")]
@@ -409,24 +466,34 @@ enum Command {
         #[arg(long, requires = "reencrypt")]
         dry_run: bool,
     },
-    /// Delete by provenance (tombstone; native sources untouched)
+    /// Delete evidence by provenance; the agents' own files are never touched
+    ///
+    /// The record is redacted and tombstoned, and everything derived from it
+    /// is removed. Give exactly one of --raw-record-id or --source-id.
+    #[command(group(
+        clap::ArgGroup::new("target")
+            .required(true)
+            .args(["raw_record_id", "source_id"])
+    ))]
     Delete {
-        /// Raw record id (mutually exclusive with --source-id)
-        #[arg(long)]
+        /// Raw record to delete (`lineage --json` lists each event's)
+        #[arg(long, value_name = "ID")]
         raw_record_id: Option<String>,
-        /// Delete all raw records for a source object id
-        #[arg(long)]
+        /// Delete every raw record of this source (the `source_id` that
+        /// `sessions` prints)
+        #[arg(long, value_name = "ID")]
         source_id: Option<String>,
         /// Tombstone expiry in days. Omit for a tombstone that stays until
-        /// `ingest --force-rescan` re-reads the record and removes it.
-        #[arg(long)]
+        /// `ingest --force-rescan` re-reads the record and removes it
+        #[arg(long, value_name = "N")]
         expires_in_days: Option<u64>,
+        /// Print the plan; change nothing
         #[arg(long)]
         dry_run: bool,
     },
-    /// List tombstones (includes active/expired)
+    /// List tombstones, active and expired
     Tombstones {
-        /// Remove expired tombstones
+        /// Remove expired tombstones first
         #[arg(long)]
         purge_expired: bool,
     },
@@ -937,7 +1004,8 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Command::Config { set, value, get } => {
             if let Some(k) = set {
-                let val = value.context("--value required with --set")?;
+                // clap requires --value with --set.
+                let val = value.context("--set needs --value")?;
                 let v = open_or_init(&root, lock_timeout)?;
                 v.set_config(&k, &val)?;
                 print_out(
@@ -1863,8 +1931,9 @@ fn run(cli: Cli) -> Result<i32> {
             } else {
                 open_writer(&root, lock_timeout)?
             };
+            // clap's `target` group makes exactly one of the two present.
             let plan = match (raw_record_id.as_deref(), source_id.as_deref()) {
-                (Some(rid), None) => v
+                (Some(rid), _) => v
                     .delete_by_provenance_with_opts(rid, dry_run, expires_in_days)
                     .map_err(|err| match err {
                         StoreError::NotFound(_) => anyhow::anyhow!(
@@ -1882,14 +1951,10 @@ fn run(cli: Cli) -> Result<i32> {
                         ),
                         other => other.into(),
                     })?,
-                (Some(_), Some(_)) => {
-                    bail!("pass either --raw-record-id or --source-id, not both")
-                }
-                (None, None) => bail!("require --raw-record-id or --source-id"),
+                (None, None) => bail!("give --raw-record-id or --source-id"),
             };
-            print_out(json, ndjson, &plan, || {
-                println!("{}", serde_json::to_string_pretty(&plan).unwrap());
-            })?;
+            let pretty = serde_json::to_string_pretty(&plan)?;
+            print_out(json, ndjson, &plan, || println!("{pretty}"))?;
             // Blob removal still pending or failed is a warning: the
             // database rows are redacted, and `deletion_state` says which.
             let state = plan
@@ -1951,7 +2016,28 @@ fn run(cli: Cli) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::native_session_parts;
+    use super::{native_session_parts, Cli};
+    use clap::CommandFactory;
+
+    /// `--help` says what every subcommand, option and positional does.
+    #[test]
+    fn every_command_and_argument_has_help() {
+        let mut cli = Cli::command();
+        cli.build();
+        let mut missing = Vec::new();
+        for cmd in cli.get_subcommands().filter(|c| c.get_name() != "help") {
+            if cmd.get_about().is_none() {
+                missing.push(cmd.get_name().to_string());
+            }
+            for arg in cmd.get_arguments() {
+                if arg.get_help().is_none() && !matches!(arg.get_id().as_str(), "help" | "version")
+                {
+                    missing.push(format!("{} {}", cmd.get_name(), arg.get_id()));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "no help text: {missing:?}");
+    }
 
     #[test]
     fn native_session_selectors_use_the_canonical_provider() {
