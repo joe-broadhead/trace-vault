@@ -667,24 +667,8 @@ impl Vault {
         inline_threshold: usize,
         force_rescan: bool,
     ) -> Result<IngestStats, StoreError> {
-        // Test-only fault injection (never set in production packaging).
-        if std::env::var("TRACE_VAULT_INJECT_COMMIT_FAIL")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-        {
-            return Err(StoreError::Invalid(
-                "injected commit failure (TRACE_VAULT_INJECT_COMMIT_FAIL)".into(),
-            ));
-        }
-        if let Ok(n) = std::env::var("TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER") {
-            if let Ok(threshold) = n.parse::<u32>() {
-                if batch_index >= threshold {
-                    return Err(StoreError::Invalid(format!(
-                        "injected commit failure after batch {threshold} (TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER)"
-                    )));
-                }
-            }
-        }
+        #[cfg(feature = "fault-inject")]
+        injected_commit_failure(batch_index)?;
         let tx = self.conn.unchecked_transaction()?;
         let mut stats = IngestStats::default();
         // Raw ids quarantined specifically as JSONL mid-file rewrites (audit re-P0-4 /
@@ -1365,6 +1349,31 @@ impl Vault {
         let expires = prov.get("expires_at").and_then(|x| x.as_str());
         Ok(crate::security::tombstone_not_expired(expires))
     }
+}
+
+/// Test-only commit failures, compiled in only with the `fault-inject`
+/// feature. `TRACE_VAULT_INJECT_COMMIT_FAIL=1` fails every batch;
+/// `TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER=N` fails batch N and later.
+#[cfg(feature = "fault-inject")]
+fn injected_commit_failure(batch_index: u32) -> Result<(), StoreError> {
+    if std::env::var("TRACE_VAULT_INJECT_COMMIT_FAIL")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return Err(StoreError::Invalid(
+            "injected commit failure (TRACE_VAULT_INJECT_COMMIT_FAIL)".into(),
+        ));
+    }
+    if let Ok(n) = std::env::var("TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER") {
+        if let Ok(threshold) = n.parse::<u32>() {
+            if batch_index >= threshold {
+                return Err(StoreError::Invalid(format!(
+                    "injected commit failure after batch {threshold} (TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER)"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn source_kind_str(k: &tv_domain::source::SourceKind) -> &'static str {
