@@ -343,10 +343,13 @@ enum Command {
         include_key: bool,
     },
     /// Restore a backup into a vault directory. An existing directory is moved
-    /// aside and kept, never deleted.
+    /// aside and kept, never deleted. `--vault` is not opened; only its
+    /// encryption key, if any, is read.
     Restore {
+        /// The `vault-backup-<id>.sqlite3` file written by `backup`
         #[arg(long)]
         from: PathBuf,
+        /// The vault directory to create or replace
         #[arg(long)]
         to: PathBuf,
     },
@@ -1618,13 +1621,12 @@ fn run(cli: Cli) -> Result<i32> {
             if !from.exists() {
                 bail!("backup not found: {}", from.display());
             }
-            let helper = if root.exists() {
-                open_writer(&root, lock_timeout)?
-            } else {
-                Vault::init_with_lock_timeout(&root, lock_timeout)?
-            };
-            // Adapter reproject compare against sealed raw before adopt (audit re-P0-3).
-            let rep = helper.restore_from_with_reproject(&from, &to, |staged| {
+            // `--vault` is neither opened nor locked: restore works on a staged
+            // copy and the destination only. Its `keys/master.key`, if any, is
+            // one of the places an in-vault key is looked for. Each staged raw
+            // record is re-parsed by its adapter and must reproduce the
+            // canonical rows before the copy is adopted.
+            let rep = Vault::restore(&from, &to, Some(&root), |staged| {
                 let rep = tv_ingest::reproject_compare(staged)
                     .map_err(tv_store::vault::StoreError::Invalid)?;
                 if !rep.ok {

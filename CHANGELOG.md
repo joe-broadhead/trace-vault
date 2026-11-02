@@ -134,8 +134,9 @@ scripts, packagers or library users may rely on; see [Upgrading](#upgrading).
   New encrypted blobs use the `TV02` format, which names its key; `TV01` is
   still read.
 - **BREAKING:** `restore` keeps an existing destination, moving it aside to
-  `<name>.pre-restore-<id>`, refuses a destination that is or overlaps the
-  vault running it, and exits 75 when the destination is busy.
+  `<name>.pre-restore-<id>`, and exits 75 when the destination is busy. It no
+  longer opens, creates or waits for the vault named by `--vault`; it only
+  reads that vault's key file when looking for an in-vault key.
   `restore --json` prints the full report. Backup manifests are schema 3.
 - **BREAKING:** `retention`'s report field `raw_tombstoned` is now
   `raw_excluded`.

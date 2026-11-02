@@ -172,21 +172,47 @@ impl Vault {
         })
     }
 
-    /// Restore into `dest_root` via a staging directory: verify (full
-    /// integrity), rebuild, run `canonical_reproject`, then adopt atomically.
+    /// [`Vault::restore`] run from this open vault: its `keys/master.key` is
+    /// one of the key candidates.
     ///
-    /// - A failed check discards the staging tree; `dest_root` is untouched.
-    /// - An existing `dest_root` is moved aside and kept, never deleted; the
-    ///   report names it. Its `keys/` stays in it.
-    /// - A vault encrypted with an in-vault key gets that key copied in from
-    ///   the backup (`--include-key`), the replaced tree, or this vault,
-    ///   whichever matches the restored vault's pinned fingerprint.
-    /// - Restoring onto this vault's own root (or a parent or child of it) is
-    ///   refused.
+    /// Restoring onto this vault's own root (or a parent or child of it) is
+    /// refused, because the adopt step would rename its open database away.
     pub fn restore_from_with_reproject<F>(
         &self,
         backup_sqlite: &Path,
         dest_root: &Path,
+        canonical_reproject: F,
+    ) -> Result<RestoreReport, StoreError>
+    where
+        F: FnMut(&Vault) -> Result<(), StoreError>,
+    {
+        refuse_overlap(&self.root, dest_root)?;
+        Self::restore(
+            backup_sqlite,
+            dest_root,
+            Some(&self.root),
+            canonical_reproject,
+        )
+    }
+
+    /// Restore into `dest_root` via a staging directory: verify (full
+    /// integrity), rebuild, run `canonical_reproject`, then adopt atomically.
+    /// No vault other than the staged copy and an existing destination is
+    /// opened or locked.
+    ///
+    /// - A failed check discards the staging tree; `dest_root` is untouched.
+    /// - An existing `dest_root` is moved aside and kept, never deleted; the
+    ///   report names it. Its `keys/` stays in it. A writer holding its
+    ///   `vault.lock` makes the restore [`StoreError::Busy`] before anything
+    ///   moves.
+    /// - A vault encrypted with an in-vault key gets that key copied in from
+    ///   the backup (`--include-key`), the replaced tree, or
+    ///   `key_search_root`'s `keys/master.key` (only read), whichever matches
+    ///   the restored vault's pinned fingerprint.
+    pub fn restore<F>(
+        backup_sqlite: &Path,
+        dest_root: &Path,
+        key_search_root: Option<&Path>,
         mut canonical_reproject: F,
     ) -> Result<RestoreReport, StoreError>
     where
@@ -195,7 +221,6 @@ impl Vault {
         if !backup_sqlite.exists() {
             return Err(StoreError::NotFound(backup_sqlite.display().to_string()));
         }
-        refuse_overlap(&self.root, dest_root)?;
         let parent = dest_root
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -210,7 +235,8 @@ impl Vault {
             .map(str::to_string);
         let bak_parent = backup_sqlite.parent().map(Path::to_path_buf);
 
-        // Verify backup manifest checksum when present (audit re-P0-15).
+        // A backup whose database no longer matches its manifest was damaged
+        // after it was written; refuse it before staging anything.
         if let (Some(id), Some(bp)) = (&backup_id, &bak_parent) {
             let man = bp.join(format!("vault-backup-{id}.manifest.json"));
             if let Ok(text) = fs::read_to_string(&man) {
@@ -242,12 +268,19 @@ impl Vault {
                 }
             }
             let staged = Vault::open(&staging)?;
-            let key_copied_from =
-                self.carry_vault_key(&staged, dest_root, &backup_id, &bak_parent)?;
+            let key_copied_from = Self::carry_vault_key(
+                &staged,
+                dest_root,
+                key_search_root,
+                &backup_id,
+                &bak_parent,
+            )?;
             staged.keys.clear();
 
-            // Full-integrity verify + reproject gate before adopt
-            // (audit re-P0-2 / re-P0-5 / re-P0-16).
+            // Nothing is adopted until the staged copy passes a full-integrity
+            // verify. A provisional source manifest marks an observation that
+            // was still in progress when the backup was taken, so the copy is
+            // not a complete record of that source.
             let full = VerifyOptions {
                 full_integrity: true,
             };
@@ -259,8 +292,9 @@ impl Vault {
                     rep.ok, rep.sqlite_hwm_issues, rep.raw_hash_mismatches, provisional, rep.notes
                 )));
             }
-            // Rebuild derived projections, then adapter-level canonical reproject compare
-            // against sealed raw (audit re-P0-3).
+            // Rebuild the derived projections, then have the adapters re-parse
+            // the raw records and compare with the canonical rows: a backup
+            // whose canonical layer drifted from its raw evidence is refused.
             staged.rebuild_derived().map_err(|e| {
                 StoreError::Invalid(format!("restore staging rebuild_derived failed: {e}"))
             })?;
@@ -340,12 +374,12 @@ impl Vault {
 
     /// Give a staged vault its in-vault key when it was encrypted with one.
     /// Candidates, in order: the backup's `keys-<id>/`, the destination being
-    /// replaced, and this vault. Only a key matching the staged vault's
+    /// replaced, and `key_search_root`. Only a key matching the staged vault's
     /// pinned fingerprint is copied.
     fn carry_vault_key(
-        &self,
         staged: &Vault,
         dest_root: &Path,
+        key_search_root: Option<&Path>,
         backup_id: &Option<String>,
         bak_parent: &Option<PathBuf>,
     ) -> Result<Option<String>, StoreError> {
@@ -367,7 +401,9 @@ impl Vault {
             ));
         }
         candidates.push(("replaced vault".into(), keys::vault_key_path(dest_root)));
-        candidates.push(("helper vault".into(), keys::vault_key_path(&self.root)));
+        if let Some(root) = key_search_root {
+            candidates.push(("vault".into(), keys::vault_key_path(root)));
+        }
         let pinned = meta.get("key_fingerprint");
         for (label, path) in candidates {
             let Ok(bytes) = fs::read(&path) else {
@@ -385,10 +421,13 @@ impl Vault {
         if std::env::var_os(keys::KEY_FILE_ENV).is_some() {
             return Ok(None);
         }
+        let searched = match key_search_root {
+            Some(root) => format!("the backup, the destination, or {}", root.display()),
+            None => "the backup or the destination".into(),
+        };
         Err(StoreError::Invalid(format!(
-            "the backup is encrypted with an in-vault key (fingerprint {}) and no matching key was found in the backup, the destination, or {}. Restore keys/master.key from your key backup into the destination, or set {}.",
+            "the backup is encrypted with an in-vault key (fingerprint {}) and no matching key was found in {searched}. Restore keys/master.key from your key backup into the destination, or set {}.",
             pinned.map(|p| keys::short_fingerprint(p)).unwrap_or("unpinned"),
-            self.root.display(),
             keys::KEY_FILE_ENV
         )))
     }
@@ -666,7 +705,7 @@ fn refuse_overlap(helper_root: &Path, dest_root: &Path) -> Result<(), StoreError
     let dest = resolve_lexically(dest_root);
     if helper.starts_with(&dest) || dest.starts_with(&helper) {
         return Err(StoreError::Invalid(format!(
-            "refusing to restore to {}: it overlaps the vault running the restore ({}). Run restore with --vault pointing at another directory, or restore to a new path.",
+            "refusing to restore to {}: it overlaps the vault running the restore ({}), whose open database it would move. Restore to a path outside that vault.",
             dest_root.display(),
             helper_root.display()
         )));

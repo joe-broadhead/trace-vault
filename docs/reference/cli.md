@@ -48,8 +48,8 @@ upgrades the schema once; that one open is a write and waits for the lock.
 
 Read commands need an existing vault. `init`, `ingest`, `sync --root`,
 `watch --root`, `enroll --commit`, `context-pack --refresh`, `config --set`,
-the enabling form of `encrypt-key`, and `restore` (for its `--vault`) create
-one when it does not exist.
+and the enabling form of `encrypt-key` create one when it does not exist.
+`restore` creates only its `--to`.
 
 ---
 
@@ -521,10 +521,10 @@ trace-vault [--vault <DIR>] restore --from <FILE> --to <DIR>
 | `--from <FILE>` | required | The `vault-backup-<id>.sqlite3` file. Its `blobs-<id>/` (and `keys-<id>/`) must sit beside it. |
 | `--to <DIR>` | required | The vault directory to create or replace. |
 
-`restore` runs from the vault named by `--vault`, which it opens for writing
-(and creates when it does not exist). It refuses a `--to` that is that vault,
-contains it, or is inside it, and exits 75 when another process holds the lock
-of an existing `--to`.
+`restore` does not open the vault named by `--vault`: it neither creates it nor
+waits for a sync writing to it. It only reads that vault's `keys/master.key`, as
+one of the places an in-vault key is looked for. It exits 75 when another
+process holds the lock of an existing `--to`; nothing is moved.
 
 ### `export`
 

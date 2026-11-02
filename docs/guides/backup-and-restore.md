@@ -40,9 +40,10 @@ trace-vault restore \
 trace-vault --vault ~/.trace-vault-restored verify
 ```
 
-`restore` runs from the vault named by `--vault` (the default
-`~/.trace-vault`). It opens that vault for writing, so it waits for a running
-`sync`, and creates it if it does not exist. The restored vault goes to `--to`.
+The restored vault goes to `--to`. `restore` does not open the vault named by
+`--vault` (the default `~/.trace-vault`), so it neither creates it nor waits
+for a `sync` writing to it; it only looks there for an encryption key (see
+below).
 
 What `restore` does:
 
@@ -55,10 +56,10 @@ What `restore` does:
    verifies.
 4. Moves the staged vault into place.
 
-It refuses a `--to` that is the vault running the restore, contains it, or is
-inside it: use a different `--vault`, or restore to a new path and swap the
-directories yourself. It exits 75 when another process (a running `sync`, an
-enrolled job) holds the lock of an existing `--to`; nothing is moved.
+`--to` can be the vault you normally use, e.g. `~/.trace-vault`. `restore`
+exits 75 when another process (a running `sync`, an enrolled job) holds the
+lock of an existing `--to`; nothing is moved. Stop it first (`unenroll`, or
+stop `watch`).
 
 ### Encrypted vaults
 
@@ -66,7 +67,7 @@ enrolled job) holds the lock of an existing `--to`; nothing is moved.
   Nothing is copied.
 - Key inside the vault: `restore` copies the key whose fingerprint matches the
   backup, from `keys-<id>/` beside the backup, the vault being replaced, or the
-  vault running the restore. If none matches it stops and says so. Put the key
+  vault named by `--vault`. If none matches it stops and says so. Put the key
   back as `<dest>/keys/master.key`, or point `TRACE_VAULT_KEY_FILE` at it, and
   run the restore again.
 
