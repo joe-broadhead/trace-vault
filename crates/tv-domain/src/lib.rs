@@ -27,6 +27,6 @@ pub const CONTRACT_VERSION: &str = "0.3.1";
 /// `docs/adr/0010-context-pack-contract.md`.
 pub const CONTEXT_PACK_VERSION: &str = "1";
 /// User-version applied by migrations (monotonic integer).
-pub const SCHEMA_USER_VERSION: i32 = 5;
+pub const SCHEMA_USER_VERSION: i32 = 6;
 /// Parser/SDK interface version adapters declare against.
 pub const ADAPTER_API_VERSION: &str = "0.1.0";

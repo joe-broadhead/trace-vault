@@ -9,6 +9,7 @@ pub mod ops;
 pub mod query;
 pub mod schema;
 pub mod security;
+pub mod sqlite_rows;
 pub mod vault;
 pub mod verify;
 

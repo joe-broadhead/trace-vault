@@ -1,4 +1,4 @@
-//! SQL migrations for the trace-vault schema, `MIGRATION_V1` through `MIGRATION_V5`.
+//! SQL migrations for the trace-vault schema, `MIGRATION_V1` through `MIGRATION_V6`.
 
 pub const MIGRATION_V1: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -397,4 +397,18 @@ CREATE INDEX IF NOT EXISTS idx_blob_outbox_state ON blob_delete_outbox(state);
 pub const MIGRATION_V5: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_events_session_occurred
   ON events(session_id, occurred_at);
+"#;
+
+/// v6: one change version per native SQLite row that ingest has read, so a
+/// pass re-reads only rows updated in place. Versions used to ride in the
+/// cursor fingerprint and were copied into every `ingest_batches` row.
+pub const MIGRATION_V6: &str = r#"
+CREATE TABLE IF NOT EXISTS source_row_versions (
+    source_id TEXT NOT NULL REFERENCES source_objects(id),
+    generation INTEGER NOT NULL,
+    table_name TEXT NOT NULL,
+    native_rowid INTEGER NOT NULL,
+    version BLOB NOT NULL,
+    PRIMARY KEY (source_id, generation, table_name, native_rowid)
+) WITHOUT ROWID;
 "#;
