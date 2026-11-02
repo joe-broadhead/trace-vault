@@ -261,6 +261,8 @@ pub struct ToolRef {
     pub summary: Option<String>,
 }
 
+/// Files, repositories and tools the pack's sessions touched: optional
+/// context, dropped first under the hard size cap.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkingState {
     #[serde(default)]
@@ -269,6 +271,8 @@ pub struct WorkingState {
     pub repositories: Vec<RepoRef>,
     #[serde(default)]
     pub tools: Vec<ToolRef>,
+    /// Reserved: always empty in `pack_version` 1. Kept so that a later
+    /// version can fill it without changing the shape consumers parse.
     #[serde(default)]
     pub open_todos: Vec<String>,
 }

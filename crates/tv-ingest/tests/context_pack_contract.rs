@@ -231,6 +231,20 @@ fn assert_contract(pack: &ContextPack, what: &str) {
         errs.join("\n")
     );
     assert!(ContextPack::verify_json(&raw), "{what}: integrity");
+    // The schema documents `open_todos` as reserved and always empty in v1.
+    let todos = &schema["$defs"]["working_state"]["properties"]["open_todos"];
+    assert!(
+        todos["description"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("Reserved")),
+        "{todos}"
+    );
+    assert!(
+        pack.working_state
+            .as_ref()
+            .is_none_or(|w| w.open_todos.is_empty()),
+        "{what}: open_todos is reserved"
+    );
     let compact = serde_json::to_vec(pack).unwrap().len();
     let canonical = tv_domain::encoding::canonical_json_bytes(&raw)
         .unwrap()
