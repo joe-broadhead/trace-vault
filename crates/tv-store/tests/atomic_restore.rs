@@ -449,7 +449,10 @@ fn restore_refuses_the_vault_running_it() {
         assert!(err.to_string().contains("overlaps the vault"), "{err}");
     }
     assert!(
-        Vault::open(&root).is_err(),
+        matches!(
+            Vault::open_with_lock_timeout(&root, std::time::Duration::ZERO),
+            Err(tv_store::vault::StoreError::Busy { .. })
+        ),
         "still locked by v: nothing moved"
     );
     drop(v);
