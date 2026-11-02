@@ -1,7 +1,7 @@
-//! Product durability / fault-boundary tests (M4).
-//! Named boundaries: batch atomicity, backup/restore, encryption write path,
-//! hostile inputs, lock contention simulation, mid-sequence interrupt
-//! (second process cannot take lock). Migrate fail-closed lives in
+//! Product durability / fault-boundary tests.
+//! Named boundaries: batch idempotence, deletion and tombstones,
+//! backup/restore, encryption write path, hostile inputs, sequential commits.
+//! Lock contention lives in `vault_lock.rs`; migrate fail-closed in
 //! `migrate.rs`.
 
 use std::fs;
@@ -537,15 +537,6 @@ fn support_bundle_has_no_raw_payload_field() {
         "support bundle must redact config secrets: {body}"
     );
     assert!(body.contains("[REDACTED]") || body.contains("redacted"));
-}
-
-/// Second open while first holds lock must fail (multi-process boundary).
-#[test]
-fn exclusive_lock_rejects_second_open() {
-    let dir = tempdir().unwrap();
-    let _v1 = Vault::init(dir.path()).unwrap();
-    let err = Vault::open(dir.path());
-    assert!(err.is_err(), "second open should fail while lock held");
 }
 
 /// After N successful commits, vault remains consistent (crash-boundary durable output).

@@ -785,7 +785,7 @@ fn run_enrolled_pass(
     if saw_vault && (any_inserted || never_derived) {
         let vault = match Vault::open(vault_dir) {
             Ok(vault) => vault,
-            Err(StoreError::Lock(_)) => {
+            Err(StoreError::Busy { .. }) => {
                 eprintln!("event=lock_busy");
                 log_pass(vault_dir, "lock_busy", "lock");
                 return Ok(PassStop::LockBusy { any_error });
@@ -794,7 +794,7 @@ fn run_enrolled_pass(
         };
         if let Err(err) = vault.rebuild_derived() {
             drop(vault);
-            if matches!(err, StoreError::Lock(_)) {
+            if matches!(err, StoreError::Busy { .. }) {
                 eprintln!("event=lock_busy");
                 log_pass(vault_dir, "lock_busy", "lock");
                 return Ok(PassStop::LockBusy { any_error });
@@ -815,7 +815,7 @@ fn open_for_ingest(vault_dir: &Path) -> OpenForIngest {
     };
     match opened {
         Ok(vault) => OpenForIngest::Ready(vault),
-        Err(StoreError::Lock(_)) => OpenForIngest::Locked,
+        Err(StoreError::Busy { .. }) => OpenForIngest::Locked,
         Err(err) => OpenForIngest::Failed(err.into()),
     }
 }
@@ -892,7 +892,7 @@ fn read_policy(vault_dir: &Path, with_status: bool) -> Result<PolicyRead> {
     }
     let vault = match Vault::open(vault_dir) {
         Ok(vault) => vault,
-        Err(StoreError::Lock(_)) => return Ok(PolicyRead::Locked),
+        Err(StoreError::Busy { .. }) => return Ok(PolicyRead::Locked),
         Err(err) => return Err(err.into()),
     };
     let known = vault.known_roots()?;
