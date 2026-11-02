@@ -300,8 +300,9 @@ impl Vault {
                 snippet: r.get(5)?,
             })
         })?;
+        // The query is operator text: keep it out of the error.
         rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| crate::vault::StoreError::Invalid(format!("search {query:?}: {e}")))
+            .map_err(|e| crate::vault::StoreError::Invalid(format!("search: {e}")))
     }
 
     pub fn list_repositories(&self, limit: usize) -> Result<Vec<Value>, crate::vault::StoreError> {

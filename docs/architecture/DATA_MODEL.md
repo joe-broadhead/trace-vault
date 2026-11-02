@@ -14,7 +14,7 @@
   - CLI: `trace-vault usage` → totals + per-session rollup.
 
 ### Verify vs incompleteness
-- **Hard fail (`ok=false`):** FK/integrity, raw/blob hash issues (inline payload is serde `inline` snake_case), dangling tool **references** (`tool_ref_orphans`), edge orphans, tombstone search leaks, FTS/docs drift, cursor≠last batch, **JSONL byte-range gaps/overlaps/cursor mismatch**, **SQLite HWM max vs cursor** (past/missing evidence, missing HWM key, missing **prefix** rowids).
+- **Hard fail (`ok=false`):** FK/integrity, raw/blob hash issues (inline payload is serde `inline` snake_case), dangling tool **references** (`tool_ref_orphans`), edge orphans, tombstone search leaks, FTS/docs drift (a search index built by an older derivation version is reported as `search_index_stale=true`, not a failure; `rebuild` refreshes it), cursor≠last batch, **JSONL byte-range gaps/overlaps/cursor mismatch**, **SQLite HWM max vs cursor** (past/missing evidence, missing HWM key, missing **prefix** rowids).
 - **Incompleteness (exit 2, `ok` may still be true):** open tool half-pairs; **sparse SQLite middle rowids** under HWM (provider deleted/skipped ids while autoincrement advanced — common on OpenCode).
 - **Incompleteness (note + CLI exit 2 only):** open tool call without result when session/event refs are valid (`tool_half_orphans`); a **handoff edge whose origin session is not ingested** (`handoff_origin_orphans`) — the seed and its target session are still valid evidence.
 - **Hard fail (`ok=false`), handoff:** a **handoff cycle** (A seeded B and B seeded A) — invalid lineage.
