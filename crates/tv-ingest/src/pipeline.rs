@@ -344,6 +344,13 @@ fn ingest_within(
             }
         };
         let loaded_generation = cursor.generation.max(1);
+        // `upsert_source` above wrote discovery's generation. Put the cursor's
+        // back now, so a source that is skipped or stops early below still
+        // matches its cursor in verify.
+        if src.generation != loaded_generation {
+            src.generation = loaded_generation;
+            let _ = vault.upsert_source(&src);
+        }
 
         // A JSONL source whose file identity is unchanged since a clean pass
         // has nothing new. Skip it before decoding or hashing anything, as the
@@ -355,8 +362,7 @@ fn ingest_within(
                 && !prev_file.is_empty()
                 && file_fingerprint(&src.path).is_ok_and(|fp| fp == prev_file);
             if settled {
-                // `upsert_source` above reset these from discovery defaults.
-                src.generation = cursor.generation.max(1);
+                // `upsert_source` above cleared the schema fingerprint.
                 let ctx = AdapterContext {
                     installation_id: report.installation.id.clone(),
                     source: src.clone(),
@@ -528,6 +534,11 @@ fn ingest_within(
                     && extract_tag(&prev_fp_full, "sq").as_deref() == Some("1")
             });
         if sqlite_settled_skip {
+            // `upsert_source` above cleared the schema fingerprint. The live
+            // store is read only through a snapshot, and this pass takes none,
+            // so it comes back from the newest record read from this source.
+            src.schema_fingerprint = committed_schema_fingerprint(vault, &src.id);
+            let _ = vault.upsert_source(&src);
             sources_processed += 1;
             continue;
         }
@@ -1100,6 +1111,21 @@ fn ingest_within(
     })
 }
 
+/// The schema fingerprint of the snapshot this source's newest record was
+/// read from.
+fn committed_schema_fingerprint(vault: &Vault, source_id: &str) -> Option<String> {
+    vault
+        .conn()
+        .query_row(
+            "SELECT schema_fingerprint FROM raw_records WHERE source_id=?1
+             ORDER BY rowid DESC LIMIT 1",
+            [source_id],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten()
+}
+
 fn open_snapshot(snap: &std::path::Path) -> Result<rusqlite::Connection, String> {
     let uri = tv_domain::encoding::sqlite_file_uri(snap);
     rusqlite::Connection::open_with_flags(
@@ -1630,6 +1656,99 @@ mod tests {
             .unwrap();
         assert_eq!(cursor_gen, 2);
         assert_eq!(source_gen, cursor_gen);
+        let report = vault.verify().unwrap();
+        assert_eq!(report.cursor_generation_mismatches, 0, "{report:?}");
+    }
+
+    /// The source row's generation and schema fingerprint, and its cursor's
+    /// generation.
+    fn source_state(vault: &Vault) -> (i64, i64, Option<String>) {
+        vault
+            .conn()
+            .query_row(
+                "SELECT c.generation, s.generation, s.schema_fingerprint FROM source_cursors c
+                 JOIN source_objects s ON s.id = c.source_id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    /// Replace the Hermes store at `db` with a new file (a new inode), which
+    /// starts generation 2 on the next pass.
+    fn replace_hermes_db(db: &std::path::Path, messages: usize) {
+        let other = tempfile::tempdir().unwrap();
+        let replacement = hermes_db(other.path(), messages);
+        std::fs::rename(&replacement, db).unwrap();
+    }
+
+    /// The SQLite settled skip keeps the generation and schema fingerprint the
+    /// settling pass wrote, so verify still reconciles the source with its
+    /// cursor after the store was replaced.
+    #[test]
+    fn sqlite_settled_skip_keeps_a_bumped_generation() {
+        let store = tempfile::tempdir().unwrap();
+        let db = hermes_db(store.path(), 2);
+        let vault_dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::init(vault_dir.path()).unwrap();
+        let cfg = IngestConfig {
+            roots: vec![store.path().to_path_buf()],
+            ..IngestConfig::default()
+        };
+        let first = ingest(&mut vault, &cfg).unwrap();
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        replace_hermes_db(&db, 3);
+        let replaced = ingest(&mut vault, &cfg).unwrap();
+        assert!(replaced.errors.is_empty(), "{:?}", replaced.errors);
+        let settled = source_state(&vault);
+        assert_eq!(
+            settled.0, 2,
+            "the replaced store did not start generation 2"
+        );
+        assert!(settled.2.is_some(), "{settled:?}");
+        assert!(cursor_fp(&vault).1.contains("#sq:1"));
+
+        reset_snapshot_calls();
+        let skipped = ingest(&mut vault, &cfg).unwrap();
+        assert!(skipped.errors.is_empty(), "{:?}", skipped.errors);
+        assert_eq!(skipped.sources_processed, 1);
+        assert_eq!(snapshot_calls(), 0, "the unchanged store was not skipped");
+        assert_eq!(source_state(&vault), settled);
+        let report = vault.verify().unwrap();
+        assert_eq!(report.cursor_generation_mismatches, 0, "{report:?}");
+        assert!(report.ok, "{report:?}");
+    }
+
+    /// A source that stops before it is read (here its fingerprint fails)
+    /// still keeps its cursor's generation.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_that_fails_early_keeps_its_generation() {
+        use std::os::unix::fs::PermissionsExt;
+        let store = tempfile::tempdir().unwrap();
+        let db = hermes_db(store.path(), 2);
+        let vault_dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::init(vault_dir.path()).unwrap();
+        let cfg = IngestConfig {
+            roots: vec![store.path().to_path_buf()],
+            ..IngestConfig::default()
+        };
+        ingest(&mut vault, &cfg).unwrap();
+        replace_hermes_db(&db, 3);
+        let replaced = ingest(&mut vault, &cfg).unwrap();
+        assert!(replaced.errors.is_empty(), "{:?}", replaced.errors);
+        assert_eq!(source_state(&vault).0, 2);
+
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&db).is_ok() {
+            // Running as root: permissions do not apply.
+            return;
+        }
+        let failed = ingest(&mut vault, &cfg).unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!failed.errors.is_empty(), "the unreadable store was read");
+        let (cursor_gen, source_gen, _) = source_state(&vault);
+        assert_eq!((cursor_gen, source_gen), (2, 2));
         let report = vault.verify().unwrap();
         assert_eq!(report.cursor_generation_mismatches, 0, "{report:?}");
     }
