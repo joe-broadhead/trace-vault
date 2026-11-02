@@ -17,13 +17,13 @@ It never touches your agents' own files.
 ## Delete
 
 ```sh
-trace-vault sessions --limit 20                          # find the session and its source file
+trace-vault sessions --limit 20                          # each session's source_id and source file
 trace-vault --json lineage <session-id>                  # each event's raw_record_id
 trace-vault delete --raw-record-id <id> --dry-run        # see what would go
 trace-vault delete --raw-record-id <id>
 
-trace-vault --json discover --root <dir>                 # each source file's id
 trace-vault delete --source-id <source-id> --dry-run     # every record of one source file
+trace-vault delete --source-id <source-id>
 ```
 
 `--dry-run` prints the plan: the events, tools, edges, occurrences and search

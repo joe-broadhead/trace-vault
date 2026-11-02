@@ -193,6 +193,31 @@ fn latest_with_no_ingested_session_exits_not_found() {
     assert!(out.stdout.is_empty(), "{}", render(&out));
 }
 
+/// `delete --source-id` takes an id that `sessions` and `session` print.
+#[test]
+fn sessions_name_the_source_id_that_delete_takes() {
+    let fx = Fixture::ingested();
+    let listed = json(&fx.run(&["--json", "sessions"]));
+    let source_id = listed[0]["source_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no source_id: {listed}"))
+        .to_string();
+    assert!(source_id.starts_with("src_"), "{listed}");
+    assert!(listed[0]["source_path"]
+        .as_str()
+        .is_some_and(|p| p.ends_with("session.jsonl")));
+
+    let one = json(&fx.run(&["--json", "session", "sess-pi-1"]));
+    assert_eq!(one["source_id"], source_id.as_str(), "{one}");
+
+    let text = String::from_utf8(fx.run(&["sessions"]).stdout).unwrap();
+    assert!(text.contains(&format!("source_id={source_id}")), "{text}");
+    assert!(text.contains("native=sess-pi-1 "), "{text}");
+
+    let out = fx.run(&["--json", "delete", "--source-id", &source_id, "--dry-run"]);
+    assert_eq!(out.status.code(), Some(0), "{}", render(&out));
+}
+
 #[test]
 fn status_exact_recounts_and_verify_full_runs_integrity_check() {
     let fx = Fixture::ingested();

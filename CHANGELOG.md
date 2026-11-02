@@ -49,6 +49,8 @@ scripts, packagers or library users may rely on; see [Upgrading](#upgrading).
   `ContextPack::verify_json` for consumers.
 - `gc` also removes temporary files left by interrupted blob writes and reports
   `temp_files_removed`.
+- `sessions` and `session` show each session's `source_id`, the id
+  `delete --source-id` takes, and `session` also shows its source path.
 - **Releases** are built and signed in CI with keyless Sigstore cosign:
   `SHA256SUMS` and `SHA256SUMS.bundle` cover every asset. Draft GitHub
   releases take their notes from this changelog. Each archive carries the
@@ -213,7 +215,8 @@ scripts, packagers or library users may rely on; see [Upgrading](#upgrading).
   replay rows carry a handoff marker only in the first user prompt; and
   `subagent_runs` rows are their own sessions, linked to their parent.
 - `watch --once` exits 2 when its pass records errors.
-- `sessions` text output shows each session's source path.
+- `sessions` text output shows each session's source path, and prints the
+  native session id plainly instead of as `Some("…")`.
 - Shell completions list every command.
 - A blob whose path cannot be canonicalized is not unlinked by a delete.
 - The binary's version matches the release tag.

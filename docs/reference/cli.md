@@ -304,7 +304,8 @@ trace-vault search <QUERY> [--limit <N>]
 
 List sessions, newest first by event time. A session with no timestamps sorts
 after every dated one. Each row shows the provider, event and turn counts, the
-native session id and the source path.
+native session id, and the id and path of the source it was first observed
+in. That `source_id` is what `delete --source-id` takes.
 
 ```text
 trace-vault sessions [--limit <N>]
@@ -316,8 +317,9 @@ trace-vault sessions [--limit <N>]
 
 ### `session`
 
-Show one session by vault session id or native session id. Exits 5 when none
-matches.
+Show one session by vault session id or native session id, as JSON: its
+times, metadata, the raw record that opened it, and its `source_id` and
+`source_path`. Exits 5 when none matches.
 
 ```text
 trace-vault session <ID>
@@ -469,7 +471,7 @@ trace-vault delete (--raw-record-id <ID> | --source-id <ID>) [OPTIONS]
 | Option | Default | Meaning |
 |---|---|---|
 | `--raw-record-id <ID>` | | Delete one raw record. |
-| `--source-id <ID>` | | Delete every raw record of one source object. |
+| `--source-id <ID>` | | Delete every raw record of one source object: the `source_id` that `sessions` and `session` print. |
 | `--expires-in-days <N>` | never | Let the tombstone expire after this many days. Without it the tombstone stays until `ingest --force-rescan` re-reads the record. |
 | `--dry-run` | off | Print the plan; change nothing. |
 

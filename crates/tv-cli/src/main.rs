@@ -1343,12 +1343,13 @@ fn run(cli: Cli) -> Result<i32> {
             print_out(json, ndjson, &rows, || {
                 for s in &rows {
                     println!(
-                        "{} provider={} events={} turns={} native={:?} source={}",
+                        "{} provider={} events={} turns={} native={} source_id={} source={}",
                         s.id,
                         s.provider,
                         s.event_count,
                         s.turn_count,
-                        s.native_session_id,
+                        s.native_session_id.as_deref().unwrap_or("-"),
+                        s.source_id.as_deref().unwrap_or("-"),
                         s.source_path.as_deref().unwrap_or("-")
                     );
                 }
