@@ -19,6 +19,7 @@
 - **Incompleteness (exit 2, `ok` may still be true):** open tool half-pairs; **sparse SQLite middle rowids** under HWM (provider deleted/skipped ids while autoincrement advanced — common on OpenCode).
 - **Incompleteness (note + CLI exit 2 only):** open tool call without result when session/event refs are valid (`tool_half_orphans`); a **handoff edge whose origin session is not ingested** (`handoff_origin_orphans`) — the seed and its target session are still valid evidence.
 - **Hard fail (`ok=false`), handoff:** a **handoff cycle** (A seeded B and B seeded A) — invalid lineage.
+- **Hard fail (`ok=false`), encryption:** a sealed row (`events.payload_sealed` / `tool_executions.metadata_sealed`) that does not open with the vault key or disagrees with its raw record (`sealed_payload_issues`), and any encrypted blob when the key is missing or mismatched. Plaintext blobs left from before encryption are a warning (`plaintext_blobs`). See ADR 0012.
 
 ### Cross-harness handoff lineage
 - A seeded session's first user message begins with an in-band marker
@@ -53,4 +54,4 @@ Counting rules:
 - Unique execution metrics should use non-inherited events only (operators: inspect lineage).
 
 ## Migrations
-Ordered SQL in `crates/tv-store/src/schema.rs` (`MIGRATION_V1`…`V5`). Opening a newer user_version fails closed.
+Ordered SQL in `crates/tv-store/src/schema.rs` (`MIGRATION_V1`…`V8`). Opening a newer user_version fails closed.

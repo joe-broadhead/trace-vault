@@ -55,7 +55,7 @@ already in the vault.
 | 0 | Success. |
 | 1 | Error. The message on stderr says why. |
 | 2 | Finished with warnings. `verify`: incompleteness only (for example open tool calls). `ingest`, `sync`, `watch --once`, `enroll --commit`: a source failed, or every source was skipped, or the derived rebuild failed. `delete`: the database rows are redacted, but removing a blob file is still pending or failed (`deletion_state` says which). |
-| 3 | `verify` found a hard integrity failure. |
+| 3 | `verify` found a hard integrity failure, or `encrypt-key --status` found encryption on without a key matching the pinned fingerprint. |
 | 4 | `conformance` found a failing adapter case. |
 | 5 | `session` or `context-pack`: no session matched the selectors, including `<provider>:latest` when that provider has no ingested session. |
 | 64 | Usage error: the command line did not parse. |
@@ -78,6 +78,28 @@ busy. It logs `event=lock_busy`, and the next tick catches up.
 Test builds only: `TRACE_VAULT_INJECT_COMMIT_FAIL` and
 `TRACE_VAULT_INJECT_COMMIT_FAIL_AFTER` make batch commits fail. Only a build
 with the `fault-inject` cargo feature reads them. Release builds ignore them.
+
+## Encryption, backup, restore
+
+- `encrypt-key [--key-file PATH | --keychain [--keychain-service S] [--keychain-account A]]`
+  enables encryption of oversized records. Without a flag the key is
+  `keys/master.key` inside the vault. `--status` shows the source, fingerprint,
+  and leftover plaintext (exit 3 when the key is missing or does not match).
+  `--reencrypt [--dry-run]` encrypts data written before encryption was enabled.
+  On an already-encrypted vault, `--key-file`/`--keychain` moves the existing
+  key there (and removes `keys/master.key` when moving out of the vault).
+- `TRACE_VAULT_KEY_FILE` — load the key from this file instead of the
+  configured source. It must match the vault's pinned key fingerprint.
+- `backup --out DIR [--include-key]` — the key is copied only with
+  `--include-key`; otherwise a warning reminds you to back it up separately.
+- `restore --from FILE --to DIR` — an existing `DIR` is moved aside and kept,
+  never deleted. Restoring onto the vault running the restore is refused, and
+  a `DIR` whose writer holds its `vault.lock` is busy (exit 75); nothing is
+  moved.
+- `config --set index_sealed_payloads --value true` — index the redacted text
+  of encrypted records in search (off by default).
+
+See docs/adr/0012-encryption-at-rest.md.
 
 ## Enrollment
 

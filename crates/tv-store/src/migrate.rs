@@ -1,6 +1,6 @@
 use crate::schema::{
     MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5, MIGRATION_V6,
-    MIGRATION_V7,
+    MIGRATION_V7, MIGRATION_V8,
 };
 use rusqlite::Connection;
 use tv_domain::{CONTRACT_VERSION, SCHEMA_USER_VERSION};
@@ -42,6 +42,7 @@ pub fn migrate(conn: &Connection) -> Result<(), MigrateError> {
         (MIGRATION_V5, 5),
         (MIGRATION_V6, 6),
         (MIGRATION_V7, 7),
+        (MIGRATION_V8, 8),
     ] {
         let user_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if user_version >= ver {

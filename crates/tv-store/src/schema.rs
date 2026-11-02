@@ -425,3 +425,12 @@ DROP TABLE IF EXISTS process_locks;
 DROP TABLE IF EXISTS path_allowlist;
 DROP TABLE IF EXISTS schema_observations;
 "#;
+
+/// v8: sealed-column flags for encrypted, blob-promoted records (ADR 0012). A
+/// sealed row stores a stub instead of plaintext; readers open it through the
+/// vault key. The flag, not the stub's shape, decides: a native payload that
+/// happens to look like a stub is still plaintext.
+pub const MIGRATION_V8: &str = r#"
+ALTER TABLE events ADD COLUMN payload_sealed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tool_executions ADD COLUMN metadata_sealed INTEGER NOT NULL DEFAULT 0;
+"#;

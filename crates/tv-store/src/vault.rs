@@ -53,6 +53,8 @@ pub struct Vault {
     conn: Connection,
     /// The held `vault.lock` for a writer; `None` for a read-only handle.
     lock_file: Option<fs::File>,
+    /// Encryption key, loaded on first use and checked against the pin.
+    pub(crate) keys: crate::keys::KeyRing,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -192,6 +194,7 @@ impl Vault {
             db_path,
             conn,
             lock_file: Some(lock_file),
+            keys: Default::default(),
         })
     }
 
@@ -222,6 +225,7 @@ impl Vault {
             db_path,
             conn,
             lock_file: Some(lock_file),
+            keys: Default::default(),
         };
         // Retry any pending blob file removals left by prior crashes (audit re-P0-4).
         let _ = v.drain_blob_delete_outbox();
@@ -270,6 +274,7 @@ impl Vault {
             db_path,
             conn,
             lock_file: None,
+            keys: Default::default(),
         })
     }
 
@@ -627,9 +632,10 @@ impl Vault {
         Ok(())
     }
 
-    /// Commit one batch atomically: raw records + optional emissions + cursor.
+    /// Test shorthand for [`Self::commit_batch_with_opts`] without force-rescan.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn commit_batch(
+    pub(crate) fn commit_batch(
         &mut self,
         run_id: &str,
         source_id: &str,
@@ -653,6 +659,9 @@ impl Vault {
         )
     }
 
+    /// Commit one batch atomically: raw records + optional emissions + cursor.
+    /// The only writer of evidence tables.
+    ///
     /// `force_rescan`: lift tombstones for re-observed raw ids (explicit privacy override).
     #[allow(clippy::too_many_arguments)]
     pub fn commit_batch_with_opts(
@@ -669,8 +678,16 @@ impl Vault {
     ) -> Result<IngestStats, StoreError> {
         #[cfg(feature = "fault-inject")]
         injected_commit_failure(batch_index)?;
+        // Fail closed before writing anything when encryption is enabled and
+        // the key is missing or does not match the vault's pinned fingerprint.
+        let key = self.active_key()?;
         let tx = self.conn.unchecked_transaction()?;
         let mut stats = IngestStats::default();
+        // Blob-promoted records under encryption: their SQLite copies (raw
+        // native_json, event payloads, tool metadata) are sealed (ADR 0012).
+        let mut sealed_raws: std::collections::HashMap<String, SealedRaw> =
+            std::collections::HashMap::new();
+        let mut restored_raws = 0u64;
         // Raw ids quarantined specifically as JSONL mid-file rewrites (audit re-P0-4 /
         // VISION "rewrite of a JSONL mid-file is detectable rather than silently absorbed"
         // and "copied history is not double-counted as unique executions"). These must NOT
@@ -693,6 +710,19 @@ impl Vault {
         for (i, rec) in records.iter().enumerate() {
             stats.observed += 1;
             let raw_id = raw_ids[i].clone();
+            let inline_bytes = rec.payload.decode_inline();
+            let promoted = inline_bytes
+                .as_ref()
+                .is_some_and(|b| b.len() > inline_threshold);
+            if let (true, Some(_), Some(bytes)) = (promoted, key.as_ref(), inline_bytes.as_ref()) {
+                sealed_raws.insert(
+                    raw_id.clone(),
+                    SealedRaw {
+                        content_hash_hex: rec.content_hash.hex.clone(),
+                        json: serde_json::from_slice(bytes).ok(),
+                    },
+                );
+            }
 
             let existing: Option<String> = tx
                 .query_row(
@@ -701,26 +731,49 @@ impl Vault {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if existing.is_some() {
+            if let Some(existing_id) = existing {
                 stats.previously_seen += 1;
-                // force_rescan: restore sealed raw bytes when tombstone left redacted body
-                // (audit re-P1-1).
+                // force_rescan restores the body of a record that delete-by-provenance
+                // redacted, through the same blob and encryption path as a first
+                // observation. Rows that were never tombstoned are left alone, and a
+                // quarantined record stays quarantined.
                 if force_rescan {
-                    let payload_json = serde_json::to_string(&rec.payload).unwrap_or_default();
-                    let native_s = rec
-                        .native_json
-                        .as_ref()
-                        .and_then(|v| serde_json::to_string(v).ok());
-                    let parse_state = parse_state_str(&rec.parse_state);
-                    let _ = tx.execute(
-                        "UPDATE raw_records SET
-                           payload_json=?2,
-                           native_json=?3,
-                           parse_state=?4,
-                           parse_reason=NULL
-                         WHERE id=?1",
-                        params![raw_id, payload_json, native_s, parse_state],
-                    );
+                    let tombstoned = tx
+                        .query_row(
+                            "SELECT 1 FROM raw_records
+                             WHERE id=?1 AND parse_state='excluded' AND parse_reason LIKE 'tombstone%'",
+                            [&existing_id],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some();
+                    if tombstoned {
+                        let (payload_json, native_s) = self.stored_raw_payload(
+                            &tx,
+                            rec,
+                            inline_bytes.as_deref(),
+                            inline_threshold,
+                            key.as_ref(),
+                        )?;
+                        let quarantined: Option<String> = tx
+                            .query_row(
+                                "SELECT reason FROM quarantine WHERE raw_record_id=?1",
+                                [&existing_id],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        let (state, reason) = match quarantined {
+                            Some(reason) => ("quarantined", Some(reason)),
+                            None => (parse_state_str(&rec.parse_state), rec.parse_reason.clone()),
+                        };
+                        tx.execute(
+                            "UPDATE raw_records SET payload_json=?2, native_json=?3,
+                               parse_state=?4, parse_reason=?5
+                             WHERE id=?1",
+                            params![existing_id, payload_json, native_s, state, reason],
+                        )?;
+                        restored_raws += 1;
+                    }
                 }
                 // Do not insert raw again; emissions for this raw are still in `emissions`
                 // and must respect tombstones (handled below).
@@ -756,76 +809,13 @@ impl Vault {
                 rec.parse_reason.clone()
             };
 
-            let payload = match &rec.payload {
-                RawPayload::Inline { .. } => {
-                    let bytes = rec.payload.decode_inline().unwrap_or_default();
-                    if bytes.len() > inline_threshold {
-                        // Large payloads go to content-addressed blob files. When encryption
-                        // is enabled, store AES-GCM ciphertext on disk (identity hash remains
-                        // plaintext SHA-256). Inline SQLite payload_json stays for small rows.
-                        let hash = rec.content_hash.clone();
-                        let rel = format!("{}/{}", &hash.hex[..2], hash.hex);
-                        let path = self.root.join("blobs").join(&rel);
-                        if let Some(p) = path.parent() {
-                            fs::create_dir_all(p).map_err(StoreError::from)?;
-                        }
-                        let encryption_on = tx
-                            .query_row(
-                                "SELECT value FROM encryption_meta WHERE key='enabled'",
-                                [],
-                                |r| r.get::<_, String>(0),
-                            )
-                            .optional()?
-                            .map(|v| v == "1")
-                            .unwrap_or(false);
-                        // Fail closed when encryption is enabled without a key.
-                        let (store_bytes, compression): (Vec<u8>, Option<&str>) = if encryption_on {
-                            let key = crate::security::resolve_key_material(&self.root)?
-                                .ok_or_else(|| {
-                                    StoreError::Invalid(
-                                        "encryption enabled but key not found (TRACE_VAULT_KEY_FILE or keys/master.key)"
-                                            .into(),
-                                    )
-                                })?;
-                            (
-                                crate::security::encrypt_blob(&key, &bytes)?,
-                                Some("aes-gcm"),
-                            )
-                        } else {
-                            (bytes.clone(), None)
-                        };
-                        if !path.exists() {
-                            fs::write(&path, &store_bytes).map_err(StoreError::from)?;
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                let _ =
-                                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-                            }
-                        }
-                        tx.execute(
-                            "INSERT OR IGNORE INTO blobs(hash_algo, hash_hex, size_bytes, compression, path, created_at)
-                             VALUES ('sha256', ?1, ?2, ?3, ?4, ?5)",
-                            params![
-                                hash.hex,
-                                bytes.len() as i64,
-                                compression,
-                                rel,
-                                now_utc().to_rfc3339()
-                            ],
-                        )?;
-                        serde_json::to_string(&RawPayload::Blob {
-                            hash,
-                            size_bytes: bytes.len() as u64,
-                            compression: compression.map(|s| s.to_string()),
-                        })
-                        .unwrap()
-                    } else {
-                        serde_json::to_string(&rec.payload).unwrap()
-                    }
-                }
-                other => serde_json::to_string(other).unwrap(),
-            };
+            let (payload, native_s) = self.stored_raw_payload(
+                &tx,
+                rec,
+                inline_bytes.as_deref(),
+                inline_threshold,
+                key.as_ref(),
+            )?;
 
             tx.execute(
                 "INSERT INTO raw_records(
@@ -851,9 +841,7 @@ impl Vault {
                     rec.observed_at,
                     "payload",
                     payload,
-                    rec.native_json
-                        .as_ref()
-                        .map(|v| serde_json::to_string(v).unwrap())
+                    native_s
                 ],
             )?;
             stats.inserted += 1;
@@ -882,15 +870,16 @@ impl Vault {
         // force_rescan lifts tombstones (JOE-1422 explicit override).
         let mut tombstoned_raws: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        let mut lifted = 0usize;
         for (i, _rec) in records.iter().enumerate() {
             let raw_id = raw_ids[i].clone();
             if force_rescan {
                 // Lift tombstone; payload body restored in previously_seen path above
                 // when re-observed with same content hash (audit re-P1-1).
-                let _ = tx.execute(
+                lifted += tx.execute(
                     "DELETE FROM tombstones WHERE entity_kind='raw_record' AND entity_id=?1",
                     params![raw_id],
-                );
+                )?;
                 continue;
             }
             if Self::tx_active_tombstone(&tx, &raw_id)? {
@@ -908,6 +897,22 @@ impl Vault {
                     tombstoned_raws.insert(raw_id);
                 }
             }
+        }
+        if lifted > 0 || restored_raws > 0 {
+            // An explicit privacy override: leave an audit trail in the same commit.
+            tx.execute(
+                "INSERT INTO audit_log(at, action, actor, details_json, redacted)
+                 VALUES (?1, 'force_rescan_lift', 'local', ?2, 1)",
+                params![
+                    now_utc().to_rfc3339(),
+                    serde_json::json!({
+                        "source_id": source_id,
+                        "tombstones_lifted": lifted,
+                        "raw_records_restored": restored_raws,
+                    })
+                    .to_string()
+                ],
+            )?;
         }
 
         for em in emissions {
@@ -963,11 +968,40 @@ impl Vault {
                 tv_domain::canonical::CanonicalEntity::Event(e) => {
                     // Upsert when content changes so mutable SQLite re-ingest refreshes
                     // the searchable projection (audit re-P0-3 / re-P0-9).
-                    let payload_s = serde_json::to_string(&e.payload).unwrap();
+                    let payload_plain = serde_json::to_string(&e.payload)
+                        .map_err(|err| StoreError::Invalid(err.to_string()))?;
+                    let (payload_s, sealed) =
+                        match (sealed_raws.get(&em.raw_record_id), key.as_ref()) {
+                            (Some(sr), Some(k)) => {
+                                let is_raw = sr.content_hash_hex == e.content_hash.hex
+                                    && sr.json.as_ref() == Some(&e.payload);
+                                let stub = if is_raw {
+                                    crate::crypto::RAW_POINTER_STUB.to_string()
+                                } else {
+                                    let existing =
+                                        crate::crypto::existing_sealed_event(&tx, &e.id)?;
+                                    self.reuse_or_seal(
+                                        k,
+                                        &payload_plain,
+                                        existing.as_deref(),
+                                        |k| {
+                                            crate::crypto::seal_json_text(
+                                                k,
+                                                &payload_plain,
+                                                serde_json::Map::new(),
+                                            )
+                                        },
+                                    )?
+                                };
+                                (stub, true)
+                            }
+                            _ => (payload_plain, false),
+                        };
                     tx.execute(
                         "INSERT INTO events(id, session_id, sequence, event_type, native_type,
-                         occurred_at, content_hash_algo, content_hash_hex, payload_json, parent_event_id, raw_record_id)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                         occurred_at, content_hash_algo, content_hash_hex, payload_json, parent_event_id, raw_record_id,
+                         payload_sealed)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
                          ON CONFLICT(id) DO UPDATE SET
                            session_id=excluded.session_id,
                            sequence=COALESCE(excluded.sequence, events.sequence),
@@ -977,12 +1011,14 @@ impl Vault {
                            content_hash_algo=excluded.content_hash_algo,
                            content_hash_hex=excluded.content_hash_hex,
                            payload_json=excluded.payload_json,
+                           payload_sealed=excluded.payload_sealed,
                            parent_event_id=COALESCE(excluded.parent_event_id, events.parent_event_id),
                            -- Rebind to newest observation (audit re-P0-4).
                            raw_record_id=excluded.raw_record_id
                          WHERE events.content_hash_hex IS NULL
                             OR events.content_hash_hex != excluded.content_hash_hex
                             OR events.payload_json != excluded.payload_json
+                            OR events.payload_sealed != excluded.payload_sealed
                             OR events.raw_record_id != excluded.raw_record_id
                             -- A re-read row fills a time an older adapter left out.
                             OR (events.occurred_at IS NULL AND excluded.occurred_at IS NOT NULL)",
@@ -997,7 +1033,8 @@ impl Vault {
                             e.content_hash.hex,
                             payload_s,
                             e.parent_event_id,
-                            em.raw_record_id
+                            em.raw_record_id,
+                            sealed as i64
                         ],
                     )?;
                 }
@@ -1018,16 +1055,21 @@ impl Vault {
                 tv_domain::canonical::CanonicalEntity::ToolExecution(t) => {
                     // Merge call/result halves; retain both raw provenance ids in metadata
                     // (audit re-P1-6: deleting either half must find the tool row).
-                    let existing_meta: Option<String> = tx
+                    let existing_meta: Option<(String, bool)> = tx
                         .query_row(
-                            "SELECT metadata_json FROM tool_executions WHERE id=?1",
+                            "SELECT metadata_json, metadata_sealed FROM tool_executions WHERE id=?1",
                             [&t.id],
-                            |r| r.get(0),
+                            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
                         )
                         .optional()?;
+                    let existing_sealed = existing_meta
+                        .as_ref()
+                        .filter(|(_, sealed)| *sealed)
+                        .map(|(s, _)| s.clone());
                     let mut meta = t.metadata.clone();
-                    if let Some(s) = existing_meta {
-                        if let Ok(old) = serde_json::from_str::<serde_json::Value>(&s) {
+                    if let Some((s, sealed)) = existing_meta {
+                        let old_text = if sealed { self.open_sealed(&s, "")? } else { s };
+                        if let Ok(old) = serde_json::from_str::<serde_json::Value>(&old_text) {
                             meta = merge_json_objects(old, meta);
                         }
                     }
@@ -1037,10 +1079,26 @@ impl Vault {
                         t.call_event_id.is_some(),
                         t.result_event_id.is_some(),
                     );
+                    // Either half from a sealed record keeps the merged row sealed.
+                    let seal_key = key.as_ref().filter(|_| {
+                        sealed_raws.contains_key(&em.raw_record_id) || existing_sealed.is_some()
+                    });
+                    let (meta_s, meta_sealed) = match seal_key {
+                        Some(k) => (
+                            self.reuse_or_seal(
+                                k,
+                                &meta.to_string(),
+                                existing_sealed.as_deref(),
+                                |k| crate::crypto::seal_tool_metadata(k, &meta),
+                            )?,
+                            true,
+                        ),
+                        None => (meta.to_string(), false),
+                    };
                     tx.execute(
                         "INSERT INTO tool_executions(id, session_id, call_event_id, result_event_id,
-                         tool_name, status, metadata_json, raw_record_id)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                         tool_name, status, metadata_json, raw_record_id, metadata_sealed)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
                          ON CONFLICT(id) DO UPDATE SET
                            -- Prefer session from the call half when present (pairing).
                            session_id=CASE
@@ -1055,6 +1113,7 @@ impl Vault {
                              WHEN excluded.status != '' AND excluded.status != 'unknown'
                                THEN excluded.status ELSE tool_executions.status END,
                            metadata_json=excluded.metadata_json,
+                           metadata_sealed=excluded.metadata_sealed,
                            raw_record_id=CASE
                              WHEN tool_executions.raw_record_id IS NULL OR tool_executions.raw_record_id=''
                                THEN excluded.raw_record_id
@@ -1066,8 +1125,9 @@ impl Vault {
                             t.result_event_id,
                             t.tool_name,
                             t.status,
-                            meta.to_string(),
-                            em.raw_record_id
+                            meta_s,
+                            em.raw_record_id,
+                            meta_sealed as i64
                         ],
                     )?;
                 }
@@ -1122,7 +1182,8 @@ impl Vault {
                     params![raw_id],
                 )?;
                 tx.execute(
-                    "UPDATE events SET payload_json='{\"redacted\":true,\"tombstoned\":true}' WHERE raw_record_id=?1",
+                    "UPDATE events SET payload_json='{\"redacted\":true,\"tombstoned\":true}', payload_sealed=0
+                     WHERE raw_record_id=?1",
                     params![raw_id],
                 )?;
                 // Re-strip graph objects if a race resurrected them earlier in the batch.
@@ -1229,7 +1290,7 @@ impl Vault {
     }
 
     pub fn verify_with(&self, opts: &VerifyOptions) -> Result<VerifyReport, StoreError> {
-        verify::verify_with(&self.conn, &self.root, opts).map_err(StoreError::Invalid)
+        verify::verify(self, *opts).map_err(StoreError::Invalid)
     }
 
     /// Persist a source-observation manifest for restore-grade accounting.
@@ -1275,10 +1336,41 @@ impl Vault {
         Ok(())
     }
 
-    pub fn put_blob(&self, bytes: &[u8], compress: bool) -> Result<ContentHash, StoreError> {
-        // Always use the encryption-aware path, which handles encrypted and
-        // plaintext (zstd/plain) storage alike.
-        self.put_blob_secure(bytes, compress)
+    /// `(payload_json, native_json)` to store for a record. A payload above
+    /// `inline_threshold` is promoted to a content-addressed blob, encrypted
+    /// when `key` is set; an encrypted record keeps no plaintext `native_json`.
+    fn stored_raw_payload(
+        &self,
+        tx: &Connection,
+        rec: &RawRecordEnvelope,
+        inline_bytes: Option<&[u8]>,
+        inline_threshold: usize,
+        key: Option<&crate::keys::VaultKey>,
+    ) -> Result<(String, Option<String>), StoreError> {
+        fn json<T: serde::Serialize>(v: &T) -> Result<String, StoreError> {
+            serde_json::to_string(v)
+                .map_err(|e| StoreError::Invalid(format!("encode raw payload: {e}")))
+        }
+        match inline_bytes {
+            Some(bytes) if bytes.len() > inline_threshold => {
+                let compression =
+                    crate::security::store_blob(tx, &self.root, &rec.content_hash, bytes, key)?;
+                let payload = RawPayload::Blob {
+                    hash: rec.content_hash.clone(),
+                    size_bytes: bytes.len() as u64,
+                    compression,
+                };
+                let native = match (key, rec.native_json.as_ref()) {
+                    (None, Some(v)) => Some(json(v)?),
+                    _ => None,
+                };
+                Ok((json(&payload)?, native))
+            }
+            _ => Ok((
+                json(&rec.payload)?,
+                rec.native_json.as_ref().map(json).transpose()?,
+            )),
+        }
     }
 
     /// Active (non-expired) raw_record tombstone within an open transaction.
@@ -1338,6 +1430,14 @@ fn batch_cursor_json(cursor: &SourceCursor) -> String {
         "generation": cursor.generation,
     })
     .to_string()
+}
+
+/// A blob-promoted record in the current batch while encryption is on.
+struct SealedRaw {
+    content_hash_hex: String,
+    /// The raw bytes as JSON; an event payload equal to it is stored as a
+    /// pointer to the blob instead of a second ciphertext.
+    json: Option<serde_json::Value>,
 }
 
 fn source_kind_str(k: &tv_domain::source::SourceKind) -> &'static str {
@@ -1547,6 +1647,71 @@ mod tests {
             "a batch delta must not COUNT(*) to fill sources"
         );
         assert!(st.provider_watermarks.contains_key("reference"));
+    }
+
+    /// TV-9: force-rescan restores only tombstoned rows, through the blob and
+    /// encryption path, and never clears a quarantine.
+    #[test]
+    fn force_rescan_keeps_encryption_and_quarantine() {
+        use crate::test_support::Fixture;
+        let marker = "FORCE-RESCAN-MARKER-81aa";
+        let mut fx = Fixture::new();
+        let keydir = tempdir().unwrap();
+        fx.v.enable_encryption(crate::keys::KeySource::File {
+            path: keydir.path().join("k"),
+        })
+        .unwrap();
+        let big =
+            serde_json::json!({"type": "user", "content": format!("{marker} {}", "z".repeat(512))});
+        let a = fx.line(&big, None);
+        let orig = fx.line(&serde_json::json!({"type": "user", "n": 1}), None);
+        fx.commit(&[&a, &orig], 64, false).unwrap();
+        let rewrite = fx.rewrite(&orig, &serde_json::json!({"type": "user", "n": 2}));
+        fx.commit(&[&rewrite], 64, false).unwrap();
+        let state = |fx: &Fixture, id: &str| -> (String, Option<String>) {
+            fx.v.conn()
+                .query_row(
+                    "SELECT parse_state, parse_reason FROM raw_records WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(state(&fx, &rewrite.raw_id).0, "quarantined");
+        fx.v.delete_by_provenance(&a.raw_id, false).unwrap();
+
+        fx.commit(&[&a, &rewrite], 64, true).unwrap();
+
+        assert_eq!(state(&fx, &a.raw_id), ("complete".into(), None));
+        assert_eq!(
+            state(&fx, &rewrite.raw_id),
+            ("quarantined".into(), Some("jsonl_mid_file_rewrite".into())),
+            "force-rescan must not clear a quarantine"
+        );
+        let (payload, native): (String, Option<String>) =
+            fx.v.conn()
+                .query_row(
+                    "SELECT payload_json, native_json FROM raw_records WHERE id=?1",
+                    [&a.raw_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+        assert!(payload.contains("\"compression\":\"aes-gcm\""), "{payload}");
+        assert_eq!(native, None);
+        assert_eq!(fx.db_contains(marker), Vec::<String>::new());
+        let lifted: i64 =
+            fx.v.conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM audit_log WHERE action='force_rescan_lift'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+        assert_eq!(lifted, 1, "the override is audited");
+        let opened =
+            fx.v.open_sealed(crate::crypto::RAW_POINTER_STUB, &a.hash.hex)
+                .unwrap();
+        assert!(opened.contains(marker));
     }
 
     #[test]

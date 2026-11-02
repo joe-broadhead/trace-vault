@@ -10,7 +10,7 @@ use tv_domain::hash::ContentHash;
 use tv_domain::raw::{ParseState, ProvenanceCoordinate, RawPayload, RawRecordEnvelope};
 use tv_domain::source::{SourceCursor, SourceKind, SourceObject};
 use tv_domain::time::now_utc;
-use tv_store::security::{decrypt_blob, encrypt_blob, is_hostile_path};
+use tv_store::security::is_hostile_path;
 use tv_store::Vault;
 
 /// Committing the same record again counts it as previously seen and does not
@@ -63,7 +63,7 @@ fn recommitted_batch_is_previously_seen_not_reinserted() {
         content_fingerprint: Some(hash.hex.clone()),
     };
     let s1 = v
-        .commit_batch(
+        .commit_batch_with_opts(
             &run,
             &src.id,
             0,
@@ -72,11 +72,12 @@ fn recommitted_batch_is_previously_seen_not_reinserted() {
             std::slice::from_ref(&rec),
             &[],
             1024,
+            false,
         )
         .unwrap();
     assert_eq!(s1.inserted, 1);
     let s2 = v
-        .commit_batch(
+        .commit_batch_with_opts(
             &run,
             &src.id,
             1,
@@ -85,6 +86,7 @@ fn recommitted_batch_is_previously_seen_not_reinserted() {
             std::slice::from_ref(&rec),
             &[],
             1024,
+            false,
         )
         .unwrap();
     assert_eq!(s2.previously_seen, 1);
@@ -137,7 +139,7 @@ fn delete_by_provenance_redacts_and_blocks_search_resurrection() {
         generation: 1,
         content_fingerprint: None,
     };
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src.id,
         0,
@@ -146,6 +148,7 @@ fn delete_by_provenance_redacts_and_blocks_search_resurrection() {
         std::slice::from_ref(&rec),
         &[],
         1024,
+        false,
     )
     .unwrap();
     let raw_id: String = v
@@ -241,7 +244,7 @@ fn delete_by_provenance_tombstones() {
         generation: 1,
         content_fingerprint: None,
     };
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src.id,
         0,
@@ -250,6 +253,7 @@ fn delete_by_provenance_tombstones() {
         std::slice::from_ref(&rec),
         &[],
         1024,
+        false,
     )
     .unwrap();
     let raw_id: String = v
@@ -366,7 +370,7 @@ fn tombstone_blocks_tool_resurrection_on_reingest() {
         generation: 1,
         content_fingerprint: None,
     };
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src.id,
         0,
@@ -375,6 +379,7 @@ fn tombstone_blocks_tool_resurrection_on_reingest() {
         std::slice::from_ref(&rec),
         &[sess_em.clone(), evt_em.clone(), tool_em.clone()],
         1024,
+        false,
     )
     .unwrap();
     let tools_before: i64 = v
@@ -389,7 +394,7 @@ fn tombstone_blocks_tool_resurrection_on_reingest() {
         .unwrap();
     assert_eq!(tools_after_del, 0);
     // Re-commit same raw+emissions — must not resurrect tools.
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src.id,
         1,
@@ -398,6 +403,7 @@ fn tombstone_blocks_tool_resurrection_on_reingest() {
         std::slice::from_ref(&rec),
         &[sess_em, evt_em, tool_em],
         1024,
+        false,
     )
     .unwrap();
     let tools_after_re: i64 = v
@@ -429,37 +435,46 @@ fn tombstone_blocks_tool_resurrection_on_reingest() {
 #[test]
 fn backup_restore_roundtrip() {
     let dir = tempdir().unwrap();
-    let bak = tempdir().unwrap();
+    let bak_parent = tempdir().unwrap();
+    // A fresh destination is created owner-only.
+    let bak = bak_parent.path().join("backups");
     let restored = tempdir().unwrap();
     let v = Vault::init(dir.path()).unwrap();
     v.set_config("theme", "dark").unwrap();
     let blobs = dir.path().join("blobs").join("ab");
     fs::create_dir_all(&blobs).unwrap();
     fs::write(blobs.join("abblobhash"), b"blob-bytes").unwrap();
-    let rep = v.backup_to(bak.path()).unwrap();
+    let rep = v.backup_to(&bak, Default::default()).unwrap();
     assert!(rep.path.exists());
+    assert!(rep.warnings.is_empty(), "{:?}", rep.warnings);
+    let man = bak.join(format!("vault-backup-{}.manifest.json", rep.backup_id));
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&man).unwrap()).unwrap();
+    assert_eq!(manifest["blob_file_count"], 1);
+    assert_eq!(manifest["encryption_key_included"], false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&bak), 0o700);
         assert_eq!(mode(&rep.path), 0o600);
-        let man = bak
-            .path()
-            .join(format!("vault-backup-{}.manifest.json", rep.backup_id));
         assert_eq!(mode(&man), 0o600);
         let blob = bak
-            .path()
             .join(format!("blobs-{}", rep.backup_id))
             .join("ab")
             .join("abblobhash");
         assert_eq!(mode(&blob), 0o600);
     }
     assert!(
-        bak.path().join(format!("blobs-{}", rep.backup_id)).exists(),
+        bak.join(format!("blobs-{}", rep.backup_id)).exists(),
         "backup must copy blobs sibling"
     );
-    let path = v.restore_from(&rep.path, restored.path()).unwrap();
-    let v2 = Vault::open(&path).unwrap();
+    // An existing empty directory is simply replaced.
+    let restored_rep = v
+        .restore_from_with_reproject(&rep.path, restored.path(), |_| Ok(()))
+        .unwrap();
+    assert_eq!(restored_rep.replaced_tree, None);
+    let v2 = Vault::open(&restored_rep.restored_to).unwrap();
     assert_eq!(v2.get_config("theme").unwrap().as_deref(), Some("dark"));
     assert!(
         restored
@@ -472,44 +487,37 @@ fn backup_restore_roundtrip() {
     );
 }
 
+/// Owner-only modes for the vault, its database, and an in-vault key. The
+/// no-plaintext guarantees for encrypted records live in `tv-store`'s
+/// `crypto` tests and `tv-ingest/tests/encryption_at_rest.rs`.
 #[test]
-fn encryption_roundtrip_and_permissions() {
+fn encryption_key_and_vault_permissions() {
     let dir = tempdir().unwrap();
     let v = Vault::init(dir.path()).unwrap();
-    let key_path = v.enable_encryption().unwrap();
+    let rep = v
+        .enable_encryption(tv_store::keys::KeySource::Vault)
+        .unwrap();
+    assert!(rep.key_created);
+    assert!(
+        rep.warnings.iter().any(|w| w.contains("inside the vault")),
+        "an in-vault key is reported honestly: {:?}",
+        rep.warnings
+    );
+    let key_path = tv_store::keys::vault_key_path(dir.path());
     assert!(key_path.exists());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700);
-        let db_mode = fs::metadata(dir.path().join("vault.sqlite3"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(db_mode, 0o600);
+        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(dir.path()), 0o700);
+        assert_eq!(mode(&dir.path().join("vault.sqlite3")), 0o600);
+        assert_eq!(mode(key_path.parent().unwrap()), 0o700);
+        assert_eq!(mode(&key_path), 0o600);
     }
-    let key = {
-        let hex = fs::read_to_string(&key_path).unwrap();
-        let bytes = hex::decode(hex.trim()).unwrap();
-        let mut k = [0u8; 32];
-        k.copy_from_slice(&bytes);
-        k
-    };
-    let ct = encrypt_blob(&key, b"payload").unwrap();
-    assert_eq!(decrypt_blob(&key, &ct).unwrap(), b"payload");
-    let big = vec![b'x'; 4096];
-    let hash = v.put_blob(&big, false).unwrap();
-    let on_disk = dir
-        .path()
-        .join("blobs")
-        .join(&hash.hex[..2])
-        .join(&hash.hex);
-    let stored = fs::read(&on_disk).unwrap();
-    assert_ne!(stored, big, "encrypted blob must not equal plaintext");
-    assert!(stored.starts_with(b"TV01"), "encrypted blob magic");
-    assert_eq!(decrypt_blob(&key, &stored).unwrap(), big);
+    let err = v
+        .enable_encryption(tv_store::keys::KeySource::Vault)
+        .unwrap_err();
+    assert!(err.to_string().contains("already enabled"), "{err}");
 }
 
 #[test]
@@ -598,7 +606,7 @@ fn sequential_commits_verify_clean_with_exact_counts() {
             generation: 1,
             content_fingerprint: None,
         };
-        v.commit_batch(
+        v.commit_batch_with_opts(
             &run,
             &src.id,
             i as u32,
@@ -607,6 +615,7 @@ fn sequential_commits_verify_clean_with_exact_counts() {
             std::slice::from_ref(&rec),
             &[],
             1024,
+            false,
         )
         .unwrap();
         before = after;

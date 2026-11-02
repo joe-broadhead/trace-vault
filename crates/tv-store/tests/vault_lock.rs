@@ -57,7 +57,7 @@ fn commit_one(v: &mut Vault, root: &std::path::Path) {
         generation: 1,
         content_fingerprint: Some(hash.hex),
     };
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src.id,
         0,
@@ -66,6 +66,7 @@ fn commit_one(v: &mut Vault, root: &std::path::Path) {
         &[rec],
         &[],
         1024,
+        false,
     )
     .unwrap();
 }
@@ -186,8 +187,15 @@ fn reader_never_migrates_an_older_schema() {
     drop(Vault::init(dir.path()).unwrap());
     let current = user_version(dir.path());
     let conn = rusqlite::Connection::open(dir.path().join("vault.sqlite3")).unwrap();
-    conn.execute_batch(&format!("PRAGMA user_version = {};", current - 1))
-        .unwrap();
+    // Undo the newest migration (it adds the sealed-payload flags) as well as
+    // the version, so the writer below has something real to apply.
+    conn.execute_batch(&format!(
+        "ALTER TABLE events DROP COLUMN payload_sealed;
+         ALTER TABLE tool_executions DROP COLUMN metadata_sealed;
+         PRAGMA user_version = {};",
+        current - 1
+    ))
+    .unwrap();
     drop(conn);
 
     match Vault::open_read_only(dir.path()) {

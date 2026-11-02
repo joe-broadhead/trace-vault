@@ -69,7 +69,7 @@ fn ingest_2k_records_within_budget() {
                 generation: 1,
                 content_fingerprint: None,
             };
-            v.commit_batch(
+            v.commit_batch_with_opts(
                 &run,
                 &src.id,
                 (i / 100) as u32,
@@ -78,6 +78,7 @@ fn ingest_2k_records_within_budget() {
                 &records,
                 &[],
                 64 * 1024,
+                false,
             )
             .unwrap();
             cursor = after;

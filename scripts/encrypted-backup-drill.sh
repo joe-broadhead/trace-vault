@@ -15,24 +15,31 @@ V2="$WORKDIR/v2"
 mkdir -p "$BAK"
 
 "$BIN" --vault "$V1" init
-"$BIN" --vault "$V1" encrypt-key >/dev/null
-# Force at least one AES-GCM blob (payload above 64KiB inline threshold).
+"$BIN" --vault "$V1" encrypt-key >/dev/null 2>&1
+# Force at least one AES-GCM blob (payload above 64KiB inline threshold). The
+# file belongs to no provider, so it is read with the generic reference adapter.
 BIG="$WORKDIR/bigprov"
+MARKER="encrypted-backup-drill-marker"
 mkdir -p "$BIG"
 python3 -c "
 import json, pathlib
 p=pathlib.Path('$BIG')/'session.jsonl'
-body='x'*80000
+body='$MARKER ' + 'x'*80000
 p.write_text(json.dumps({'type':'message','id':'big1','body':body})+'\n')
 "
-"$BIN" --vault "$V1" ingest --root "$BIG" --root fixtures/providers >/dev/null
+"$BIN" --vault "$V1" ingest --root "$BIG" --root fixtures/providers --include-unrecognized >/dev/null
 BLOB_N=$(find "$V1/blobs" -type f 2>/dev/null | wc -l | tr -d ' ')
 if [[ "${BLOB_N}" -lt 1 ]]; then
   echo "error: expected aes-gcm blob files under vault/blobs" >&2
   exit 1
 fi
 "$BIN" --vault "$V1" verify >/dev/null
-FROM=$(backup_path "$V1" "$BAK")
+# ADR 0012: the oversized record leaves no plaintext copy in the database.
+if grep -q "$MARKER" "$V1/vault.sqlite3" "$V1"/vault.sqlite3-wal 2>/dev/null; then
+  echo "error: plaintext of an encrypted record found in vault.sqlite3" >&2
+  exit 1
+fi
+FROM=$(backup_path "$V1" "$BAK" 2>/dev/null)
 BASE=$(basename "$FROM" .sqlite3)
 MAN="$BAK/${BASE}.manifest.json"
 test -f "$MAN"
@@ -44,17 +51,15 @@ h=hashlib.sha256(db.read_bytes()).hexdigest()
 assert m.get("sqlite_sha256")==h, (m.get("sqlite_sha256"), h)
 enc = m.get("encryption_enabled")
 assert enc is True or enc == 1 or str(enc).lower() in ("true","1"), enc
+assert m.get("encryption_key_included") is False, "backup must not carry the key by default"
 blobs=list((vault/"blobs").rglob("*"))
 assert any(p.is_file() for p in blobs), "no blob files"
 print("manifest_ok", h[:16], "enc", enc, "blob_files", sum(1 for p in blobs if p.is_file()))
 PY
-# A backup does not carry the key; recovery must supply it.
-export TRACE_VAULT_KEY_FILE="$V1/keys/master.key"
-test -f "$TRACE_VAULT_KEY_FILE"
-"$BIN" --vault "$V1" restore --from "$FROM" --to "$V2"
-# Install key into restored vault path for subsequent verify.
-mkdir -p "$V2/keys"
-cp -f "$TRACE_VAULT_KEY_FILE" "$V2/keys/master.key"
+# A backup does not carry the key (no --include-key). Restore copies the
+# in-vault key whose fingerprint matches the backup from the vault running it.
+"$BIN" --vault "$V1" restore --from "$FROM" --to "$V2" >/dev/null
+cmp "$V1/keys/master.key" "$V2/keys/master.key"
 "$BIN" --vault "$V2" verify >/dev/null
 RBN=$(find "$V2/blobs" -type f 2>/dev/null | wc -l | tr -d ' ')
 test "${RBN}" -ge 1

@@ -61,6 +61,26 @@ limitations, is in the
 A behaviour that the threat model already lists as out of scope is not a
 vulnerability, but a report that it is worse than documented is welcome.
 
+## Encryption keys
+
+Encryption at rest is optional (`trace-vault encrypt-key`). With it on, an
+oversized record leaves no plaintext copy in the database.
+[ADR 0012](https://github.com/joe-broadhead/trace-vault/blob/master/docs/adr/0012-encryption-at-rest.md)
+states exactly what is encrypted and what stays plaintext.
+
+- The key lives in a file outside the vault (`encrypt-key --key-file`), in the
+  macOS keychain (`encrypt-key --keychain`), or in `$VAULT/keys/master.key`
+  (the default, mode 0600). An in-vault key protects only copies of the vault
+  that leave without `keys/`.
+- The key's fingerprint is pinned in the vault; a different key fails closed.
+- `TRACE_VAULT_KEY_FILE` overrides the key for one run. It is checked against
+  the pinned fingerprint, and `encrypt-key --status` reports it.
+- `backup` copies the key only with `--include-key`, so back the key up
+  separately.
+- Never commit a key, and never store one inside `blobs/`.
+- Content hashes and Context Pack integrity are unkeyed SHA-256: they detect
+  corruption, not tampering.
+
 ## Verifying releases
 
 Release archives are signed in CI with Sigstore cosign. See

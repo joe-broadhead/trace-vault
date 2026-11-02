@@ -8,7 +8,8 @@ use tv_domain::hash::ContentHash;
 use tv_domain::raw::RawPayload;
 use tv_domain::{CONTRACT_VERSION, SCHEMA_USER_VERSION};
 
-use crate::security::{decrypt_blob, resolve_key_material};
+use crate::security::{decode_blob, AES_GCM};
+use crate::vault::Vault;
 
 /// Tune SQLite for multi-GB verify scans (read-heavy, single connection).
 fn tune_verify_connection(conn: &Connection) {
@@ -20,7 +21,8 @@ fn tune_verify_connection(conn: &Connection) {
     );
 }
 
-/// How deep [`verify_with`] checks.
+/// How deep [`verify`] checks. Passed explicitly (`verify --full`); there is
+/// no environment override.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VerifyOptions {
     /// Run SQLite's full `integrity_check` and scan every row. Without it a
@@ -103,6 +105,12 @@ pub struct VerifyReport {
     pub event_raw_hash_mismatches: i64,
     /// FTS body/title does not match search_docs redacted fields
     pub fts_content_mismatches: i64,
+    /// Sealed event payloads or tool metadata that do not open with the vault
+    /// key, or whose plaintext disagrees with the raw record (hard fail).
+    pub sealed_payload_issues: i64,
+    /// Blobs stored without encryption in a vault that has encryption on
+    /// (written before it was enabled). A warning, not a failure.
+    pub plaintext_blobs: i64,
     /// Per-parse_state raw counts (complete/partial/unknown/excluded/quarantined/failed).
     pub parse_state_counts: serde_json::Map<String, serde_json::Value>,
     /// Canonical surface counts for zero-drop accounting.
@@ -113,16 +121,9 @@ pub struct VerifyReport {
     pub notes: Vec<String>,
 }
 
-/// [`verify_with`] at the default depth.
-pub fn verify(conn: &Connection, root: &Path) -> Result<VerifyReport, String> {
-    verify_with(conn, root, &VerifyOptions::default())
-}
-
-pub fn verify_with(
-    conn: &Connection,
-    root: &Path,
-    opts: &VerifyOptions,
-) -> Result<VerifyReport, String> {
+pub fn verify(vault: &Vault, opts: VerifyOptions) -> Result<VerifyReport, String> {
+    let conn = vault.conn();
+    let root: &Path = &vault.root;
     tune_verify_connection(conn);
 
     let user_version: i32 = conn
@@ -353,8 +354,10 @@ pub fn verify_with(
             OR EXISTS (SELECT 1 FROM tombstones t WHERE t.entity_kind='raw_record' AND t.entity_id=r.id)",
     )?;
 
-    // Full raw payload verification (no LIMIT): every non-excluded row must
-    // deserialize as RawPayload; inline bodies re-hash; blob refs must exist.
+    // Full raw payload verification (no LIMIT): every row that still holds its
+    // payload must deserialize as RawPayload; inline bodies re-hash; blob refs
+    // must exist. That includes excluded rows that kept their bytes (retention,
+    // pre-ingest exclusion); only tombstone-redacted bodies are skipped.
     // Preload blob catalog so blob-backed rows are O(1) lookups (no N+1).
     let blob_catalog = load_blob_catalog(conn)?;
     let mut raw_hash_mismatches = 0i64;
@@ -362,8 +365,30 @@ pub fn verify_with(
     {
         let mut stmt = conn
             .prepare(
+                "SELECT COALESCE(parse_reason, 'unspecified'), COUNT(*) FROM raw_records
+                 WHERE parse_state = 'excluded' GROUP BY 1 ORDER BY 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(|e| e.to_string())?;
+        let mut parts = Vec::new();
+        for row in rows {
+            let (reason, n) = row.map_err(|e| e.to_string())?;
+            parts.push(format!("{reason}={n}"));
+        }
+        if !parts.is_empty() {
+            notes.push(format!(
+                "excluded raw by reason: {} (tombstoned rows are redacted; others keep and verify their payload)",
+                parts.join(" ")
+            ));
+        }
+    }
+    {
+        let mut stmt = conn
+            .prepare(
                 "SELECT id, content_hash_hex, payload_json FROM raw_records
-                 WHERE parse_state != 'excluded'",
+                 WHERE parse_state != 'excluded' OR payload_json NOT LIKE '{\"redacted\":true%'",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -486,6 +511,11 @@ pub fn verify_with(
     // Encrypted (aes-gcm) and zstd: presence + readable only (content is not plaintext hash).
     let mut blob_missing = 0i64;
     let mut blob_hash_mismatches = 0i64;
+    let mut plaintext_blobs = 0i64;
+    let encryption_on = crate::keys::encryption_enabled(conn);
+    // Resolved once, on the first encrypted blob. A missing or mismatched key
+    // fails every encrypted blob (fail closed) with one note.
+    let mut blob_key: Option<Result<Option<crate::keys::VaultKey>, String>> = None;
     let blobs_root = root.join("blobs");
     {
         let mut stmt = conn
@@ -527,29 +557,37 @@ pub fn verify_with(
                     continue;
                 }
             }
+            if encryption_on && compression.as_deref() != Some(AES_GCM) {
+                plaintext_blobs += 1;
+            }
             match std::fs::read(&file) {
                 Ok(on_disk) => {
-                    // Recover plaintext for hash check when we can.
-                    let plaintext: Result<Vec<u8>, String> = match compression.as_deref() {
-                        Some("aes-gcm") => match resolve_key_material(root) {
-                            Ok(Some(key)) => {
-                                decrypt_blob(&key, &on_disk).map_err(|e| e.to_string())
+                    // Recover plaintext for hash check (decrypting when needed).
+                    let plaintext: Result<Vec<u8>, String> = if compression.as_deref()
+                        == Some(AES_GCM)
+                    {
+                        let key = blob_key.get_or_insert_with(|| {
+                            let k = vault.active_key().map_err(|e| e.to_string());
+                            match &k {
+                                Ok(None) => notes.push(
+                                    "encrypted blobs present but encryption is not enabled in encryption_meta".into(),
+                                ),
+                                Err(e) => notes.push(format!(
+                                    "encrypted blobs cannot be verified: {e}"
+                                )),
+                                Ok(Some(_)) => {}
                             }
-                            Ok(None) => {
-                                // Encryption used but no key available — fail closed.
-                                notes.push(format!(
-                                    "aes-gcm blob without key (cannot verify) hash={hex}"
-                                ));
-                                Err("no key".into())
-                            }
-                            Err(e) => {
-                                notes.push(format!("key resolve failed hash={hex}: {e}"));
-                                Err(e.to_string())
-                            }
-                        },
-                        Some("zstd") => zstd::decode_all(on_disk.as_slice())
-                            .map_err(|e| format!("zstd decode: {e}")),
-                        _ => Ok(on_disk),
+                            k
+                        });
+                        match &*key {
+                            Ok(Some(k)) => decode_blob(&on_disk, Some(AES_GCM), Some(k))
+                                .map_err(|e| e.to_string()),
+                            Ok(None) => Err("encryption not enabled".into()),
+                            Err(e) => Err(e.clone()),
+                        }
+                    } else {
+                        decode_blob(&on_disk, compression.as_deref(), None)
+                            .map_err(|e| e.to_string())
                     };
                     match plaintext {
                         Ok(pt) => {
@@ -716,11 +754,12 @@ pub fn verify_with(
         let total_docs: i64 = conn
             .query_row("SELECT COUNT(*) FROM search_docs", [], |r| r.get(0))
             .unwrap_or(0);
-        let limit = capped_limit(total_docs, full_integrity);
+        let limit = capped_limit(total_docs, opts.full_integrity);
         let mut n = 0i64;
         let mut stmt = conn
             .prepare(
-                "SELECT d.body_redacted, e.payload_json FROM search_docs d
+                "SELECT d.body_redacted, e.payload_json, e.payload_sealed, e.content_hash_hex
+                 FROM search_docs d
                  JOIN events e ON e.id = d.event_id
                  JOIN raw_records r ON r.id = e.raw_record_id
                  WHERE r.parse_state != 'excluded'
@@ -730,11 +769,21 @@ pub fn verify_with(
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([limit], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, String>(3)?,
+                ))
             })
             .map_err(|e| e.to_string())?;
         for row in rows {
-            let (body, payload) = row.map_err(|e| e.to_string())?;
+            let (body, stored, sealed, hash) = row.map_err(|e| e.to_string())?;
+            // A sealed payload that does not open is counted by the sealed pass.
+            let Ok(payload) = vault.open_payload(&stored, sealed, &hash) else {
+                n += 1;
+                continue;
+            };
             let expected = crate::derive::redact_text(&payload);
             if body != expected {
                 n += 1;
@@ -801,7 +850,7 @@ pub fn verify_with(
                     manifest_issues += 1;
                     budget_note(&mut notes, &mut note_budget, || {
                         format!(
-                            "source_manifest source={sid} gen={gen}: content_hash mismatch (tampered)"
+                            "source_manifest source={sid} gen={gen}: content_hash mismatch (corrupted or edited)"
                         )
                     });
                     continue;
@@ -941,7 +990,7 @@ pub fn verify_with(
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        let limit = capped_limit(total, full_integrity);
+        let limit = capped_limit(total, opts.full_integrity);
         let mut n = 0i64;
         let mut stmt = conn
             .prepare(
@@ -980,12 +1029,20 @@ pub fn verify_with(
         ));
     }
 
+    // Sealed rows (ADR 0012): every sealed event payload and tool metadata must
+    // open with the vault key; an event payload must equal its JSONL raw record.
+    // An encrypted SQLite raw keeps its typed row object only inside the blob.
+    let sealed_payload_issues = check_sealed_rows(vault, opts, &mut notes)?;
+
     // SQLite raw rows must retain complete typed native_json objects (audit re-P0-13).
-    // Coordinate pattern `table:rowid:N` or with `:gG` suffix.
+    // Coordinate pattern `table:rowid:N` or with `:gG` suffix. An encrypted raw
+    // has no native_json; check_sealed_rows checks the decrypted object instead.
     let sqlite_native_incomplete = count(
         "SELECT COUNT(*) FROM raw_records r
          WHERE r.parse_state NOT IN ('excluded')
            AND r.coordinate LIKE '%:rowid:%'
+           AND NOT (r.native_json IS NULL
+                    AND json_extract(r.payload_json, '$.blob.compression') = 'aes-gcm')
            AND (
              r.native_json IS NULL
              OR TRIM(r.native_json) = ''
@@ -1002,6 +1059,16 @@ pub fn verify_with(
 
     if blob_hash_mismatches > 0 {
         notes.push(format!("blob_hash_mismatches={blob_hash_mismatches}"));
+    }
+    if sealed_payload_issues > 0 {
+        notes.push(format!(
+            "sealed_payload_issues={sealed_payload_issues} (sealed rows that do not open or disagree with their raw record)"
+        ));
+    }
+    if plaintext_blobs > 0 {
+        notes.push(format!(
+            "warning: plaintext_blobs={plaintext_blobs} written before encryption was enabled; run `trace-vault encrypt-key --reencrypt`"
+        ));
     }
     if tool_ref_orphans > 0 {
         notes.push(format!(
@@ -1088,6 +1155,7 @@ pub fn verify_with(
         && blob_outbox_pending == 0
         && event_payload_mismatches == 0
         && sqlite_native_incomplete == 0
+        && sealed_payload_issues == 0
         && handoff_cycles == 0;
 
     Ok(VerifyReport {
@@ -1128,6 +1196,8 @@ pub fn verify_with(
         sqlite_hwm_issues,
         event_raw_hash_mismatches,
         fts_content_mismatches,
+        sealed_payload_issues,
+        plaintext_blobs,
         parse_state_counts,
         event_count,
         session_count,
@@ -1135,6 +1205,125 @@ pub fn verify_with(
         blob_count,
         notes,
     })
+}
+
+/// Open every sealed row with the vault key. A sealed JSONL event payload must
+/// equal its raw record's JSON, and an encrypted SQLite raw must decrypt to a
+/// typed row object. Returns the number of failing rows.
+fn check_sealed_rows(
+    vault: &Vault,
+    opts: VerifyOptions,
+    notes: &mut Vec<String>,
+) -> Result<i64, String> {
+    let conn = vault.conn();
+    let mut issues = 0i64;
+    let mut budget = 10i64;
+    let total: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE payload_sealed=1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT e.id, e.payload_json, e.content_hash_hex, r.coordinate, r.payload_json
+             FROM events e JOIN raw_records r ON r.id = e.raw_record_id
+             WHERE e.payload_sealed = 1 AND r.parse_state != 'excluded'
+             LIMIT ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([capped_limit(total, opts.full_integrity)], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let (eid, stored, hash, coordinate, raw_payload) = row.map_err(|e| e.to_string())?;
+        let opened = match vault.open_sealed(&stored, &hash) {
+            Ok(t) => t,
+            Err(e) => {
+                issues += 1;
+                budget_note(notes, &mut budget, || {
+                    format!("sealed event {eid} does not open: {e}")
+                });
+                continue;
+            }
+        };
+        // A raw-pointer stub opens to the raw JSON itself; only ciphertext
+        // stubs need comparing against the raw record.
+        if stored == crate::crypto::RAW_POINTER_STUB || !coordinate.starts_with("byte:") {
+            continue;
+        }
+        let raw_bytes = match serde_json::from_str::<RawPayload>(&raw_payload) {
+            Ok(RawPayload::Blob { hash, .. }) => vault.get_blob_secure(&hash).ok(),
+            Ok(p @ RawPayload::Inline { .. }) => p.decode_inline(),
+            Err(_) => None,
+        };
+        let raw_json = raw_bytes.and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+        let event_json = serde_json::from_str::<serde_json::Value>(&opened).ok();
+        if raw_json.is_none() || raw_json != event_json {
+            issues += 1;
+            budget_note(notes, &mut budget, || {
+                format!("sealed event {eid}: payload != raw record JSON")
+            });
+        }
+    }
+    let mut stmt = conn
+        .prepare("SELECT id, metadata_json FROM tool_executions WHERE metadata_sealed = 1")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let (tid, stored) = row.map_err(|e| e.to_string())?;
+        let ok = vault
+            .open_sealed(&stored, "")
+            .ok()
+            .is_some_and(|t| serde_json::from_str::<serde_json::Value>(&t).is_ok());
+        if !ok {
+            issues += 1;
+            budget_note(notes, &mut budget, || {
+                format!("sealed tool metadata {tid} does not open")
+            });
+        }
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, payload_json FROM raw_records
+             WHERE parse_state != 'excluded'
+               AND coordinate LIKE '%:rowid:%'
+               AND native_json IS NULL
+               AND json_extract(payload_json, '$.blob.compression') = 'aes-gcm'",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let (rid, payload) = row.map_err(|e| e.to_string())?;
+        let typed = match serde_json::from_str::<RawPayload>(&payload) {
+            Ok(RawPayload::Blob { hash, .. }) => vault
+                .get_blob_secure(&hash)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .is_some_and(|v| v.get("rowid").is_some()),
+            _ => false,
+        };
+        if !typed {
+            issues += 1;
+            budget_note(notes, &mut budget, || {
+                format!("encrypted sqlite raw {rid} does not decrypt to a typed row object")
+            });
+        }
+    }
+    Ok(issues)
 }
 
 // --- Source range / HWM reconciliation -------------------------------------------------

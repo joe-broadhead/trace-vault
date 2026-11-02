@@ -1,11 +1,13 @@
 //! Path confinement, encryption, redaction, tombstones, audit (M4).
 
+use crate::keys::VaultKey;
 use crate::vault::{StoreError, Vault};
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use rand::Rng;
 use rusqlite::{params, OptionalExtension};
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use tv_domain::hash::ContentHash;
 use tv_domain::ids::DeterministicId;
@@ -103,104 +105,293 @@ pub fn is_hostile_path(s: &str) -> bool {
     false
 }
 
-/// Load or create vault encryption key from env TRACE_VAULT_KEY_FILE or vault/keys/master.key
-pub fn resolve_key_material(vault_root: &Path) -> Result<Option<[u8; 32]>, StoreError> {
-    if let Ok(path) = std::env::var("TRACE_VAULT_KEY_FILE") {
-        let bytes = fs::read(&path)
-            .map_err(|e| StoreError::Invalid(format!("cannot read TRACE_VAULT_KEY_FILE: {e}")))?;
-        return parse_key(&bytes);
-    }
-    let key_path = vault_root.join("keys").join("master.key");
-    if key_path.exists() {
-        let bytes = fs::read(&key_path)?;
-        return parse_key(&bytes);
-    }
-    Ok(None)
-}
+/// Legacy encrypted blob: `TV01 || nonce[12] || ciphertext+tag`. Read only.
+const MAGIC_V1: &[u8; 4] = b"TV01";
+/// Current encrypted blob: `TV02 || key_id[8] || nonce[12] || ciphertext+tag`.
+/// The 12-byte header (`magic || key_id`) is bound as AES-GCM associated data.
+const MAGIC_V2: &[u8; 4] = b"TV02";
+const ZSTD_MAGIC: &[u8; 4] = &[0x28, 0xb5, 0x2f, 0xfd];
 
-fn parse_key(bytes: &[u8]) -> Result<Option<[u8; 32]>, StoreError> {
-    // accept raw 32 bytes or base64/hex of 32 bytes
-    if bytes.len() == 32 {
-        let mut k = [0u8; 32];
-        k.copy_from_slice(bytes);
-        return Ok(Some(k));
-    }
-    let s = std::str::from_utf8(bytes)
-        .map_err(|_| StoreError::Invalid("key file not utf8/raw32".into()))?
-        .trim();
-    if let Ok(decoded) = hex::decode(s) {
-        if decoded.len() == 32 {
-            let mut k = [0u8; 32];
-            k.copy_from_slice(&decoded);
-            return Ok(Some(k));
-        }
-    }
-    if let Ok(decoded) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s) {
-        if decoded.len() == 32 {
-            let mut k = [0u8; 32];
-            k.copy_from_slice(&decoded);
-            return Ok(Some(k));
-        }
-    }
-    Err(StoreError::Invalid(
-        "encryption key must be 32 raw bytes, 64 hex chars, or base64 of 32 bytes".into(),
-    ))
-}
-
-pub(crate) fn generate_and_store_key(vault_root: &Path) -> Result<PathBuf, StoreError> {
-    let dir = vault_root.join("keys");
-    fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-    }
-    let path = dir.join("master.key");
-    if path.exists() {
-        return Err(StoreError::Invalid(
-            "master.key already exists; refuse overwrite".into(),
-        ));
-    }
-    let mut key = [0u8; 32];
-    rand::rng().fill_bytes(&mut key);
-    fs::write(&path, hex::encode(key))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
-    // Never store key beside ciphertext without explicit flag — key lives in keys/, blobs in blobs/
-    Ok(path)
-}
-
-pub fn encrypt_blob(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, StoreError> {
-    let cipher =
-        Aes256Gcm::new_from_slice(key).map_err(|e| StoreError::Invalid(format!("bad key: {e}")))?;
+pub fn encrypt_blob(key: &VaultKey, plaintext: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let cipher = Aes256Gcm::new_from_slice(key.bytes())
+        .map_err(|e| StoreError::Invalid(format!("bad key: {e}")))?;
     let mut nonce_bytes = [0u8; 12];
     rand::rng().fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
+    let mut header = Vec::with_capacity(12);
+    header.extend_from_slice(MAGIC_V2);
+    header.extend_from_slice(&key.key_id());
     let ct = cipher
-        .encrypt(nonce, plaintext)
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad: &header,
+            },
+        )
         .map_err(|e| StoreError::Invalid(format!("encrypt failed: {e}")))?;
-    // format: magic || nonce || ciphertext
-    let mut out = Vec::with_capacity(4 + 12 + ct.len());
-    out.extend_from_slice(b"TV01");
+    let mut out = Vec::with_capacity(header.len() + 12 + ct.len());
+    out.extend_from_slice(&header);
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&ct);
     Ok(out)
 }
 
-pub fn decrypt_blob(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, StoreError> {
-    if data.len() < 4 + 12 + 16 || &data[..4] != b"TV01" {
-        return Err(StoreError::Invalid("not an encrypted blob".into()));
+/// Decrypt a `TV02` blob, or a legacy `TV01` blob.
+pub fn decrypt_blob(key: &VaultKey, data: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let cipher = Aes256Gcm::new_from_slice(key.bytes())
+        .map_err(|e| StoreError::Invalid(format!("bad key: {e}")))?;
+    if data.len() >= 4 + 8 + 12 + 16 && &data[..4] == MAGIC_V2 {
+        let (header, rest) = data.split_at(12);
+        if header[4..] != key.key_id() {
+            return Err(StoreError::Invalid(format!(
+                "blob was encrypted with key id {} but the active key id is {}",
+                hex::encode(&header[4..]),
+                hex::encode(key.key_id())
+            )));
+        }
+        let (nonce, ct) = rest.split_at(12);
+        return cipher
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ct,
+                    aad: header,
+                },
+            )
+            .map_err(|_| StoreError::Invalid("decrypt failed (corrupt blob)".into()));
     }
-    let nonce = Nonce::from_slice(&data[4..16]);
-    let ct = &data[16..];
-    let cipher =
-        Aes256Gcm::new_from_slice(key).map_err(|e| StoreError::Invalid(format!("bad key: {e}")))?;
-    cipher
-        .decrypt(nonce, ct)
-        .map_err(|_| StoreError::Invalid("decrypt failed (wrong key or corrupt)".into()))
+    if data.len() >= 4 + 12 + 16 && &data[..4] == MAGIC_V1 {
+        let nonce = Nonce::from_slice(&data[4..16]);
+        return cipher
+            .decrypt(nonce, &data[16..])
+            .map_err(|_| StoreError::Invalid("decrypt failed (wrong key or corrupt)".into()));
+    }
+    Err(StoreError::Invalid("not an encrypted blob".into()))
+}
+
+/// fsync a directory so a rename or new entry inside it is durable.
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+/// Owner-only file write that is atomic and durable: temp file in the same
+/// directory, fsync, rename over `path`, fsync the directory. A crash leaves
+/// either the old file or the complete new one, never a truncated file.
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("atomic write target has no parent"))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!("{TMP_PREFIX}{name}-{}", uuid::Uuid::new_v4()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let result = (|| {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)?;
+        sync_dir(dir)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Prefix of in-flight atomic-write temp files. `gc` removes strays.
+pub(crate) const TMP_PREFIX: &str = ".tmp-";
+
+/// `blobs.compression` label for an encrypted blob (any envelope version).
+pub(crate) const AES_GCM: &str = "aes-gcm";
+
+/// Encode plaintext for storage under a `blobs.compression` label.
+fn encode_blob(
+    plaintext: &[u8],
+    compression: Option<&str>,
+    key: Option<&VaultKey>,
+) -> Result<Vec<u8>, StoreError> {
+    match compression {
+        Some(AES_GCM) => {
+            let key = key.ok_or_else(|| {
+                StoreError::Invalid(
+                    "encrypted blob needs the vault key, which is unavailable".into(),
+                )
+            })?;
+            encrypt_blob(key, plaintext)
+        }
+        Some("zstd") => Ok(zstd::encode_all(plaintext, 3)?),
+        None => Ok(plaintext.to_vec()),
+        Some(other) => Err(StoreError::Invalid(format!(
+            "unknown blob compression {other:?}"
+        ))),
+    }
+}
+
+/// Decode stored blob bytes under their `blobs.compression` label.
+pub(crate) fn decode_blob(
+    on_disk: &[u8],
+    compression: Option<&str>,
+    key: Option<&VaultKey>,
+) -> Result<Vec<u8>, StoreError> {
+    match compression {
+        Some(AES_GCM) => {
+            let key = key.ok_or_else(|| {
+                StoreError::Invalid(
+                    "encrypted blob needs the vault key, which is unavailable".into(),
+                )
+            })?;
+            decrypt_blob(key, on_disk)
+        }
+        Some("zstd") => {
+            zstd::decode_all(on_disk).map_err(|e| StoreError::Invalid(format!("zstd decode: {e}")))
+        }
+        None => Ok(on_disk.to_vec()),
+        Some(other) => Err(StoreError::Invalid(format!(
+            "unknown blob compression {other:?}"
+        ))),
+    }
+}
+
+/// Best guess of a file's encoding from its leading bytes. Only used to adopt
+/// an orphan file that has no `blobs` row (a crash between write and commit).
+fn sniff_compression(on_disk: &[u8]) -> Option<&'static str> {
+    if on_disk.starts_with(MAGIC_V2) || on_disk.starts_with(MAGIC_V1) {
+        Some(AES_GCM)
+    } else if on_disk.starts_with(ZSTD_MAGIC) {
+        Some("zstd")
+    } else {
+        None
+    }
+}
+
+/// True when the file decodes, under `compression`, to exactly `size` bytes
+/// hashing to `hash_hex`.
+fn blob_file_matches(
+    path: &Path,
+    compression: Option<&str>,
+    hash_hex: &str,
+    size: usize,
+    key: Option<&VaultKey>,
+) -> bool {
+    let Ok(on_disk) = fs::read(path) else {
+        return false;
+    };
+    match decode_blob(&on_disk, compression, key) {
+        Ok(pt) => pt.len() == size && ContentHash::sha256_bytes(&pt).hex == hash_hex,
+        Err(_) => false,
+    }
+}
+
+/// Relative path of a blob under `blobs/`, rejecting escapes.
+pub(crate) fn confined_blob_rel(rel: &str) -> Option<&str> {
+    if rel.is_empty() || rel.contains("..") || Path::new(rel).is_absolute() {
+        None
+    } else {
+        Some(rel)
+    }
+}
+
+/// Store `plaintext` as the content-addressed blob `hash`, inside an open
+/// transaction, and return the `blobs.compression` of the stored copy.
+///
+/// - An existing `blobs` row keeps its encoding; its file is verified (size and
+///   hash after decoding) and rewritten atomically if missing or damaged.
+/// - A file without a row (crash between write and commit) is adopted only if
+///   it verifies; otherwise it is replaced.
+/// - New blobs are encrypted when `key` is set.
+///
+/// Any pending deletion of the same hash is cancelled: the blob is live again.
+pub(crate) fn store_blob(
+    tx: &rusqlite::Connection,
+    root: &Path,
+    hash: &ContentHash,
+    plaintext: &[u8],
+    key: Option<&VaultKey>,
+) -> Result<Option<String>, StoreError> {
+    let blobs_root = root.join("blobs");
+    let default_rel = format!("{}/{}", &hash.hex[..2], hash.hex);
+    let row: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT path, compression FROM blobs WHERE hash_hex=?1",
+            [&hash.hex],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    tx.execute(
+        "DELETE FROM blob_delete_outbox WHERE hash_hex=?1",
+        [&hash.hex],
+    )?;
+    if let Some((rel, compression)) = row {
+        let rel = confined_blob_rel(&rel).unwrap_or(&default_rel).to_string();
+        let path = blobs_root.join(&rel);
+        if !blob_file_matches(
+            &path,
+            compression.as_deref(),
+            &hash.hex,
+            plaintext.len(),
+            key,
+        ) {
+            ensure_blob_dir(&blobs_root, &path)?;
+            write_file_atomic(&path, &encode_blob(plaintext, compression.as_deref(), key)?)?;
+        }
+        return Ok(compression);
+    }
+    let path = blobs_root.join(&default_rel);
+    let adopted = fs::read(&path)
+        .ok()
+        .map(|b| sniff_compression(&b))
+        .filter(|c| blob_file_matches(&path, *c, &hash.hex, plaintext.len(), key));
+    let compression = match adopted {
+        Some(c) => c.map(str::to_string),
+        None => {
+            let compression = key.map(|_| AES_GCM.to_string());
+            ensure_blob_dir(&blobs_root, &path)?;
+            write_file_atomic(&path, &encode_blob(plaintext, compression.as_deref(), key)?)?;
+            compression
+        }
+    };
+    tx.execute(
+        "INSERT INTO blobs(hash_algo, hash_hex, size_bytes, compression, path, created_at)
+         VALUES ('sha256', ?1, ?2, ?3, ?4, ?5)",
+        params![
+            hash.hex,
+            plaintext.len() as i64,
+            compression,
+            default_rel,
+            now_utc().to_rfc3339()
+        ],
+    )?;
+    Ok(compression)
+}
+
+/// Create the fan-out directory of a blob path, durably.
+fn ensure_blob_dir(blobs_root: &Path, path: &Path) -> Result<(), StoreError> {
+    if let Some(dir) = path.parent() {
+        if !dir.exists() {
+            fs::create_dir_all(dir)?;
+            restrict_owner_dir(dir);
+            sync_dir(blobs_root)?;
+        }
+    }
+    Ok(())
 }
 
 impl Vault {
@@ -214,81 +405,12 @@ impl Vault {
         Ok(())
     }
 
-    pub fn enable_encryption(&self) -> Result<PathBuf, StoreError> {
-        let path = generate_and_store_key(&self.root)?;
-        self.conn().execute(
-            "INSERT OR REPLACE INTO encryption_meta(key, value) VALUES ('algo', ?1)",
-            params![ENCRYPTION_ALGO],
-        )?;
-        self.conn().execute(
-            "INSERT OR REPLACE INTO encryption_meta(key, value) VALUES ('enabled', '1')",
-            [],
-        )?;
-        self.audit(
-            "encryption_enabled",
-            serde_json::json!({"algo": ENCRYPTION_ALGO, "key_path": "keys/master.key"}),
-        )?;
-        Ok(path)
-    }
-
     pub fn encryption_enabled(&self) -> bool {
-        self.conn()
-            .query_row(
-                "SELECT value FROM encryption_meta WHERE key='enabled'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .map(|v| v == "1")
-            .unwrap_or(false)
+        crate::keys::encryption_enabled(self.conn())
     }
 
-    pub fn put_blob_secure(&self, bytes: &[u8], compress: bool) -> Result<ContentHash, StoreError> {
-        let enabled = self.encryption_enabled();
-        let key = resolve_key_material(&self.root)?;
-        // Fail closed: encryption enabled requires key material.
-        let (store_bytes, compression) = if enabled {
-            let k = key.ok_or_else(|| {
-                StoreError::Invalid(
-                    "encryption enabled but key unavailable (TRACE_VAULT_KEY_FILE or keys/master.key)"
-                        .into(),
-                )
-            })?;
-            (encrypt_blob(&k, bytes)?, Some("aes-gcm".to_string()))
-        } else if compress && bytes.len() > 256 {
-            (zstd::encode_all(bytes, 3)?, Some("zstd".to_string()))
-        } else {
-            (bytes.to_vec(), None)
-        };
-        // hash is always of plaintext for identity
-        let hash = ContentHash::sha256_bytes(bytes);
-        let rel = format!("{}/{}", &hash.hex[..2], hash.hex);
-        let path = self.root.join("blobs").join(&rel);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if !path.exists() {
-            fs::write(&path, &store_bytes)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-            }
-        }
-        self.conn().execute(
-            "INSERT OR IGNORE INTO blobs(hash_algo, hash_hex, size_bytes, compression, path, created_at)
-             VALUES ('sha256', ?1, ?2, ?3, ?4, ?5)",
-            params![
-                hash.hex,
-                bytes.len() as i64,
-                compression,
-                rel,
-                now_utc().to_rfc3339()
-            ],
-        )?;
-        Ok(hash)
-    }
-
-    /// Read a blob, decrypting when compression=aes-gcm.
+    /// Read a blob's plaintext, decrypting with the vault key when needed, and
+    /// check it against its content hash.
     pub fn get_blob_secure(
         &self,
         hash: &tv_domain::hash::ContentHash,
@@ -300,19 +422,16 @@ impl Vault {
                 [&hash.hex],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .map_err(|_| StoreError::NotFound(hash.hex.clone()))?;
-        let on_disk = fs::read(self.root.join("blobs").join(&rel))?;
-        let plaintext = match compression.as_deref() {
-            Some("aes-gcm") => {
-                let k = resolve_key_material(&self.root)?.ok_or_else(|| {
-                    StoreError::Invalid("encrypted blob requires key material".into())
-                })?;
-                decrypt_blob(&k, &on_disk)?
-            }
-            Some("zstd") => zstd::decode_all(on_disk.as_slice())
-                .map_err(|e| StoreError::Invalid(format!("zstd decode: {e}")))?,
-            _ => on_disk,
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(hash.hex.clone()))?;
+        let rel = confined_blob_rel(&rel)
+            .ok_or_else(|| StoreError::Invalid(format!("blob path not confined: {rel:?}")))?;
+        let on_disk = fs::read(self.root.join("blobs").join(rel))?;
+        let key = match compression.as_deref() {
+            Some(AES_GCM) => Some(self.keys.require_key(self.conn(), &self.root)?),
+            _ => None,
         };
+        let plaintext = decode_blob(&on_disk, compression.as_deref(), key.as_ref())?;
         let got = tv_domain::hash::ContentHash::sha256_bytes(&plaintext);
         if got.hex != hash.hex {
             return Err(StoreError::Invalid(format!(
@@ -584,9 +703,10 @@ impl Vault {
         Ok(plan)
     }
 
-    /// Blobs that become unreferenced if `except_raw_id` (the only remaining
-    /// referrer of `hash_hex`) is excluded. Empty when another live raw still
-    /// references the same content.
+    /// Blobs that become unreferenced once `except_raw_id` is redacted. Empty
+    /// when any other raw record still points at the blob, including an
+    /// excluded one that kept its payload (retention, pre-ingest exclusion):
+    /// only a tombstone-redacted body releases its blob.
     fn orphan_blobs_for(
         conn: &rusqlite::Connection,
         hash_hex: &str,
@@ -602,7 +722,7 @@ impl Vault {
                  SELECT 1 FROM raw_records r
                  WHERE r.content_hash_hex = b.hash_hex
                    AND r.id != ?2
-                   AND r.parse_state != 'excluded'
+                   AND json_extract(r.payload_json, '$.blob.hash.hex') = b.hash_hex
                )",
         )?;
         let rows = stmt.query_map(params![hash_hex, except_raw_id], |r| {
@@ -697,7 +817,8 @@ impl Vault {
         )?;
         tx.execute(raw_redact_sql, [raw_id])?;
         tx.execute(
-            "UPDATE events SET payload_json='{\"redacted\":true,\"tombstoned\":true}' WHERE raw_record_id=?1",
+            "UPDATE events SET payload_json='{\"redacted\":true,\"tombstoned\":true}', payload_sealed=0
+             WHERE raw_record_id=?1",
             [raw_id],
         )?;
         tx.execute(
@@ -811,7 +932,9 @@ impl Vault {
         Ok(())
     }
 
-    /// Retry pending blob deletions (call on vault open / support).
+    /// Retry pending blob deletions (call on vault open / support). A blob
+    /// that a raw record points at again (re-ingest, force-rescan) is kept and
+    /// its outbox entry cancelled.
     pub fn drain_blob_delete_outbox(&self) -> Result<usize, StoreError> {
         let rows: Vec<(String, Option<String>)> = {
             let mut stmt = self.conn().prepare(
@@ -822,6 +945,22 @@ impl Vault {
         };
         let mut n = 0usize;
         for (hex, rel) in rows {
+            let referenced = self
+                .conn()
+                .query_row(
+                    "SELECT 1 FROM raw_records
+                     WHERE content_hash_hex=?1 AND json_extract(payload_json, '$.blob.hash.hex')=?1
+                     LIMIT 1",
+                    [&hex],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if referenced {
+                self.conn()
+                    .execute("DELETE FROM blob_delete_outbox WHERE hash_hex=?1", [&hex])?;
+                continue;
+            }
             if Self::finalize_blob_delete(&self.root, &hex, rel.as_deref()).is_ok() {
                 let _ = self
                     .conn()
@@ -1087,7 +1226,135 @@ pub(crate) fn restrict_owner_dir(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Fixture;
+    use serde_json::json;
     use tempfile::tempdir;
+
+    const THRESHOLD: usize = 64;
+
+    fn big(marker: &str) -> serde_json::Value {
+        json!({"type": "user", "message": {"role": "user", "content": format!("{marker} {}", "y".repeat(512))}})
+    }
+
+    fn blob_path(fx: &Fixture, hash: &ContentHash) -> PathBuf {
+        fx.dir
+            .path()
+            .join("blobs")
+            .join(&hash.hex[..2])
+            .join(&hash.hex)
+    }
+
+    /// TV-7: a crash between the blob write and the commit used to leave a
+    /// truncated file that every later ingest trusted.
+    #[test]
+    fn truncated_blob_is_detected_and_repaired_on_reingest() {
+        let mut fx = Fixture::new();
+        let a = fx.line(&big("first"), None);
+        let path = blob_path(&fx, &a.hash);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{\"type\":\"us").unwrap();
+        fx.commit(&[&a], THRESHOLD, false).unwrap();
+        assert!(
+            fx.v.verify().unwrap().ok,
+            "an orphan truncated file is replaced"
+        );
+
+        // Damage after commit is detected...
+        let full = fs::read(&path).unwrap();
+        fs::write(&path, &full[..full.len() / 2]).unwrap();
+        let rep = fx.v.verify().unwrap();
+        assert!(!rep.ok);
+        assert!(rep.blob_hash_mismatches > 0);
+        // ...and repaired by the next observation of the same content.
+        let again = fx.line(&big("first"), None);
+        fx.commit(&[&again], THRESHOLD, false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), full);
+        assert!(fx.v.verify().unwrap().ok);
+        let leftovers = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(TMP_PREFIX)
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn gc_removes_stray_blob_temp_files() {
+        let mut fx = Fixture::new();
+        let a = fx.line(&big("tmp"), None);
+        fx.commit(&[&a], THRESHOLD, false).unwrap();
+        let stray = blob_path(&fx, &a.hash)
+            .parent()
+            .unwrap()
+            .join(format!("{TMP_PREFIX}{}-crash", a.hash.hex));
+        fs::write(&stray, b"partial").unwrap();
+        assert_eq!(fx.v.gc(true).unwrap().temp_files_removed, 1);
+        assert!(stray.exists());
+        assert_eq!(fx.v.gc(false).unwrap().temp_files_removed, 1);
+        assert!(!stray.exists());
+        assert!(blob_path(&fx, &a.hash).exists());
+    }
+
+    /// L1: an outbox entry left by an interrupted deletion must not remove a
+    /// blob that a raw record references again.
+    #[test]
+    fn outbox_drain_keeps_a_blob_that_is_referenced_again() {
+        let mut fx = Fixture::new();
+        let a = fx.line(&big("outbox"), None);
+        fx.commit(&[&a], THRESHOLD, false).unwrap();
+        fx.v.conn()
+            .execute(
+                "INSERT INTO blob_delete_outbox(hash_hex, path, state, enqueued_at)
+                 VALUES (?1, ?2, 'pending_delete', '2026-01-01T00:00:00Z')",
+                params![a.hash.hex, format!("{}/{}", &a.hash.hex[..2], a.hash.hex)],
+            )
+            .unwrap();
+        assert_eq!(fx.v.drain_blob_delete_outbox().unwrap(), 0);
+        assert!(blob_path(&fx, &a.hash).exists());
+        let pending: i64 =
+            fx.v.conn()
+                .query_row("SELECT COUNT(*) FROM blob_delete_outbox", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(pending, 0, "the stale deletion is cancelled");
+        assert!(fx.v.verify().unwrap().ok);
+    }
+
+    /// L5: an excluded record that kept its payload still owns its blob, and
+    /// verify still checks it.
+    #[test]
+    fn excluded_referrer_keeps_its_blob_and_is_verified() {
+        let mut fx = Fixture::new();
+        let a = fx.line(&big("shared"), None);
+        // A quarantined copy (no canonical rows) that retention later excludes.
+        let mut b = fx.line(&big("shared"), None);
+        b.emissions.clear();
+        fx.commit(&[&a, &b], THRESHOLD, false).unwrap();
+        fx.v.conn()
+            .execute(
+                "UPDATE raw_records SET parse_state='excluded', parse_reason='retention_policy' WHERE id=?1",
+                [&b.raw_id],
+            )
+            .unwrap();
+        let plan = fx.v.delete_by_provenance(&a.raw_id, false).unwrap();
+        assert_eq!(plan["orphan_blobs"].as_array().unwrap().len(), 0, "{plan}");
+        assert!(blob_path(&fx, &a.hash).exists());
+        let rep = fx.v.verify().unwrap();
+        assert!(rep.ok, "{:?}", rep.notes);
+        assert!(rep.notes.iter().any(|n| n.contains("retention_policy=1")));
+
+        fs::remove_file(blob_path(&fx, &b.hash)).unwrap();
+        let rep = fx.v.verify().unwrap();
+        assert!(
+            !rep.ok,
+            "a missing blob behind an excluded record is visible"
+        );
+        assert_eq!(rep.blob_missing, 1);
+    }
 
     #[test]
     fn confine_rejects_escape() {
@@ -1104,13 +1371,38 @@ mod tests {
 
     #[test]
     fn encrypt_roundtrip() {
-        let key = [7u8; 32];
+        let key = VaultKey::from_bytes([7u8; 32]);
         let pt = b"secret agent trace";
         let ct = encrypt_blob(&key, pt).unwrap();
+        assert_eq!(&ct[..4], b"TV02");
+        assert_eq!(ct[4..12], key.key_id());
         assert_ne!(&ct[..], pt.as_slice());
         let out = decrypt_blob(&key, &ct).unwrap();
         assert_eq!(out, pt);
-        assert!(decrypt_blob(&[0u8; 32], &ct).is_err());
+        let err = decrypt_blob(&VaultKey::from_bytes([0u8; 32]), &ct).unwrap_err();
+        assert!(err.to_string().contains("key id"), "{err}");
+        // The header is authenticated: a forged key id fails to decrypt.
+        let mut forged = ct.clone();
+        forged[4] ^= 1;
+        assert!(decrypt_blob(&key, &forged).is_err());
+    }
+
+    /// Blobs written before TV02 (no key id, no AAD) still decrypt.
+    #[test]
+    fn legacy_tv01_blob_still_decrypts() {
+        let key = VaultKey::from_bytes([3u8; 32]);
+        let pt = b"legacy blob body";
+        let cipher = Aes256Gcm::new_from_slice(key.bytes()).unwrap();
+        let nonce = [5u8; 12];
+        let mut v1 = b"TV01".to_vec();
+        v1.extend_from_slice(&nonce);
+        v1.extend_from_slice(
+            &cipher
+                .encrypt(Nonce::from_slice(&nonce), pt.as_slice())
+                .unwrap(),
+        );
+        assert_eq!(decrypt_blob(&key, &v1).unwrap(), pt);
+        assert!(decrypt_blob(&VaultKey::from_bytes([4u8; 32]), &v1).is_err());
     }
 
     #[test]

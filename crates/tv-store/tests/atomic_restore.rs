@@ -16,10 +16,13 @@ fn restore_stages_verifies_and_adopts() {
 
     let v = Vault::init(src.path()).unwrap();
     v.set_config("theme", "atomic").unwrap();
-    let rep = v.backup_to(bak.path()).unwrap();
+    let rep = v.backup_to(bak.path(), Default::default()).unwrap();
 
-    let path = v.restore_from(&rep.path, &dest_path).unwrap();
-    assert_eq!(path, dest_path);
+    let restored = v
+        .restore_from_with_reproject(&rep.path, &dest_path, |_| Ok(()))
+        .unwrap();
+    assert_eq!(restored.restored_to, dest_path);
+    assert_eq!(restored.replaced_tree, None);
     assert!(dest_path.join("vault.sqlite3").exists());
     let v2 = Vault::open(&dest_path).unwrap();
     assert_eq!(v2.get_config("theme").unwrap().as_deref(), Some("atomic"));
@@ -34,11 +37,11 @@ fn restore_rejects_corrupt_backup_without_adopting() {
     let dest_path = dest.path().join("should-not-exist-final");
 
     let v = Vault::init(src.path()).unwrap();
-    let rep = v.backup_to(bak.path()).unwrap();
+    let rep = v.backup_to(bak.path(), Default::default()).unwrap();
     // Corrupt the backup sqlite
     std::fs::write(&rep.path, b"not a sqlite database").unwrap();
 
-    let err = v.restore_from(&rep.path, &dest_path);
+    let err = v.restore_from_with_reproject(&rep.path, &dest_path, |_| Ok(()));
     assert!(err.is_err(), "corrupt backup must fail");
     // Destination must not be a working vault
     assert!(
@@ -99,7 +102,7 @@ fn open_tool_half_is_incompleteness_not_verify_or_restore_failure() {
         generation: 1,
         content_fingerprint: Some(hash.hex.clone()),
     };
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src_obj.id,
         0,
@@ -108,6 +111,7 @@ fn open_tool_half_is_incompleteness_not_verify_or_restore_failure() {
         std::slice::from_ref(&rec),
         &[],
         1024,
+        false,
     )
     .unwrap();
     // Production pipeline always writes an observation manifest; unit tests must too
@@ -169,8 +173,11 @@ fn open_tool_half_is_incompleteness_not_verify_or_restore_failure() {
         rep.notes
     );
 
-    let bak_rep = v.backup_to(bak.path()).unwrap();
-    let path = v.restore_from(&bak_rep.path, &dest_path).unwrap();
+    let bak_rep = v.backup_to(bak.path(), Default::default()).unwrap();
+    let path = v
+        .restore_from_with_reproject(&bak_rep.path, &dest_path, |_| Ok(()))
+        .unwrap()
+        .restored_to;
     assert_eq!(path, dest_path);
     assert!(dest_path.join("vault.sqlite3").exists());
     let v2 = Vault::open(&dest_path).unwrap();
@@ -224,7 +231,7 @@ fn dangling_tool_refs_fail_verify_and_block_restore() {
         parse_reason: None,
         native_json: None,
     };
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src_obj.id,
         0,
@@ -237,6 +244,7 @@ fn dangling_tool_refs_fail_verify_and_block_restore() {
         std::slice::from_ref(&rec),
         &[],
         1024,
+        false,
     )
     .unwrap();
     let raw_id: String = v
@@ -255,11 +263,318 @@ fn dangling_tool_refs_fail_verify_and_block_restore() {
     let rep = v.verify().unwrap();
     assert!(!rep.ok, "dangling tool refs must hard-fail: {:?}", rep);
     assert!(rep.tool_ref_orphans >= 1);
-    let bak_rep = v.backup_to(bak.path()).unwrap();
-    let err = v.restore_from(&bak_rep.path, &dest_path);
+    let bak_rep = v.backup_to(bak.path(), Default::default()).unwrap();
+    let err = v.restore_from_with_reproject(&bak_rep.path, &dest_path, |_| Ok(()));
     assert!(err.is_err(), "restore must reject dangling tool refs");
     assert!(
         !dest_path.join("vault.sqlite3").exists() || Vault::open(&dest_path).is_err(),
         "failed restore must not adopt"
     );
+}
+
+/// Commit one record above the inline threshold with a session and a message
+/// event, plus the observation manifest the pipeline would write.
+fn commit_oversized(v: &mut Vault, root: &std::path::Path, marker: &str) -> String {
+    use tv_domain::canonical::{CanonicalEmission, CanonicalEntity, EventEntity, SessionEntity};
+    let inst = tv_domain::source::make_installation(vec![root.to_path_buf()]);
+    v.upsert_installation(&inst).unwrap();
+    let src = SourceObject {
+        id: "src_restore".into(),
+        installation_id: inst.id.clone(),
+        provider: "claude-code".into(),
+        kind: SourceKind::JsonlFile,
+        path: root.join("s.jsonl"),
+        portable_path: "s.jsonl".into(),
+        schema_fingerprint: None,
+        generation: 1,
+        size_bytes: None,
+        mtime_ms: None,
+    };
+    v.upsert_source(&src).unwrap();
+    let run = v.begin_run("{}").unwrap();
+    let line =
+        serde_json::json!({"type": "user", "content": format!("{marker} {}", "q".repeat(400))});
+    let bytes = serde_json::to_vec(&line).unwrap();
+    let hash = ContentHash::sha256_bytes(&bytes);
+    let coord = format!("byte:0-{}:g1", bytes.len());
+    let raw_id = tv_domain::ids::raw_record_id(&inst.id, &src.id, &coord, &hash).into_string();
+    let rec = RawRecordEnvelope {
+        content_hash: hash.clone(),
+        payload: RawPayload::inline_utf8(&bytes),
+        native_type: "user".into(),
+        observed_at: now_utc().to_rfc3339(),
+        coordinate: ProvenanceCoordinate {
+            installation_id: inst.id.clone(),
+            source_id: src.id.clone(),
+            coordinate: coord,
+            snapshot_id: None,
+            native_id: None,
+            schema_fingerprint: None,
+            parser_version: "0.1.0".into(),
+            ingest_run_id: run.clone(),
+        },
+        parse_state: ParseState::Complete,
+        parse_reason: None,
+        native_json: Some(line.clone()),
+    };
+    let ems = vec![
+        CanonicalEmission {
+            raw_record_id: raw_id.clone(),
+            confidence: 1.0,
+            entity: CanonicalEntity::Session(SessionEntity {
+                id: "sess_restore".into(),
+                provider: "claude-code".into(),
+                native_session_id: None,
+                parent_session_id: None,
+                started_at: None,
+                ended_at: None,
+                metadata: serde_json::json!({}),
+            }),
+        },
+        CanonicalEmission {
+            raw_record_id: raw_id.clone(),
+            confidence: 1.0,
+            entity: CanonicalEntity::Event(EventEntity {
+                id: "evt_restore".into(),
+                session_id: "sess_restore".into(),
+                sequence: Some(0),
+                event_type: "message".into(),
+                native_type: "user".into(),
+                occurred_at: None,
+                content_hash: hash.clone(),
+                payload: line,
+                parent_event_id: None,
+            }),
+        },
+    ];
+    v.commit_batch_with_opts(
+        &run,
+        &src.id,
+        0,
+        &SourceCursor::start(),
+        &SourceCursor {
+            position: bytes.len().to_string(),
+            generation: 1,
+            content_fingerprint: None,
+        },
+        &[rec],
+        &ems,
+        64,
+        false,
+    )
+    .unwrap();
+    v.record_source_observation_manifest(
+        &src.id,
+        1,
+        "jsonl",
+        &serde_json::json!({"kind": "jsonl", "generation": 1, "coordinates_truncated": true}),
+    )
+    .unwrap();
+    hash.hex
+}
+
+/// TV-8: restoring over an existing vault root used to delete the old tree,
+/// including keys/master.key, leaving the restored encrypted vault unreadable.
+#[test]
+fn restore_onto_existing_root_keeps_the_key_and_the_replaced_tree() {
+    let base = tempdir().unwrap();
+    let live = base.path().join("vault");
+    let helper_root = base.path().join("helper");
+    let bak = base.path().join("backups");
+
+    let hash = {
+        let mut v = Vault::init(&live).unwrap();
+        v.enable_encryption(tv_store::keys::KeySource::Vault)
+            .unwrap();
+        let hash = commit_oversized(&mut v, base.path(), "RESTORE-MARKER");
+        assert!(v.verify().unwrap().ok);
+        let rep = v.backup_to(&bak, Default::default()).unwrap();
+        assert!(!rep.key_included);
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("does not contain the encryption key")),
+            "{:?}",
+            rep.warnings
+        );
+        hash
+    };
+    let backup = std::fs::read_dir(&bak)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "sqlite3"))
+        .unwrap();
+    let key_before = std::fs::read(live.join("keys/master.key")).unwrap();
+
+    let helper = Vault::init(&helper_root).unwrap();
+    let rep = helper
+        .restore_from_with_reproject(&backup, &live, |_| Ok(()))
+        .unwrap();
+    assert!(
+        rep.key_copied_from
+            .as_deref()
+            .is_some_and(|s| s.starts_with("replaced vault")),
+        "{rep:?}"
+    );
+    let aside = rep.replaced_tree.clone().expect("existing root is kept");
+    assert_eq!(
+        std::fs::read(aside.join("keys/master.key")).unwrap(),
+        key_before,
+        "the replaced tree keeps its key"
+    );
+    assert_eq!(
+        std::fs::read(live.join("keys/master.key")).unwrap(),
+        key_before
+    );
+    let restored = Vault::open(&live).unwrap();
+    assert!(restored.verify().unwrap().ok);
+    let opened = restored
+        .open_sealed(r#"{"tv_sealed":{"v":1,"from":"raw"}}"#, &hash)
+        .unwrap();
+    assert!(opened.contains("RESTORE-MARKER"));
+}
+
+#[test]
+fn restore_refuses_the_vault_running_it() {
+    let base = tempdir().unwrap();
+    let root = base.path().join("vault");
+    let v = Vault::init(&root).unwrap();
+    let rep = v
+        .backup_to(&base.path().join("bak"), Default::default())
+        .unwrap();
+    for target in [root.clone(), base.path().to_path_buf(), root.join("inner")] {
+        let err = v
+            .restore_from_with_reproject(&rep.path, &target, |_| Ok(()))
+            .unwrap_err();
+        assert!(err.to_string().contains("overlaps the vault"), "{err}");
+    }
+    assert!(
+        Vault::open(&root).is_err(),
+        "still locked by v: nothing moved"
+    );
+    drop(v);
+    assert!(Vault::open(&root).unwrap().verify().unwrap().ok);
+}
+
+/// The reproject gate runs on the production path and a failure leaves an
+/// existing destination exactly as it was.
+#[test]
+fn reproject_failure_leaves_existing_destination_untouched() {
+    let base = tempdir().unwrap();
+    let src = Vault::init(base.path().join("src")).unwrap();
+    src.set_config("from", "backup").unwrap();
+    let rep = src
+        .backup_to(&base.path().join("bak"), Default::default())
+        .unwrap();
+    let dest = base.path().join("dest");
+    {
+        let d = Vault::init(&dest).unwrap();
+        d.set_config("from", "original").unwrap();
+    }
+    let err = src
+        .restore_from_with_reproject(&rep.path, &dest, |_| {
+            Err(tv_store::vault::StoreError::Invalid(
+                "reproject mismatch".into(),
+            ))
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("reproject mismatch"));
+    let d = Vault::open(&dest).unwrap();
+    assert_eq!(d.get_config("from").unwrap().as_deref(), Some("original"));
+    let leftovers: Vec<_> = std::fs::read_dir(base.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".tv-restore") || n.contains("pre-restore"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+/// A destination whose writer holds `vault.lock` is busy (exit 75 in the
+/// CLI): nothing is moved, and the staged copy is removed.
+#[test]
+fn restore_onto_a_destination_in_use_is_busy_and_moves_nothing() {
+    let base = tempdir().unwrap();
+    let src = Vault::init(base.path().join("src")).unwrap();
+    src.set_config("from", "backup").unwrap();
+    let rep = src
+        .backup_to(&base.path().join("bak"), Default::default())
+        .unwrap();
+    let dest = base.path().join("dest");
+    let writer = Vault::init(&dest).unwrap();
+    writer.set_config("from", "original").unwrap();
+
+    let err = src
+        .restore_from_with_reproject(&rep.path, &dest, |_| Ok(()))
+        .unwrap_err();
+    assert!(
+        matches!(err, tv_store::vault::StoreError::Busy { .. }),
+        "{err}"
+    );
+    drop(writer);
+    let d = Vault::open(&dest).unwrap();
+    assert_eq!(d.get_config("from").unwrap().as_deref(), Some("original"));
+    let leftovers: Vec<_> = std::fs::read_dir(base.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".tv-restore") || n.contains("pre-restore"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn backup_includes_the_key_only_when_asked_and_restore_uses_it() {
+    let base = tempdir().unwrap();
+    let live = base.path().join("vault");
+    let mut v = Vault::init(&live).unwrap();
+    v.enable_encryption(tv_store::keys::KeySource::Vault)
+        .unwrap();
+    let hash = commit_oversized(&mut v, base.path(), "INCLUDED-KEY");
+    let with_key = v
+        .backup_to(
+            &base.path().join("bak-key"),
+            tv_store::ops::BackupOptions { include_key: true },
+        )
+        .unwrap();
+    assert!(with_key.key_included);
+    let key_file = base
+        .path()
+        .join("bak-key")
+        .join(format!("keys-{}", with_key.backup_id))
+        .join("master.key");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let without = v
+        .backup_to(&base.path().join("bak-nokey"), Default::default())
+        .unwrap();
+    drop(v);
+    // The live vault, and with it the only other copy of the key, is gone.
+    std::fs::remove_dir_all(&live).unwrap();
+
+    let helper = Vault::init(base.path().join("helper")).unwrap();
+    let err = helper
+        .restore_from_with_reproject(&without.path, &base.path().join("r1"), |_| Ok(()))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("no matching key was found"),
+        "{err}"
+    );
+    assert!(!base.path().join("r1").exists());
+
+    let rep = helper
+        .restore_from_with_reproject(&with_key.path, &base.path().join("r2"), |_| Ok(()))
+        .unwrap();
+    assert!(rep
+        .key_copied_from
+        .as_deref()
+        .is_some_and(|s| s.starts_with("backup")));
+    let restored = Vault::open(base.path().join("r2")).unwrap();
+    assert!(restored.verify().unwrap().ok);
+    assert!(restored
+        .open_sealed(r#"{"tv_sealed":{"v":1,"from":"raw"}}"#, &hash)
+        .unwrap()
+        .contains("INCLUDED-KEY"));
 }

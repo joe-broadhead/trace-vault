@@ -501,7 +501,7 @@ fn ingest_golden_source(v: &mut Vault, inst: &str, provider: &str, path: &Path, 
         generation: 1,
         content_fingerprint: None,
     };
-    v.commit_batch(
+    v.commit_batch_with_opts(
         &run,
         &src.id,
         0,
@@ -510,6 +510,7 @@ fn ingest_golden_source(v: &mut Vault, inst: &str, provider: &str, path: &Path, 
         &records,
         &emissions,
         64 * 1024,
+        false,
     )
     .unwrap();
 }

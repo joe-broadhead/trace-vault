@@ -293,7 +293,8 @@ impl Vault {
         session_id: &str,
     ) -> Result<Vec<PackEvent>, StoreError> {
         let mut stmt = self.conn().prepare(
-            "SELECT e.id, e.event_type, e.native_type, e.occurred_at, e.payload_json
+            "SELECT e.id, e.event_type, e.native_type, e.occurred_at, e.payload_json,
+                    e.payload_sealed, e.content_hash_hex
              FROM events e
              JOIN raw_records r ON r.id = e.raw_record_id
              WHERE e.session_id = ?1
@@ -306,15 +307,28 @@ impl Vault {
              ORDER BY COALESCE(e.sequence, 0), e.id",
         )?;
         let rows = stmt.query_map(params![session_id], |r| {
-            Ok(PackEvent {
-                id: r.get(0)?,
-                event_type: r.get(1)?,
-                native_type: r.get(2)?,
-                occurred_at: r.get(3)?,
-                payload_json: r.get(4)?,
-            })
+            Ok((
+                PackEvent {
+                    id: r.get(0)?,
+                    event_type: r.get(1)?,
+                    native_type: r.get(2)?,
+                    occurred_at: r.get(3)?,
+                    payload_json: r.get(4)?,
+                },
+                r.get::<_, i64>(5)? != 0,
+                r.get::<_, String>(6)?,
+            ))
         })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let rows = rows.collect::<Result<Vec<_>, _>>()?;
+        // A sealed payload opens through the vault key (ADR 0012).
+        rows.into_iter()
+            .map(|(mut ev, sealed, hash)| {
+                if sealed {
+                    ev.payload_json = self.open_sealed(&ev.payload_json, &hash)?;
+                }
+                Ok(ev)
+            })
+            .collect()
     }
 
     fn collect_session_turns(

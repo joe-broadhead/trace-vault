@@ -366,7 +366,9 @@ impl ContextPack {
         Ok(())
     }
 
-    /// Verify both `pack_id` and `integrity.hex` of this typed value.
+    /// Verify both `pack_id` and `integrity.hex` of this typed value. The hash
+    /// is unkeyed, so this detects corruption and accidental edits; it does not
+    /// prove a pack was not altered and re-sealed.
     ///
     /// Only for packs this crate built. A pack read from another producer
     /// may carry properties this type does not know; verify those with
@@ -705,6 +707,8 @@ mod tests {
         assert!(b.verify_integrity());
     }
 
+    /// Integrity is an unkeyed SHA-256: it detects corruption and accidental
+    /// edits, nothing more.
     #[test]
     fn harness_injected_detection() {
         assert!(is_harness_injected(
@@ -787,6 +791,8 @@ mod tests {
         assert!(ContextPack::verify_json(&serde_json::to_value(&a).unwrap()));
     }
 
+    /// Integrity is an unkeyed SHA-256: it detects corruption and accidental
+    /// edits, nothing more.
     #[test]
     fn unsealed_edit_fails_verification() {
         let mut a = ContextPack::new_empty("2026-01-01T00:00:00Z");

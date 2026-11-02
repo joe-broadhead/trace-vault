@@ -102,6 +102,7 @@ fn read_commands_succeed_while_another_process_holds_the_lock() {
         vec!["rebuild", "--dry-run"],
         vec!["gc", "--dry-run"],
         vec!["retention", "--dry-run"],
+        vec!["encrypt-key", "--status"],
         vec!["export", "--out", export_dir.to_str().unwrap()],
     ] {
         let mut full = vec!["--lock-timeout", "0"];
@@ -136,6 +137,11 @@ fn read_commands_succeed_while_another_process_holds_the_lock() {
 fn write_commands_exit_busy_while_another_process_holds_the_lock() {
     let fx = Fixture::ingested();
     let root = fx.pi_root();
+    let scratch = tempfile::tempdir().unwrap();
+    let backup = scratch.path().join("vault-backup-x.sqlite3");
+    std::fs::write(&backup, b"not reached").unwrap();
+    let restored = scratch.path().join("restored");
+    let key = scratch.path().join("vault.key");
     let _writer = fx.hold_lock();
     for args in [
         vec!["ingest", "--root", root.to_str().unwrap()],
@@ -144,6 +150,19 @@ fn write_commands_exit_busy_while_another_process_holds_the_lock() {
         vec!["rebuild"],
         vec!["config", "--set", "k", "--value", "v"],
         vec!["tombstones", "--purge-expired"],
+        vec!["gc"],
+        vec!["retention"],
+        vec!["backup", "--out", scratch.path().to_str().unwrap()],
+        vec![
+            "restore",
+            "--from",
+            backup.to_str().unwrap(),
+            "--to",
+            restored.to_str().unwrap(),
+        ],
+        vec!["encrypt-key"],
+        vec!["encrypt-key", "--key-file", key.to_str().unwrap()],
+        vec!["encrypt-key", "--reencrypt"],
     ] {
         let mut full = vec!["--lock-timeout", "0"];
         full.extend(&args);
@@ -260,9 +279,15 @@ fn read_command_upgrades_an_older_schema_once() {
     let older = tv_domain::SCHEMA_USER_VERSION - 1;
     {
         let writer = fx.hold_lock();
+        // Undo the newest migration (it adds the sealed-payload flags) as well
+        // as the version, so the upgrade below has something real to apply.
         writer
             .conn()
-            .execute_batch(&format!("PRAGMA user_version = {older};"))
+            .execute_batch(&format!(
+                "ALTER TABLE events DROP COLUMN payload_sealed;
+                 ALTER TABLE tool_executions DROP COLUMN metadata_sealed;
+                 PRAGMA user_version = {older};"
+            ))
             .unwrap();
         let out = fx.run(&["--lock-timeout", "0", "sessions"]);
         assert_eq!(out.status.code(), Some(BUSY), "{}", render(&out));

@@ -24,7 +24,8 @@ pub(crate) mod exit {
     pub(crate) const ERROR: i32 = 1;
     /// The command finished, but part of it needs attention.
     pub(crate) const PARTIAL: i32 = 2;
-    /// `verify` found a hard integrity failure.
+    /// `verify` found a hard integrity failure, or `encrypt-key --status`
+    /// found encryption on without a usable key.
     pub(crate) const INTEGRITY: i32 = 3;
     /// `conformance` found a failing adapter case.
     pub(crate) const CONFORMANCE: i32 = 4;
@@ -44,7 +45,8 @@ Exit codes:
   2   finished with warnings: verify incompleteness; ingest/sync/watch/enroll
       source errors or every source skipped; delete blob removal pending or
       failed; enroll rebuild failure
-  3   verify found a hard integrity failure
+  3   verify found a hard integrity failure; encrypt-key --status found
+      encryption on but its key missing or not matching the pinned fingerprint
   4   conformance found a failing adapter case
   5   session/context-pack: no session matched the selectors
   64  usage error: the command line did not parse
@@ -328,12 +330,17 @@ enum Command {
         #[arg(long)]
         ndjson_events: bool,
     },
-    /// Backup vault database
+    /// Backup vault database and blobs. The encryption key is not copied
+    /// unless --include-key is given; back it up separately.
     Backup {
         #[arg(long)]
         out: PathBuf,
+        /// Copy the encryption key into the backup (keys-<id>/master.key)
+        #[arg(long)]
+        include_key: bool,
     },
-    /// Restore backup into a new vault directory
+    /// Restore a backup into a vault directory. An existing directory is moved
+    /// aside and kept, never deleted.
     Restore {
         #[arg(long)]
         from: PathBuf,
@@ -362,8 +369,34 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Enable optional at-rest encryption (writes keys/master.key)
-    EncryptKey,
+    /// Enable at-rest encryption of oversized records, or inspect / migrate it.
+    /// Without --key-file or --keychain the key is kept in keys/master.key
+    /// inside the vault. On a vault that is already encrypted, --key-file or
+    /// --keychain moves the existing key there.
+    EncryptKey {
+        /// Keep the key in this file: an absolute path outside the vault.
+        /// An existing key file is adopted; otherwise a new key is written (0600).
+        #[arg(long, conflicts_with_all = ["keychain", "status", "reencrypt"])]
+        key_file: Option<PathBuf>,
+        /// Keep the key in the macOS login keychain (read with /usr/bin/security)
+        #[arg(long, conflicts_with_all = ["status", "reencrypt"])]
+        keychain: bool,
+        /// Keychain service name for --keychain
+        #[arg(long, requires = "keychain", default_value = tv_store::keys::DEFAULT_KEYCHAIN_SERVICE)]
+        keychain_service: String,
+        /// Keychain account name for --keychain (default: the vault path)
+        #[arg(long, requires = "keychain")]
+        keychain_account: Option<String>,
+        /// Show encryption state, key source, and leftover plaintext; changes nothing
+        #[arg(long, conflicts_with = "reencrypt")]
+        status: bool,
+        /// Encrypt blobs and seal database copies written before encryption was enabled
+        #[arg(long)]
+        reencrypt: bool,
+        /// With --reencrypt: report what would change without changing it
+        #[arg(long, requires = "reencrypt")]
+        dry_run: bool,
+    },
     /// Delete by provenance (tombstone; native sources untouched)
     Delete {
         /// Raw record id (mutually exclusive with --source-id)
@@ -1561,17 +1594,21 @@ fn run(cli: Cli) -> Result<i32> {
             }
             Ok(exit::OK)
         }
-        Command::Backup { out } => {
+        Command::Backup { out, include_key } => {
             let v = open_writer(&root, lock_timeout)?;
-            let rep = v.backup_to(&out)?;
+            let rep = v.backup_to(&out, tv_store::ops::BackupOptions { include_key })?;
             print_out(json, ndjson, &rep, || {
                 println!(
-                    "backup {} bytes={} -> {}",
+                    "backup {} bytes={} key_included={} -> {}",
                     rep.backup_id,
                     rep.bytes,
+                    rep.key_included,
                     rep.path.display()
                 );
             })?;
+            for w in &rep.warnings {
+                eprintln!("warning: {w}");
+            }
             Ok(exit::OK)
         }
         Command::Restore { from, to } => {
@@ -1584,7 +1621,7 @@ fn run(cli: Cli) -> Result<i32> {
                 Vault::init_with_lock_timeout(&root, lock_timeout)?
             };
             // Adapter reproject compare against sealed raw before adopt (audit re-P0-3).
-            let path = helper.restore_from_with_reproject(&from, &to, |staged| {
+            let rep = helper.restore_from_with_reproject(&from, &to, |staged| {
                 let rep = tv_ingest::reproject_compare(staged)
                     .map_err(tv_store::vault::StoreError::Invalid)?;
                 if !rep.ok {
@@ -1595,14 +1632,15 @@ fn run(cli: Cli) -> Result<i32> {
                 }
                 Ok(())
             })?;
-            print_out(
-                json,
-                ndjson,
-                &serde_json::json!({"restored_to": path}),
-                || {
-                    println!("restored vault to {}", path.display());
-                },
-            )?;
+            print_out(json, ndjson, &rep, || {
+                println!("restored vault to {}", rep.restored_to.display());
+                if let Some(from) = &rep.key_copied_from {
+                    println!("encryption key copied from {from}");
+                }
+            })?;
+            for w in &rep.warnings {
+                eprintln!("warning: {w}");
+            }
             Ok(exit::OK)
         }
         Command::Gc { dry_run } => {
@@ -1614,8 +1652,8 @@ fn run(cli: Cli) -> Result<i32> {
             let rep = v.gc(dry_run)?;
             print_out(json, ndjson, &rep, || {
                 println!(
-                    "gc dry_run={} blobs_removed={}",
-                    rep.dry_run, rep.blobs_removed
+                    "gc dry_run={} blobs_removed={} temp_files_removed={}",
+                    rep.dry_run, rep.blobs_removed, rep.temp_files_removed
                 );
             })?;
             Ok(exit::OK)
@@ -1632,8 +1670,8 @@ fn run(cli: Cli) -> Result<i32> {
             let rep = v.retention_quarantine(older_than_days, dry_run)?;
             print_out(json, ndjson, &rep, || {
                 println!(
-                    "retention dry_run={} older_than_days={} raw_tombstoned={}",
-                    rep.dry_run, rep.older_than_days, rep.raw_tombstoned
+                    "retention dry_run={} older_than_days={} raw_excluded={} (payloads kept)",
+                    rep.dry_run, rep.older_than_days, rep.raw_excluded
                 );
             })?;
             Ok(exit::OK)
@@ -1646,18 +1684,111 @@ fn run(cli: Cli) -> Result<i32> {
             })?;
             Ok(exit::OK)
         }
-        Command::EncryptKey => {
+        Command::EncryptKey {
+            key_file,
+            keychain,
+            keychain_service,
+            keychain_account,
+            status,
+            reencrypt,
+            dry_run,
+        } => {
+            if status {
+                let v = open_existing_reader(&root, lock_timeout)?;
+                let st = v.encryption_status()?;
+                print_out(json, ndjson, &st, || {
+                    println!("encryption enabled={} key_ok={}", st.enabled, st.key_ok);
+                    if let Some(src) = &st.source {
+                        println!("key source: {}", src.describe(&root));
+                    }
+                    if let Some(fp) = &st.key_fingerprint {
+                        println!("key fingerprint: {fp}");
+                    }
+                    if let Some(e) = &st.key_error {
+                        println!("key error: {e}");
+                    }
+                    println!(
+                        "plaintext_blobs={} unsealed_raw_records={} sealed_events={}",
+                        st.plaintext_blobs, st.unsealed_raw_records, st.sealed_events
+                    );
+                    for w in &st.warnings {
+                        println!("warning: {w}");
+                    }
+                })?;
+                return Ok(if st.enabled && !st.key_ok {
+                    exit::INTEGRITY
+                } else {
+                    exit::OK
+                });
+            }
+            if reencrypt {
+                let v = if dry_run {
+                    open_existing_reader(&root, lock_timeout)?
+                } else {
+                    open_writer(&root, lock_timeout)?
+                };
+                let rep = v.reencrypt(dry_run)?;
+                print_out(json, ndjson, &rep, || {
+                    println!(
+                        "reencrypt dry_run={} blobs_encrypted={} raw_records_sealed={} events_sealed={} tools_sealed={}",
+                        rep.dry_run,
+                        rep.blobs_encrypted,
+                        rep.raw_records_sealed,
+                        rep.events_sealed,
+                        rep.tools_sealed
+                    );
+                })?;
+                return Ok(exit::OK);
+            }
             let v = open_or_init(&root, lock_timeout)?;
-            let path = v.enable_encryption()?;
-            print_out(
-                json,
-                ndjson,
-                &serde_json::json!({"key_path": path, "algo": tv_store::security::ENCRYPTION_ALGO}),
-                || {
-                    println!("encryption enabled; key at {}", path.display());
-                    println!("set TRACE_VAULT_KEY_FILE to override key path in automation");
-                },
-            )?;
+            let move_existing = v.encryption_enabled() && (key_file.is_some() || keychain);
+            let source = if let Some(path) = key_file {
+                tv_store::keys::KeySource::File { path }
+            } else if keychain {
+                let account = match keychain_account {
+                    Some(a) => a,
+                    None => std::fs::canonicalize(&root)
+                        .unwrap_or_else(|_| root.clone())
+                        .display()
+                        .to_string(),
+                };
+                tv_store::keys::KeySource::Keychain {
+                    service: keychain_service,
+                    account,
+                }
+            } else {
+                tv_store::keys::KeySource::Vault
+            };
+            if move_existing {
+                let rep = v.move_key(source)?;
+                print_out(json, ndjson, &rep, || {
+                    println!(
+                        "encryption key moved to {} (fingerprint {})",
+                        rep.key_location, rep.key_fingerprint
+                    );
+                })?;
+                for w in &rep.warnings {
+                    eprintln!("warning: {w}");
+                }
+                return Ok(exit::OK);
+            }
+            let rep = v.enable_encryption(source)?;
+            print_out(json, ndjson, &rep, || {
+                println!(
+                    "encryption enabled ({}); key {} at {}",
+                    rep.algo,
+                    if rep.key_created {
+                        "created"
+                    } else {
+                        "adopted"
+                    },
+                    rep.key_location
+                );
+                println!("key fingerprint: {}", rep.key_fingerprint);
+            })?;
+            for w in &rep.warnings {
+                eprintln!("warning: {w}");
+            }
             Ok(exit::OK)
         }
         Command::Delete {

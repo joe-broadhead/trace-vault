@@ -134,7 +134,8 @@ impl Vault {
         // Exclude tombstoned / excluded raw observations so rebuild cannot
         // resurrect structural turns from redacted events (audit re-P1-6).
         let mut stmt = c.prepare(
-            "SELECT e.id, e.session_id, e.sequence, e.event_type, e.native_type, e.occurred_at, e.payload_json
+            "SELECT e.id, e.session_id, e.sequence, e.event_type, e.native_type, e.occurred_at, e.payload_json,
+                    e.payload_sealed, e.content_hash_hex
              FROM events e
              JOIN raw_records r ON r.id = e.raw_record_id
              WHERE r.parse_state != 'excluded'
@@ -154,6 +155,8 @@ impl Vault {
                 r.get::<_, String>(4)?,
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)? != 0,
+                r.get::<_, String>(8)?,
             ))
         })?;
 
@@ -163,7 +166,8 @@ impl Vault {
         let mut open_user: Option<(String, Option<String>)> = None;
 
         for row in rows {
-            let (eid, sid, _seq, etype, native, occurred, payload) = row?;
+            let (eid, sid, _seq, etype, native, occurred, stored, sealed, hash) = row?;
+            let payload = self.open_payload(&stored, sealed, &hash)?;
             if sid != cur_session {
                 // Close dangling turn on the *previous* session, not the new one
                 // (audit: session-boundary bug assigned incomplete turn to next session).
@@ -478,13 +482,15 @@ impl Vault {
 
         // Targeted scan — avoid matching "token" inside source code tool outputs.
         let mut stmt = c.prepare(
-            "SELECT e.id, e.session_id, e.payload_json, e.raw_record_id, s.provider
+            "SELECT e.id, e.session_id, e.payload_json, e.raw_record_id, s.provider,
+                    e.payload_sealed, e.content_hash_hex
              FROM events e
              JOIN raw_records r ON r.id = e.raw_record_id
              LEFT JOIN sessions s ON s.id = e.session_id
              WHERE r.parse_state != 'excluded'
                AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
-               AND (e.payload_json LIKE '%inputTokens%'
+               AND (e.payload_sealed = 1
+                OR e.payload_json LIKE '%inputTokens%'
                 OR e.payload_json LIKE '%input_tokens%'
                 OR e.payload_json LIKE '%\"tokens\"%'
                 OR e.payload_json LIKE '%\"usage\"%'
@@ -499,11 +505,14 @@ impl Vault {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, Option<String>>(4)?,
+                r.get::<_, i64>(5)? != 0,
+                r.get::<_, String>(6)?,
             ))
         })?;
         let mut count = 0u64;
         for row in rows {
-            let (eid, sid, payload, raw_id, session_provider) = row?;
+            let (eid, sid, stored, raw_id, session_provider, sealed, hash) = row?;
+            let payload = self.open_payload(&stored, sealed, &hash)?;
             let v: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
             // Grok turn usage is cumulative (running totals), not per-turn deltas.
             let cumulative = is_cumulative_usage_payload(&v);
@@ -655,11 +664,13 @@ impl Vault {
         let c = self.conn();
         // Skip tombstoned/excluded raw (audit re-P0-12).
         let mut stmt = c.prepare(
-            "SELECT e.id, e.session_id, e.payload_json, e.raw_record_id FROM events e
+            "SELECT e.id, e.session_id, e.payload_json, e.raw_record_id, e.payload_sealed, e.content_hash_hex
+             FROM events e
              JOIN raw_records r ON r.id = e.raw_record_id
              WHERE r.parse_state != 'excluded'
                AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
-               AND (e.payload_json LIKE '%\"path\"%' OR e.payload_json LIKE '%patch%'
+               AND (e.payload_sealed = 1
+                    OR e.payload_json LIKE '%\"path\"%' OR e.payload_json LIKE '%patch%'
                     OR e.native_type LIKE '%File%' OR e.event_type='file_effect')",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -668,11 +679,14 @@ impl Vault {
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)? != 0,
+                r.get::<_, String>(5)?,
             ))
         })?;
         let mut count = 0u64;
         for row in rows {
-            let (eid, sid, payload, raw_id) = row?;
+            let (eid, sid, stored, raw_id, sealed, hash) = row?;
+            let payload = self.open_payload(&stored, sealed, &hash)?;
             let v: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
             let path = extract_path(&v);
             let Some(path) = path else { continue };
@@ -709,22 +723,29 @@ impl Vault {
         limit: usize,
     ) -> Result<Vec<(Option<String>, String, String)>, crate::vault::StoreError> {
         let mut stmt = self.conn().prepare(
-            "SELECT e.id, e.payload_json FROM events e
+            "SELECT e.id, e.payload_json, e.payload_sealed, e.content_hash_hex FROM events e
              JOIN raw_records r ON r.id = e.raw_record_id
              WHERE e.session_id = ?1
                AND r.parse_state != 'excluded'
                AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
-               AND (e.payload_json LIKE '%\"path\"%' OR e.payload_json LIKE '%patch%'
+               AND (e.payload_sealed = 1
+                    OR e.payload_json LIKE '%\"path\"%' OR e.payload_json LIKE '%patch%'
                     OR e.native_type LIKE '%File%' OR e.event_type='file_effect')
              ORDER BY COALESCE(e.sequence, 0) DESC, e.id DESC",
         )?;
         let rows = stmt.query_map(params![session_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, String>(3)?,
+            ))
         })?;
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for row in rows {
-            let (eid, payload) = row?;
+            let (eid, stored, sealed, hash) = row?;
+            let payload = self.open_payload(&stored, sealed, &hash)?;
             let v: Value = serde_json::from_str(&payload).unwrap_or(json!({}));
             let Some(path) = extract_path(&v) else {
                 continue;
@@ -805,19 +826,23 @@ impl Vault {
         c.execute("DELETE FROM search_docs", [])?;
         c.execute("DELETE FROM search_fts", [])?;
         // Never index tombstoned / excluded raw evidence (anti-resurrection).
+        // Encrypted records stay out of the index unless the operator opted in
+        // (ADR 0012): the index holds redacted plaintext.
+        let index_sealed = self.index_sealed_payloads()?;
         let mut stmt = c.prepare(
             "SELECT e.id, e.session_id, e.event_type, e.native_type, e.payload_json,
-                    COALESCE(e.occurred_at, '')
+                    COALESCE(e.occurred_at, ''), e.payload_sealed, e.content_hash_hex
              FROM events e
              JOIN raw_records r ON r.id = e.raw_record_id
              WHERE r.parse_state NOT IN ('excluded')
                AND e.payload_json NOT LIKE '%\"tombstoned\":true%'
+               AND (e.payload_sealed = 0 OR ?1)
                AND NOT EXISTS (
                  SELECT 1 FROM tombstones t
                  WHERE t.entity_kind='raw_record' AND t.entity_id=r.id
                )",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([index_sealed], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -825,13 +850,16 @@ impl Vault {
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)? != 0,
+                r.get::<_, String>(7)?,
             ))
         })?;
         let mut count = 0u64;
         // `updated_at` is the evidence time of the indexed event or turn
         // (empty when unknown), so a rebuild is byte-identical.
         for row in rows {
-            let (eid, sid, etype, native, payload, at) = row?;
+            let (eid, sid, etype, native, stored, at, sealed, hash) = row?;
+            let payload = self.open_payload(&stored, sealed, &hash)?;
             let redacted = redact_text(&payload);
             if redacted.trim().is_empty() {
                 continue;

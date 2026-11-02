@@ -37,7 +37,7 @@ fn empty_batch_commits_cursor_stage_transition() {
         content_fingerprint: None,
     };
     // Persist cursor-only stage transition with no unpaid raws.
-    v.commit_batch(&run, &src.id, 0, &before, &after, &[], &[], 1024)
+    v.commit_batch_with_opts(&run, &src.id, 0, &before, &after, &[], &[], 1024, false)
         .unwrap();
     assert_eq!(v.get_cursor(&src.id).unwrap().position, "message:0");
 }

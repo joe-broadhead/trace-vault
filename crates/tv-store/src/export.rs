@@ -170,7 +170,8 @@ impl Vault {
         // whether or not the caller asked for the raw payload.
         crate::security::restrict_owner_file(path);
         let mut stmt = self.conn().prepare(
-            "SELECT id, session_id, event_type, native_type, payload_json FROM events ORDER BY session_id, COALESCE(sequence,0), id",
+            "SELECT id, session_id, event_type, native_type, payload_json, payload_sealed, content_hash_hex
+             FROM events ORDER BY session_id, COALESCE(sequence,0), id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -179,11 +180,15 @@ impl Vault {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)? != 0,
+                r.get::<_, String>(6)?,
             ))
         })?;
         let mut n = 0u64;
         for row in rows {
-            let (id, sid, et, nt, payload) = row?;
+            let (id, sid, et, nt, stored, sealed, hash) = row?;
+            // The operator asked for event bodies: open encrypted ones.
+            let payload = self.open_payload(&stored, sealed, &hash)?;
             let payload_value = if redact {
                 let redacted = crate::derive::redact_text(&payload);
                 serde_json::from_str::<serde_json::Value>(&redacted)
