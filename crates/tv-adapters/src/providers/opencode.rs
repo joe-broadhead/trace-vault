@@ -286,8 +286,7 @@ impl Adapter for OpenCodeAdapter {
                 // Unresolved session: keep raw losslessly but do not emit a canonical
                 // event. An orphan part must neither fail the batch on a foreign
                 // key nor invent a session.
-                let resolved_sess = sess.clone().or(msg_sess.clone());
-                if resolved_sess.is_none() {
+                let Some(sess_key) = sess.clone().or(msg_sess.clone()) else {
                     let (_raw_id, env) = raw_envelope(
                         ctx,
                         hash,
@@ -305,8 +304,7 @@ impl Adapter for OpenCodeAdapter {
                     );
                     raws.push(env);
                     continue;
-                }
-                let sess_key = resolved_sess.clone().unwrap();
+                };
                 let (raw_id, env) = raw_envelope(
                     ctx,
                     hash.clone(),
@@ -325,7 +323,7 @@ impl Adapter for OpenCodeAdapter {
                     &raw_id,
                     "opencode",
                     &sid,
-                    resolved_sess,
+                    Some(sess_key.clone()),
                     None,
                     json!({}),
                 ));
