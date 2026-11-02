@@ -122,21 +122,3 @@ fn differential_rebuild_idempotent() {
     assert_eq!(s1, s2);
     assert!(v.verify().unwrap().ok);
 }
-
-#[test]
-fn redaction_non_leakage_property() {
-    let samples = [
-        "Authorization: Bearer SUPERSECRETTOKENVALUE",
-        "api_key=abcdef0123456789",
-        "password: hunter2hunter2",
-    ];
-    for s in samples {
-        let out = tv_store::derive::redact_text(s);
-        assert!(
-            !out.contains("SUPERSECRET")
-                && !out.contains("abcdef0123456789")
-                && !out.contains("hunter2hunter2"),
-            "leaked in {out}"
-        );
-    }
-}

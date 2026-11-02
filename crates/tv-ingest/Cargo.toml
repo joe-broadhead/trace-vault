@@ -21,3 +21,5 @@ zstd = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Already a tv-store dependency; the Context Pack schema check needs `pattern`.
+regex = { workspace = true }

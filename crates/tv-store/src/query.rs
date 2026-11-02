@@ -251,29 +251,50 @@ impl Vault {
         })
     }
 
+    /// Full-text search over the redacted index.
+    ///
+    /// Each whitespace-separated term is matched as a quoted FTS5 phrase and
+    /// the terms are ANDed, so `foo-bar` or `src/main.rs` match the words they
+    /// contain instead of being parsed as FTS syntax. A term ending in `*`
+    /// is a prefix match. Hits are ordered by relevance (bm25).
+    ///
+    /// Read-only: it never builds the index. An index that was never built
+    /// is an error naming `trace-vault rebuild`, not an empty result.
     pub fn search(
         &self,
         query: &str,
         limit: usize,
     ) -> Result<Vec<SearchHit>, crate::vault::StoreError> {
-        // Ensure FTS exists and is warm; if empty, rebuild
-        let n: i64 = self
-            .conn()
-            .query_row("SELECT COUNT(*) FROM search_docs", [], |r| r.get(0))
-            .unwrap_or(0);
-        if n == 0 {
-            let _ = self.rebuild_search_index();
+        let Some(fts_q) = fts_phrase_query(query) else {
+            if query.trim().is_empty() {
+                return Ok(vec![]);
+            }
+            return Err(crate::vault::StoreError::Invalid(
+                "search query has no letters or digits; search matches words".into(),
+            ));
+        };
+        let has_docs =
+            self.conn()
+                .query_row("SELECT EXISTS(SELECT 1 FROM search_docs)", [], |r| {
+                    r.get::<_, bool>(0)
+                })?;
+        if !has_docs && !self.has_derivation()? {
+            let has_events =
+                self.conn()
+                    .query_row("SELECT EXISTS(SELECT 1 FROM events)", [], |r| {
+                        r.get::<_, bool>(0)
+                    })?;
+            if has_events {
+                return Err(crate::vault::StoreError::Invalid(
+                    "the search index has not been built; run `trace-vault rebuild`".into(),
+                ));
+            }
         }
-        let q = query.trim();
-        if q.is_empty() {
-            return Ok(vec![]);
-        }
-        // Escape FTS special chars lightly
-        let fts_q = q.replace('"', "\"\"");
         let mut stmt = self.conn().prepare(
             "SELECT doc_id, session_id, event_id, kind, title,
                     snippet(search_fts, 5, '«', '»', '…', 12)
-             FROM search_fts WHERE search_fts MATCH ?1 LIMIT ?2",
+             FROM search_fts WHERE search_fts MATCH ?1
+             ORDER BY rank, doc_id LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![fts_q, limit as i64], |r| {
             Ok(SearchHit {
@@ -284,29 +305,10 @@ impl Vault {
                 title: r.get(4)?,
                 snippet: r.get(5)?,
             })
-        });
-        match rows {
-            Ok(iter) => Ok(iter.filter_map(|x| x.ok()).collect()),
-            Err(_) => {
-                // fallback LIKE search
-                let mut stmt = self.conn().prepare(
-                    "SELECT doc_id, session_id, event_id, kind, title, substr(body_redacted,1,160)
-                     FROM search_docs WHERE body_redacted LIKE ?1 OR title LIKE ?1 LIMIT ?2",
-                )?;
-                let like = format!("%{q}%");
-                let rows = stmt.query_map(params![like, limit as i64], |r| {
-                    Ok(SearchHit {
-                        doc_id: r.get(0)?,
-                        session_id: r.get(1)?,
-                        event_id: r.get(2)?,
-                        kind: r.get(3)?,
-                        title: r.get(4)?,
-                        snippet: r.get(5)?,
-                    })
-                })?;
-                Ok(rows.filter_map(|x| x.ok()).collect())
-            }
-        }
+        })?;
+        // The query is operator text: keep it out of the error.
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| crate::vault::StoreError::Invalid(format!("search: {e}")))
     }
 
     pub fn list_repositories(&self, limit: usize) -> Result<Vec<Value>, crate::vault::StoreError> {
@@ -444,8 +446,55 @@ impl Vault {
     }
 }
 
+/// Quote every whitespace-separated term of `query` as an FTS5 phrase.
+///
+/// `"` inside a term is doubled, which is FTS5's only escape inside a
+/// phrase. A trailing `*` stays outside the quotes as a prefix match. Terms
+/// with no letter or digit would be empty phrases and are dropped. `None`
+/// when nothing searchable is left.
+fn fts_phrase_query(query: &str) -> Option<String> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .filter_map(|term| {
+            let (word, prefix) = match term.strip_suffix('*') {
+                Some(w) => (w, "*"),
+                None => (term, ""),
+            };
+            word.chars()
+                .any(char::is_alphanumeric)
+                .then(|| format!("\"{}\"{prefix}", word.replace('"', "\"\"")))
+        })
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::fts_phrase_query;
+
+    #[test]
+    fn terms_become_quoted_phrases() {
+        assert_eq!(fts_phrase_query("foo-bar").as_deref(), Some("\"foo-bar\""));
+        assert_eq!(
+            fts_phrase_query("src/main.rs  error").as_deref(),
+            Some("\"src/main.rs\" \"error\"")
+        );
+        assert_eq!(
+            fts_phrase_query("say \"hi\"").as_deref(),
+            Some("\"say\" \"\"\"hi\"\"\"")
+        );
+        assert_eq!(fts_phrase_query("migr*").as_deref(), Some("\"migr\"*"));
+        assert_eq!(
+            fts_phrase_query("NOT OR AND").as_deref(),
+            Some("\"NOT\" \"OR\" \"AND\"")
+        );
+        assert_eq!(fts_phrase_query("-- ** \""), None);
+        assert_eq!(fts_phrase_query("   "), None);
+    }
+}
+
+#[cfg(test)]
+mod session_order_tests {
     use crate::vault::Vault;
     use tempfile::tempdir;
 

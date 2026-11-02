@@ -957,6 +957,7 @@ dependencies = [
 name = "tv-ingest"
 version = "1.0.0"
 dependencies = [
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

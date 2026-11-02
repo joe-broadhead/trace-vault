@@ -60,12 +60,37 @@ fn schema_requires_the_frozen_top_level_keys() {
     }
 }
 
+/// Within v1 a producer may add optional properties, so the schema must not
+/// close any object: a consumer validating with this file would otherwise
+/// reject a newer producer's pack. The producer-side check that every emitted
+/// property is declared lives in `tv-ingest/tests/context_pack_contract.rs`.
 #[test]
-fn schema_is_closed_at_top_level() {
+fn schema_is_open_for_additive_fields() {
+    let raw = std::fs::read_to_string(schema_path()).expect("read schema");
+    assert!(
+        !raw.contains("\"additionalProperties\": false"),
+        "additionalProperties: false would make every additive v1 field a breaking change"
+    );
+}
+
+#[test]
+fn schema_trust_values_match_the_rust_enum() {
+    use tv_domain::context_pack::TurnTrust;
     let raw = std::fs::read_to_string(schema_path()).expect("read schema");
     let v: serde_json::Value = serde_json::from_str(&raw).expect("parse schema");
-    assert_eq!(
-        v["additionalProperties"], false,
-        "top-level additionalProperties must be false so a future field is a deliberate contract change"
-    );
+    let listed: Vec<&str> = v["$defs"]["turn"]["properties"]["trust"]["enum"]
+        .as_array()
+        .expect("trust enum")
+        .iter()
+        .map(|x| x.as_str().expect("string"))
+        .collect();
+    let rust = [
+        TurnTrust::User,
+        TurnTrust::Model,
+        TurnTrust::Tool,
+        TurnTrust::UntrustedToolOutput,
+        TurnTrust::HarnessInjected,
+    ]
+    .map(TurnTrust::as_str);
+    assert_eq!(listed, rust);
 }

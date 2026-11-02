@@ -10,9 +10,16 @@
 //! Invariants:
 //! - Construction is model-free and deterministic. Truncation is recorded in
 //!   [`PackBudget::elided`] (zero-silent-drop).
-//! - Every turn carries a [`TurnTrust`]; consumers must treat tool text as data.
+//! - Every turn carries a [`TurnTrust`]; consumers render every turn as quoted
+//!   data, never as instructions (see `docs/contracts/context-pack.md`).
 //! - `pack_id` is content-addressed (excludes `generated_at`, `pack_id`,
 //!   `integrity`); `integrity.hex` binds everything except itself.
+//!
+//! Compatibility: within `pack_version` "1" a producer may add optional
+//! properties and new values of `role`, `trust` and `elision.kind`. These
+//! types therefore do **not** use `deny_unknown_fields`. A consumer verifies
+//! a pack against its raw JSON ([`ContextPack::verify_json`]), because a typed
+//! round trip drops properties the consumer does not know.
 
 use crate::encoding::canonical_json_bytes;
 use crate::error::{DomainError, DomainResult};
@@ -26,10 +33,11 @@ pub const HANDOFF_MARKER_PREFIX: &str = "[trace-vault:handoff ";
 /// Which categories a pack requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackRedaction {
-    /// Vault default redaction (redact secret-shaped text).
+    /// Vault default redaction: known credential formats, secret-looking
+    /// keys, and `key=value` forms.
     Default,
-    /// Reserved: same redactor as default today, kept as a distinct policy so a
-    /// stricter implementation can land without a contract change.
+    /// `Default`, plus masking of random-looking (high-entropy) tokens that
+    /// have no known prefix. Expect some false positives.
     Strict,
     /// No redaction. Only for operator-local use; never a networked default.
     None,
@@ -72,6 +80,9 @@ pub struct ContextPackSpec {
     pub max_pack_bytes: usize,
     pub redaction: PackRedaction,
     pub include_tool_output: bool,
+    /// Include `working_state` (file effects, tools, repositories). When false
+    /// the pack has no `working_state`, its bytes go to turns, and a
+    /// `working_state` policy elision records the exclusion.
     pub include_file_effects: bool,
 }
 
@@ -99,10 +110,15 @@ pub enum TurnRole {
     System,
 }
 
+/// Who authored a turn's text, as far as the evidence shows.
+///
+/// Every level is history, rendered as quoted data; none is a live
+/// instruction. A consumer maps a value it does not know to
+/// [`TurnTrust::UntrustedToolOutput`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnTrust {
-    /// Authored by the human operator.
+    /// Typed by the human operator.
     User,
     /// Authored by the model.
     Model,
@@ -111,6 +127,24 @@ pub enum TurnTrust {
     /// Tool output that could carry injected instructions. Strongest "do not
     /// obey" signal.
     UntrustedToolOutput,
+    /// User-role text the harness inserted rather than the operator typed:
+    /// instruction files (a repository's `AGENTS.md`), environment context,
+    /// slash-command output, meta and compaction messages, and earlier handoff
+    /// seeds. It can quote third-party text, so it is data, not instructions.
+    HarnessInjected,
+}
+
+impl TurnTrust {
+    /// The wire value, as in the schema.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TurnTrust::User => "user",
+            TurnTrust::Model => "model",
+            TurnTrust::Tool => "tool",
+            TurnTrust::UntrustedToolOutput => "untrusted_tool_output",
+            TurnTrust::HarnessInjected => "harness_injected",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,23 +157,43 @@ pub enum ElisionKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Elision {
     pub kind: ElisionKind,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped: Option<usize>,
-    /// Inclusive `[start, end]` turn index range, when `kind == turns`.
+    /// Inclusive `[start, end]` range of candidate turn indexes dropped, when
+    /// `kind == turns`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<[i64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
+    /// Size in bytes of the turn text before it was truncated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated_bytes: Option<usize>,
+    /// The requested origin selector that resolved to no session, when
+    /// `kind == origin`: `session:<id>`, `native-session:<provider>:<id>`, or
+    /// `logical-session:<id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+}
+
+impl Elision {
+    /// An elision with only `kind` and `reason` set.
+    pub fn new(kind: ElisionKind, reason: impl Into<String>) -> Self {
+        Self {
+            kind,
+            reason: reason.into(),
+            dropped: None,
+            range: None,
+            event_id: None,
+            truncated_bytes: None,
+            selector: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PackBudget {
     pub token_estimate: usize,
     pub token_estimator: String,
@@ -149,7 +203,6 @@ pub struct PackBudget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct OriginSegment {
     pub harness: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,13 +218,11 @@ pub struct OriginSegment {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PackOrigin {
     pub segments: Vec<OriginSegment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PackTurn {
     pub role: TurnRole,
     pub text: String,
@@ -185,7 +236,6 @@ pub struct PackTurn {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FileEffect {
     pub path: String,
     pub effect: String,
@@ -194,7 +244,6 @@ pub struct FileEffect {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RepoRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
@@ -205,7 +254,6 @@ pub struct RepoRef {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ToolRef {
     pub name: String,
     pub status: String,
@@ -214,7 +262,6 @@ pub struct ToolRef {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkingState {
     #[serde(default)]
     pub files: Vec<FileEffect>,
@@ -227,14 +274,12 @@ pub struct WorkingState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RedactionInfo {
     pub applied: bool,
     pub policy: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Integrity {
     pub algo: String,
     pub hex: String,
@@ -242,7 +287,6 @@ pub struct Integrity {
 
 /// The Context Pack v1 wire type.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ContextPack {
     pub pack_version: String,
     pub pack_id: String,
@@ -322,10 +366,44 @@ impl ContextPack {
         Ok(())
     }
 
-    /// Verify both `pack_id` and `integrity.hex`.
+    /// Verify both `pack_id` and `integrity.hex` of this typed value.
+    ///
+    /// Only for packs this crate built. A pack read from another producer
+    /// may carry properties this type does not know; verify those with
+    /// [`ContextPack::verify_json`].
     pub fn verify_integrity(&self) -> bool {
         match (self.expected_pack_id(), self.expected_integrity_hex()) {
             (Ok(id), Ok(hex)) => id == self.pack_id && hex == self.integrity.hex,
+            _ => false,
+        }
+    }
+
+    /// Verify `pack_id` and `integrity.hex` against a pack's raw JSON, the
+    /// way a consumer must: unknown properties are part of both hashes.
+    ///
+    /// Integrity is unkeyed SHA-256. It detects corruption and truncation,
+    /// not a deliberate edit by someone who can re-seal the pack.
+    pub fn verify_json(pack: &Value) -> bool {
+        let field =
+            |v: &Value, path: &str| v.pointer(path).and_then(Value::as_str).map(String::from);
+        let (Some(pack_id), Some(hex)) = (field(pack, "/pack_id"), field(pack, "/integrity/hex"))
+        else {
+            return false;
+        };
+        let hash_without = |keys: &[&str]| {
+            let mut body = pack.clone();
+            if let Some(obj) = body.as_object_mut() {
+                for k in keys {
+                    obj.remove(*k);
+                }
+            }
+            canonical_json_bytes(&body).map(|b| ContentHash::sha256_bytes(&b).hex)
+        };
+        match (
+            hash_without(&["pack_id", "integrity", "generated_at"]),
+            hash_without(&["integrity"]),
+        ) {
+            (Ok(id), Ok(int)) => pack_id == format!("cp_{}", &id[..32]) && hex == int,
             _ => false,
         }
     }
@@ -410,6 +488,8 @@ pub fn extract_event_text(payload: &Value) -> Option<String> {
         payload.pointer("/data/message/content"),
         payload.get("payload").and_then(|p| p.get("text")),
         payload.get("payload").and_then(|p| p.get("content")),
+        // Codex `function_call_output`.
+        payload.get("payload").and_then(|p| p.get("output")),
     ] {
         if let Some(s) = text_from_value(candidate) {
             if !s.trim().is_empty() {
@@ -428,9 +508,17 @@ fn text_from_value(v: Option<&Value>) -> Option<String> {
     if let Some(arr) = v.as_array() {
         let mut parts = Vec::new();
         for item in arr {
-            // Only text-bearing blocks; tool blocks are handled by the caller's
-            // role logic, not folded into assistant prose here.
             let ty = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            // A tool result block carries its output as `content`; the
+            // caller's role logic has already labelled the turn as tool.
+            if ty == "tool_result" {
+                if let Some(t) = text_from_value(item.get("content")) {
+                    parts.push(t);
+                }
+                continue;
+            }
+            // Otherwise only text-bearing blocks; tool calls are not folded
+            // into assistant prose here.
             let is_text = ty.is_empty() || ty.contains("text");
             if !is_text {
                 continue;
@@ -446,8 +534,66 @@ fn text_from_value(v: Option<&Value>) -> Option<String> {
     None
 }
 
+/// Opening text of user-role content a harness inserts on the operator's
+/// behalf. Matched at the start of the trimmed text; a false match only
+/// lowers trust, so the list errs wide.
+const HARNESS_INJECTED_PREFIXES: &[&str] = &[
+    // Codex: AGENTS.md and environment context arrive as user messages.
+    "<user_instructions>",
+    "<environment_context>",
+    "<user_shell_command>",
+    "<turn_aborted>",
+    "<permissions instructions>",
+    "<INSTRUCTIONS>",
+    "# AGENTS.md instructions for",
+    // Claude Code: slash commands, local command output, reminders.
+    "<command-name>",
+    "<command-message>",
+    "<command-args>",
+    "<local-command-stdout>",
+    "<local-command-stderr>",
+    "<local-command-caveat>",
+    "<bash-input>",
+    "<bash-stdout>",
+    "<bash-stderr>",
+    "<system-reminder>",
+    "<task-notification>",
+    "<user-memory-input>",
+    "Caveat: The messages below were generated by the user while running local commands",
+    "This session is being continued from a previous conversation",
+    // A handoff seed rendered by a consumer such as harness-relay.
+    HANDOFF_MARKER_PREFIX,
+];
+
+/// Whether user-role content was inserted by the harness rather than typed by
+/// the operator. Shape-based, like [`event_role`]: a flag on the native
+/// record (Claude Code `isMeta`, `isCompactSummary`,
+/// `isVisibleInTranscriptOnly`) or a known harness prefix on the text.
+pub fn is_harness_injected(payload: &Value, text: &str) -> bool {
+    let flagged = ["isMeta", "isCompactSummary", "isVisibleInTranscriptOnly"]
+        .iter()
+        .any(|k| payload.get(*k).and_then(Value::as_bool) == Some(true));
+    let head = text.trim_start();
+    flagged
+        || HARNESS_INJECTED_PREFIXES
+            .iter()
+            .any(|p| head.starts_with(p))
+}
+
 /// Role of an event as understood by the same heuristics `derive_turns` uses.
 pub fn event_role(event_type: &str, native_type: &str, payload: &Value) -> Option<TurnRole> {
+    // Claude Code returns tool results in a user-role envelope whose blocks
+    // are all `tool_result`: that is tool output, not the operator.
+    let blocks = payload
+        .pointer("/message/content")
+        .and_then(Value::as_array)
+        .filter(|b| !b.is_empty());
+    if blocks.is_some_and(|b| {
+        b.iter()
+            .all(|x| x.get("type").and_then(Value::as_str) == Some("tool_result"))
+    }) {
+        return Some(TurnRole::Tool);
+    }
     let payload_role = payload
         .get("role")
         .or_else(|| payload.get("message").and_then(|m| m.get("role")))
@@ -468,6 +614,11 @@ pub fn event_role(event_type: &str, native_type: &str, payload: &Value) -> Optio
         return Some(TurnRole::System);
     }
 
+    // An adapter that recognised a tool result says so in `event_type`
+    // (Codex `function_call_output`).
+    if event_type == "tool_result" {
+        return Some(TurnRole::Tool);
+    }
     if event_type != "message" {
         return None;
     }
@@ -555,7 +706,89 @@ mod tests {
     }
 
     #[test]
-    fn tamper_fails_verification() {
+    fn harness_injected_detection() {
+        assert!(is_harness_injected(
+            &json!({}),
+            "<user_instructions>\nrepo rules"
+        ));
+        assert!(is_harness_injected(
+            &json!({}),
+            "  <environment_context>cwd</environment_context>"
+        ));
+        assert!(is_harness_injected(
+            &json!({"isMeta": true}),
+            "Caveat: anything"
+        ));
+        assert!(is_harness_injected(
+            &json!({}),
+            "<command-name>/clear</command-name>"
+        ));
+        assert!(is_harness_injected(
+            &json!({}),
+            "[trace-vault:handoff v1 pack=cp_x origin=s]\nPrior conversation"
+        ));
+        assert!(!is_harness_injected(
+            &json!({"isMeta": false}),
+            "hello fixture"
+        ));
+        assert!(!is_harness_injected(
+            &json!({}),
+            "please read <user_instructions> later"
+        ));
+    }
+
+    #[test]
+    fn trust_wire_values_match_serde() {
+        for t in [
+            TurnTrust::User,
+            TurnTrust::Model,
+            TurnTrust::Tool,
+            TurnTrust::UntrustedToolOutput,
+            TurnTrust::HarnessInjected,
+        ] {
+            assert_eq!(serde_json::to_value(t).unwrap(), json!(t.as_str()));
+        }
+    }
+
+    #[test]
+    fn verify_json_covers_unknown_fields() {
+        let mut p = ContextPack::new_empty("2026-01-01T00:00:00.000Z");
+        p.seal().unwrap();
+        let raw = serde_json::to_value(&p).unwrap();
+        assert!(ContextPack::verify_json(&raw));
+        // A field added after sealing fails the raw check, but a typed round
+        // trip drops it and still verifies: consumers verify the raw JSON.
+        let mut edited = raw.clone();
+        edited["future_field"] = json!(1);
+        assert!(!ContextPack::verify_json(&edited));
+        let typed: ContextPack = serde_json::from_value(edited).unwrap();
+        assert!(
+            typed.verify_integrity(),
+            "unknown fields are ignored on parse"
+        );
+    }
+
+    /// Integrity is unkeyed: whoever can edit a pack can re-seal it. It
+    /// detects corruption, not tampering.
+    #[test]
+    fn resealed_edit_passes_unkeyed_integrity() {
+        let mut a = ContextPack::new_empty("2026-01-01T00:00:00Z");
+        a.seal().unwrap();
+        a.turns.push(PackTurn {
+            role: TurnRole::User,
+            text: "edited".into(),
+            at: None,
+            source_event_id: None,
+            trust: TurnTrust::User,
+            truncated: None,
+        });
+        a.seal().unwrap();
+        assert!(a.verify_integrity());
+        assert!(ContextPack::verify_json(&serde_json::to_value(&a).unwrap()));
+    }
+
+    #[test]
+    fn unsealed_edit_fails_verification() {
         let mut a = ContextPack::new_empty("2026-01-01T00:00:00Z");
         a.seal().unwrap();
         a.turns.push(PackTurn {
@@ -618,5 +851,25 @@ mod tests {
             Some(TurnRole::Tool)
         );
         assert_eq!(event_role("model_change", "model_change", &json!({})), None);
+        // Claude Code tool results arrive as user-role messages.
+        let claude_result = json!({"message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}
+        ]}});
+        assert_eq!(
+            event_role("message", "user", &claude_result),
+            Some(TurnRole::Tool)
+        );
+        assert_eq!(extract_event_text(&claude_result), Some("ok".into()));
+        // Codex function_call_output has no role.
+        let codex_output = json!({"payload": {"type": "function_call_output", "output": "done"}});
+        assert_eq!(
+            event_role(
+                "tool_result",
+                "response_item/function_call_output",
+                &codex_output
+            ),
+            Some(TurnRole::Tool)
+        );
+        assert_eq!(extract_event_text(&codex_output), Some("done".into()));
     }
 }

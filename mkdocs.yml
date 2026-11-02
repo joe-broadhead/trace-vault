@@ -98,6 +98,7 @@ nav:
   - Getting started:
       - Quickstart: user/QUICKSTART.md
       - Context Packs: user/CONTEXT_PACK.md
+      - Context Pack contract: contracts/context-pack.md
       - CLI manual: man/trace-vault.1.md
   - Concepts:
       - Overview: concepts/OVERVIEW.md

@@ -448,6 +448,7 @@ fn render_pack_markdown(pack: &ContextPack) -> String {
             TurnTrust::Model => "model",
             TurnTrust::Tool => "tool",
             TurnTrust::UntrustedToolOutput => "untrusted_tool_output",
+            TurnTrust::HarnessInjected => "harness_injected",
         };
         write!(s, "\n### {:?} ({trust})\n", t.role).unwrap();
         s.push_str(&t.text);
