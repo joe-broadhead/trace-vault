@@ -5,6 +5,15 @@
 //! (the adapter only read the v1 tables), so opencode2 could be a handoff
 //! *target* but never an *origin*. A seed's marker must be the first line of
 //! its first user message; a marker behind a quote is not a seed.
+//!
+//! An earlier version accepted a leading `"` because "OpenCode v2 stores the
+//! seed user text with a leading quote". It does not. `session_message.data`
+//! is a JSON column (`JSON.stringify` of the message, with the prompt in
+//! `text`), and harness-relay sends the seed prompt verbatim, marker first.
+//! The quote was the JSON string delimiter in the serialized row
+//! (`"text":"[trace-vault:handoff …`), seen by the old adapter, which searched
+//! serialized payloads. The adapter now parses `data` and reads `text`, so
+//! that delimiter never reaches the marker check, and no quote is tolerated.
 
 use tempfile::tempdir;
 use tv_ingest::{ingest, IngestConfig};
@@ -44,6 +53,7 @@ fn write_v2_store(root: &std::path::Path, origin_session: &str, before_marker: &
         [],
     )
     .unwrap();
+    // `data` as OpenCode writes it: the message serialized as JSON.
     let user_text = format!(
         "{before_marker}[trace-vault:handoff v1 pack={PACK} origin={origin_session} logical=ls_v2]\n\ncarried context"
     );
@@ -113,19 +123,24 @@ fn ingest_v2_seed(before_marker: &str) -> (tempfile::TempDir, Vault, String, Str
 
 #[test]
 fn opencode_v2_session_ingests_and_links_its_handoff() {
-    let (_dir, v, origin_sid, v2_sid) = ingest_v2_seed("  \n");
-    let (from, to): (String, String) = v
-        .conn()
-        .query_row(
-            "SELECT from_id, to_id FROM edges WHERE edge_type='handoff'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .expect("a marker after leading whitespace is a seed");
-    assert_eq!(from, origin_sid);
-    assert_eq!(to, v2_sid);
+    // As harness-relay renders the seed, and after leading whitespace.
+    for before_marker in ["", "  \n"] {
+        let (_dir, v, origin_sid, v2_sid) = ingest_v2_seed(before_marker);
+        let (from, to): (String, String) = v
+            .conn()
+            .query_row(
+                "SELECT from_id, to_id FROM edges WHERE edge_type='handoff'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or_else(|e| panic!("{before_marker:?} before the marker: {e}"));
+        assert_eq!(from, origin_sid);
+        assert_eq!(to, v2_sid);
+    }
 }
 
+/// A text value that really starts with a quote is quoting the marker, not
+/// opening a seed. See the module note: OpenCode never adds that quote.
 #[test]
 fn a_marker_behind_a_quote_is_not_a_seed() {
     let (_dir, v, _, _) = ingest_v2_seed("\"");
