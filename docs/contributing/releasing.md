@@ -59,10 +59,13 @@ A tag is always `v` followed by `VERSION`.
     - refuses a tag that does not match `VERSION`, or a `SECURITY.md` or
       `CODE_OF_CONDUCT.md` that still has a `MAINTAINER-CONTACT` placeholder;
     - runs `scripts/release-candidate.sh` (tests, clippy, fmt, release build,
-      smoke, fixture soak, SBOM, provenance, checksums). The release build maps
-      the cargo home to `/cargo`, and the script fails if the binary still
-      names the build host's home directory or carries a `TRACE_VAULT_INJECT`
-      test hook;
+      smoke, fixture soak, SBOM, provenance, checksums). The release build
+      (`scripts/lib/release.sh`) maps the cargo home to `/cargo`, the checkout
+      to `.`, the toolchain's `rust-src` to `/rustc/<commit>` and the rest of
+      its sysroot to `/rustc-sysroot`, for Rust and for the C code build
+      scripts compile. The script fails if the binary still names the build
+      host's home directory or checkout, or carries a `TRACE_VAULT_INJECT`
+      test hook, and prints each string that matched;
     - runs `scripts/clean-install-smoke.sh`, which also fails if the archive
       holds any file outside the release file list;
     - signs each archive with Sigstore cosign, keyless;

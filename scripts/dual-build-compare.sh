@@ -8,8 +8,12 @@ OUT="${1:-$ROOT/dist/dual-build-report.json}"
 mkdir -p "$(dirname "$OUT")"
 A=$(mktemp -d /tmp/tv-build-a.XXXXXX)
 B=$(mktemp -d /tmp/tv-build-b.XXXXXX)
+trap 'rm -rf "$A" "$B"' EXIT
 export SOURCE_DATE_EPOCH=1700000000
 export CARGO_TERM_COLOR=never
+# The release build's flags, so this compares the binary a release ships.
+source "$ROOT/scripts/lib/release.sh"
+release_build_env
 
 echo "==> build A"
 CARGO_TARGET_DIR="$A" cargo build --locked --release -p tv-cli
@@ -19,6 +23,7 @@ CARGO_TARGET_DIR="$B" cargo build --locked --release -p tv-cli
 BIN_A="$A/release/trace-vault"
 BIN_B="$B/release/trace-vault"
 test -x "$BIN_A" && test -x "$BIN_B"
+check_release_binary "$BIN_A"
 if command -v shasum >/dev/null; then
   HA=$(shasum -a 256 "$BIN_A" | awk '{print $1}')
   HB=$(shasum -a 256 "$BIN_B" | awk '{print $1}')
@@ -48,4 +53,3 @@ json.dump(report, open(out,"w"), indent=2)
 print(json.dumps(report, indent=2))
 sys.exit(0 if passed else 1)
 PY
-rm -rf "$A" "$B"

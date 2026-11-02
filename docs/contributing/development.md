@@ -77,7 +77,7 @@ keep the job token, and the workflow asks only for `contents: read`.
 | `test` | Ubuntu | The gate above, plus the SBOM, an accelerated soak, the fixture qualification, fixture accounting, the kill harness and the backup and restore drills, against a release build |
 | `docs` | Ubuntu | `mkdocs build --strict` |
 | `msrv` | Ubuntu | `cargo check` on the minimum supported Rust |
-| `dual-build` | Ubuntu | Two release builds are byte-identical |
+| `dual-build` | Ubuntu | Two release builds are byte-identical and name no build-host path |
 | `macos` | macOS (Apple silicon) | Tests, a release build, and the package smoke |
 | `windows` | Windows | Tests and a release build; allowed to fail (experimental) |
 
@@ -99,7 +99,7 @@ repository fixtures into a fresh temporary vault. Most take the binary from
 | `version_check.sh` | `VERSION`, the manifests, `Cargo.lock` and `CHANGELOG.md` agree; with `--tag`, the tag too |
 | `check_action_pins.sh` | Every third-party action is pinned to a commit SHA |
 | `check_deps.sh` | `tv-domain`, `tv-store` and `tv-adapters` do not depend on crates above them |
-| `test-release-tooling.sh` | Self-test for `version_check.sh`, `release-notes.sh` and the archive file list |
+| `test-release-tooling.sh` | Self-test for `version_check.sh`, `release-notes.sh`, the archive file list and the release binary's path check |
 | `generate-sbom.py` | An SPDX-lite SBOM from `cargo metadata` |
 | `generate-third-party-notices.sh` | `THIRD_PARTY_NOTICES.md` from `cargo metadata`; `--with-texts` adds each crate's licence files |
 | `soak.sh` | Many incremental ingest, verify and rebuild cycles over the fixtures |
@@ -109,7 +109,7 @@ repository fixtures into a fresh temporary vault. Most take the binary from
 | `fault-kill-harness.sh` | `kill -9` during an ingest, then reopen, re-ingest and verify |
 | `rc-drills.sh` | Backup, restore and verify, then re-ingest after the restore |
 | `encrypted-backup-drill.sh` | The same with encryption on and an encrypted blob |
-| `dual-build-compare.sh` | Two release builds are byte-identical |
+| `dual-build-compare.sh` | Two release builds, with the release build's flags, are byte-identical and name no build-host path |
 | `release-candidate.sh` | The release archive for this host ([Releasing](releasing.md)) |
 | `clean-install-smoke.sh` | An archive's file list, checksums and binary, from a clean directory |
 | `release-notes.sh` | A version's `CHANGELOG.md` section as the release body |

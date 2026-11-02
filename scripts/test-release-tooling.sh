@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Self-test for the release tooling: version_check.sh, release-notes.sh and
-# the archive file list in clean-install-smoke.sh. Each case runs the real
-# script against a throwaway skeleton repository, so nothing here reads or
-# changes this checkout.
+# Self-test for the release tooling: version_check.sh, release-notes.sh, the
+# archive file list in clean-install-smoke.sh and the release binary's path
+# check in lib/release.sh. Each case runs the real script against a throwaway
+# skeleton repository or file, so nothing here reads or changes this checkout.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_ROOT="${TMPDIR:-/tmp}"
@@ -135,6 +135,43 @@ expect 1 "rejects an archive missing a licence" smoke
 stage && seal && echo tampered >> "$WORKDIR/stage/trace-vault-0.0.0/docs/README.md" \
   && COPYFILE_DISABLE=1 tar -C "$WORKDIR/stage" -czf "$WORKDIR/archive.tar.gz" trace-vault-0.0.0
 expect 1 "rejects a file that does not match SHA256SUMS" smoke
+
+echo "release build path check"
+guard() {
+  (
+    HOME="$WORKDIR/home"
+    ROOT="$WORKDIR/checkout"
+    # shellcheck source=lib/release.sh
+    source "$ROOT_LIB/release.sh"
+    check_release_binary "$WORKDIR/bin"
+  )
+}
+ROOT_LIB="$ROOT/scripts/lib"
+printf 'core\0/rustc/0123/library/core/src/str/mod.rs\0/cargo/registry/src/x/lib.rs\0' > "$WORKDIR/bin"
+expect 0 "accepts remapped paths" guard
+for leak in "$WORKDIR/home/.rustup/toolchains/x/lib/rustlib/src/rust/library/core/src/str/mod.rs" \
+  "$WORKDIR/checkout/target/release/build/x/out/gen.rs" "TRACE_VAULT_INJECT_COMMIT_FAIL"; do
+  printf 'core\0%s\0tail' "$leak" > "$WORKDIR/bin"
+  expect 1 "rejects ${leak#"$WORKDIR"/}" guard
+done
+printf '\1%s/.cargo/registry/src/a.rs\0%s/.cargo/registry/src/a.rs\0' "$WORKDIR/home" "$WORKDIR/home" \
+  > "$WORKDIR/bin"
+guard >/dev/null 2>"$WORKDIR/out" || true
+if grep -qx '  ~/.cargo/registry/src/a.rs' "$WORKDIR/out" && [[ "$(grep -c registry "$WORKDIR/out")" == 1 ]] \
+  && ! grep -q "$WORKDIR/home" "$WORKDIR/out"; then
+  pass "names each match once, with the home as ~"
+else
+  fail "names each match once, with the home as ~"
+  cat "$WORKDIR/out" >&2
+fi
+for i in $(seq 1 25); do printf '%s/leak-%02d\0' "$WORKDIR/home" "$i"; done > "$WORKDIR/bin"
+guard >/dev/null 2>"$WORKDIR/out" || true
+if [[ "$(grep -c '~/leak-' "$WORKDIR/out")" == 20 ]] && grep -q '\.\.\. and 5 more' "$WORKDIR/out"; then
+  pass "caps the list at 20 strings"
+else
+  fail "caps the list at 20 strings"
+  cat "$WORKDIR/out" >&2
+fi
 
 if [[ "$failures" -ne 0 ]]; then
   echo "release tooling self-test: ${failures} failure(s)" >&2
