@@ -15,7 +15,7 @@ Report privately through either channel:
 1. **GitHub private vulnerability reporting (preferred):**
    [report a vulnerability](https://github.com/joe-broadhead/trace-vault/security/advisories/new),
    or use **Report a vulnerability** on the repository's **Security** tab.
-2. **Email:** **[MAINTAINER-CONTACT: private security email address]**.
+2. **Email:** **joseph.broadhead.dev@gmail.com**.
 
 Please include:
 

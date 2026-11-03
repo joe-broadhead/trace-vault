@@ -60,7 +60,7 @@ representative at an online or offline event.
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
 reported to the community leaders responsible for enforcement at
-**[MAINTAINER-CONTACT: private email address for conduct reports]**.
+**joseph.broadhead.dev@gmail.com**.
 Do not report conduct issues in a public issue or discussion.
 All complaints will be reviewed and investigated promptly and fairly.
 
