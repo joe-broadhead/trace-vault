@@ -1,0 +1,9 @@
+# Check out text files with LF on every OS. Fixture bytes, the ids hashed from
+# them and the golden files built from them must not depend on core.autocrlf.
+* text=auto eol=lf
+
+# SQLite and zstd fixtures are binary: never convert them.
+*.db binary
+*.sqlite binary
+*.sqlite3 binary
+*.zst binary

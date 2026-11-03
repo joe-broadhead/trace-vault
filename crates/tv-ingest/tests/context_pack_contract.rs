@@ -588,6 +588,26 @@ fn golden_pack_is_current() {
     assert!(ContextPack::verify_json(&raw), "golden integrity");
 }
 
+/// The golden pack's ids hash its sources' bytes, so a checkout that turns
+/// LF into CRLF (`core.autocrlf` on Windows) changes every id.
+/// `.gitattributes` pins LF; this names the cause if that ever stops holding.
+#[test]
+fn golden_inputs_are_checked_out_with_lf() {
+    let sources = repo().join("docs/contracts/fixtures/sources");
+    let mut files = vec![golden_path()];
+    for entry in std::fs::read_dir(&sources).unwrap() {
+        files.push(entry.unwrap().path());
+    }
+    for path in files {
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            !bytes.contains(&b'\r'),
+            "{} has CRLF line endings; check it out with LF (see .gitattributes)",
+            path.display()
+        );
+    }
+}
+
 #[test]
 fn golden_pack_is_deterministic_across_vaults() {
     assert_eq!(golden_pack(), golden_pack());
