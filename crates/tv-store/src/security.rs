@@ -183,6 +183,19 @@ pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// fsync a file that is already written and closed. Windows flushes only
+/// through a handle with write access (`FlushFileBuffers` fails with "Access
+/// is denied" otherwise); Unix fsyncs a read-only descriptor, which also
+/// works for a file without write permission.
+pub(crate) fn sync_file(path: &Path) -> std::io::Result<()> {
+    let f = if cfg!(unix) {
+        fs::File::open(path)?
+    } else {
+        fs::OpenOptions::new().write(true).open(path)?
+    };
+    f.sync_all()
+}
+
 /// Owner-only file write that is atomic and durable: temp file in the same
 /// directory, fsync, rename over `path`, fsync the directory. A crash leaves
 /// either the old file or the complete new one, never a truncated file.
@@ -1417,5 +1430,23 @@ mod tests {
         assert!(is_hostile_path("\\\\?\\UNC\\server\\share\\x"));
         assert!(!is_hostile_path("\\\\?\\C:\\Users\\me\\.pi\\sessions"));
         assert!(!is_hostile_path("//?/C:/Users/me/.pi/sessions"));
+    }
+
+    /// Backup and restore fsync every file they copy. The flush must work on
+    /// each platform's handle rules: Windows needs write access to flush, and
+    /// Unix must still flush a file the owner cannot write.
+    #[test]
+    fn sync_file_flushes_a_closed_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("copied");
+        fs::write(&path, b"bytes").unwrap();
+        sync_file(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+            sync_file(&path).unwrap();
+        }
+        assert!(sync_file(&dir.path().join("missing")).is_err());
     }
 }

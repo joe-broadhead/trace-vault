@@ -1,7 +1,7 @@
 //! Backup, restore, GC, retention operators.
 
 use crate::keys::{self, KeySource, VaultKey};
-use crate::security::sync_dir;
+use crate::security::{sync_dir, sync_file};
 use crate::vault::{StoreError, Vault};
 use crate::verify::VerifyOptions;
 use sha2::{Digest, Sha256};
@@ -95,7 +95,7 @@ impl Vault {
             backup.run_to_completion(100, std::time::Duration::from_millis(1), None)?;
         }
         crate::security::restrict_owner_file(&dest);
-        fs::File::open(&dest)?.sync_all()?;
+        sync_file(&dest)?;
         // copy blobs dir if present
         let blobs_src = self.root.join("blobs");
         let blobs_copy = dest_dir.join(format!("blobs-{id}"));
@@ -626,7 +626,7 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<(), StoreError> {
         {
             fs::copy(entry.path(), &to)?;
             crate::security::restrict_owner_file(&to);
-            fs::File::open(&to)?.sync_all()?;
+            sync_file(&to)?;
         }
     }
     sync_dir(dst)?;
@@ -679,7 +679,7 @@ fn sync_tree(dir: &Path) -> Result<(), StoreError> {
         if ent.file_type()?.is_dir() {
             sync_tree(&ent.path())?;
         } else {
-            fs::File::open(ent.path())?.sync_all()?;
+            sync_file(&ent.path())?;
         }
     }
     sync_dir(dir)?;
