@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "tv-adapters"
-version = "1.0.0"
+version = "1.0.0-beta.2"
 dependencies = [
  "chrono",
  "rusqlite",
@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "tv-cli"
-version = "1.0.0"
+version = "1.0.0-beta.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "tv-domain"
-version = "1.0.0"
+version = "1.0.0-beta.2"
 dependencies = [
  "chrono",
  "hex",
@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "tv-ingest"
-version = "1.0.0"
+version = "1.0.0-beta.2"
 dependencies = [
  "regex",
  "rusqlite",
@@ -974,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "tv-store"
-version = "1.0.0"
+version = "1.0.0-beta.2"
 dependencies = [
  "aes-gcm",
  "base64",
