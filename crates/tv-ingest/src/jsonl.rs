@@ -284,7 +284,7 @@ pub fn file_fingerprint(path: &Path) -> Result<String, JsonlError> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let (dev, ino) = file_id_parts(&meta);
+    let (dev, ino) = file_id_parts(&f, &meta)?;
 
     let mut head = [0u8; 64];
     let n_head = f.read(&mut head)?;
@@ -309,14 +309,33 @@ pub fn file_fingerprint(path: &Path) -> Result<String, JsonlError> {
 }
 
 #[cfg(unix)]
-fn file_id_parts(meta: &std::fs::Metadata) -> (u64, u64) {
+fn file_id_parts(_f: &File, meta: &std::fs::Metadata) -> std::io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
-    (meta.dev(), meta.ino())
+    Ok((meta.dev(), meta.ino()))
 }
 
-#[cfg(not(unix))]
-fn file_id_parts(_meta: &std::fs::Metadata) -> (u64, u64) {
-    (0, 0)
+/// The volume serial number and file index, Windows' `dev:inode`. A file
+/// renamed over the source has its own index, so a replacement is seen.
+#[cfg(windows)]
+fn file_id_parts(f: &File, _meta: &std::fs::Metadata) -> std::io::Result<(u64, u64)> {
+    let info = winapi_util::file::information(f)?;
+    Ok((info.volume_serial_number(), info.file_index()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_id_parts(_f: &File, _meta: &std::fs::Metadata) -> std::io::Result<(u64, u64)> {
+    Ok((0, 0))
+}
+
+/// The `dev:inode` pair of a v2 fingerprint. `None` when it is unknown: a v1
+/// fingerprint has none, and `0:0` is what a platform without a file identity
+/// recorded (Windows, before it used the volume serial and file index).
+pub(crate) fn fingerprint_identity(fp: &str) -> Option<(&str, &str)> {
+    let parts: Vec<&str> = fp.split(':').collect();
+    if parts.len() < 6 || (parts[2], parts[3]) == ("0", "0") {
+        return None;
+    }
+    Some((parts[2], parts[3]))
 }
 
 #[cfg(test)]

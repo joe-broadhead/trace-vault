@@ -3,7 +3,7 @@
 
 use crate::config::IngestConfig;
 use crate::discover::{discover_sources, WALK_ROOT_REFUSED};
-use crate::jsonl::{file_fingerprint, JsonlItem, JsonlReader};
+use crate::jsonl::{file_fingerprint, fingerprint_identity, JsonlItem, JsonlReader};
 use crate::sqlite_rows::{
     changed_runs, revisit_position, row_versions, scan_table, RowVersion, TableScan,
 };
@@ -112,30 +112,10 @@ fn fingerprint_continuity(prev: &str, new: &str, kind: &SourceKind, cursor: &Sou
         new_parts.get(2).copied().unwrap_or("")
     };
 
-    // Device/inode (v2 only). Missing → treat as unknown (do not block append).
-    let prev_dev = if prev_parts.len() >= 6 {
-        prev_parts.get(2).copied()
-    } else {
-        None
-    };
-    let new_dev = if new_parts.len() >= 6 {
-        new_parts.get(2).copied()
-    } else {
-        None
-    };
-    let prev_ino = if prev_parts.len() >= 6 {
-        prev_parts.get(3).copied()
-    } else {
-        None
-    };
-    let new_ino = if new_parts.len() >= 6 {
-        new_parts.get(3).copied()
-    } else {
-        None
-    };
-    let same_identity = match (prev_dev, new_dev, prev_ino, new_ino) {
-        (Some(pd), Some(nd), Some(pi), Some(ni)) => pd == nd && pi == ni,
-        _ => true, // legacy fingerprints: identity unknown
+    // Device/inode. Unknown on either side → do not block append.
+    let same_identity = match (fingerprint_identity(prev), fingerprint_identity(new)) {
+        (Some(p), Some(n)) => p == n,
+        _ => true,
     };
 
     if !same_identity {

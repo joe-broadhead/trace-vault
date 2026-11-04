@@ -36,6 +36,8 @@ uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 fs2 = "0.4"
 walkdir = "2"
+# Already in the tree through walkdir; tv-ingest reads Windows file ids with it.
+winapi-util = "0.1"
 regex = "1"
 aes-gcm = "0.10"
 rand = "0.10"

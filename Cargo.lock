@@ -969,6 +969,7 @@ dependencies = [
  "tv-store",
  "uuid",
  "walkdir",
+ "winapi-util",
  "zstd",
 ]
 

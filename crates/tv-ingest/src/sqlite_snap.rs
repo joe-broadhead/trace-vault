@@ -241,15 +241,17 @@ pub fn sqlite_store_fingerprint(path: &Path) -> Result<String, SnapshotError> {
 ///
 /// Both fingerprints are main-file identities without the `|wal:` part.
 pub fn sqlite_file_replaced(prev: &str, new: &str) -> bool {
-    let fields = |fp: &str| {
-        let parts: Vec<&str> = fp.split(':').collect();
-        let size: u64 = parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
-        // v2 is `size:mtime_ns:dev:inode:head:tail`; v1 has no identity.
-        let identity = (parts.len() >= 6).then(|| (parts[2].to_string(), parts[3].to_string()));
-        (size, identity)
+    let size = |fp: &str| -> u64 {
+        fp.split(':')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
     };
-    let (prev_size, prev_id) = fields(prev);
-    let (new_size, new_id) = fields(new);
+    let (prev_size, new_size) = (size(prev), size(new));
+    let (prev_id, new_id) = (
+        crate::jsonl::fingerprint_identity(prev),
+        crate::jsonl::fingerprint_identity(new),
+    );
     let other_file = matches!((prev_id, new_id), (Some(a), Some(b)) if a != b);
     other_file || new_size < prev_size
 }
@@ -586,6 +588,34 @@ mod tests {
         assert!(sqlite_file_replaced(&fp(8192, 7, "h1"), &fp(4096, 7, "h1")));
         // A v1 fingerprint has no identity; only a shrink counts.
         assert!(!sqlite_file_replaced("4096:9:h1", &fp(8192, 8, "h2")));
+        // Neither has `0:0`, written where no file identity was read.
+        assert!(!sqlite_file_replaced(
+            "4096:9:0:0:h1:tail",
+            &fp(8192, 8, "h2")
+        ));
+        assert!(sqlite_file_replaced(
+            "8192:9:0:0:h1:tail",
+            &fp(4096, 8, "h1")
+        ));
+    }
+
+    /// A store renamed over the live path is another file on every platform:
+    /// Unix sees a new inode, Windows a new file index.
+    #[test]
+    fn a_store_renamed_over_the_path_has_another_identity() {
+        let dir = tempdir().unwrap();
+        let live = dir.path().join("state.db");
+        let other = dir.path().join("other.db");
+        std::fs::write(&live, b"first").unwrap();
+        std::fs::write(&other, b"second").unwrap();
+        let before = crate::jsonl::file_fingerprint(&live).unwrap();
+        assert!(
+            crate::jsonl::fingerprint_identity(&before).is_some(),
+            "{before}"
+        );
+        std::fs::rename(&other, &live).unwrap();
+        let after = crate::jsonl::file_fingerprint(&live).unwrap();
+        assert!(sqlite_file_replaced(&before, &after), "{before} -> {after}");
     }
 
     #[test]
