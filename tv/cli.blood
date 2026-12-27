@@ -1,0 +1,440 @@
+namespace tv.cli
+
+// Direct std.os.args() CLI parser — zero \n joining, zero argc=256 cap, zero (void) drops!
+// Strictly rejects unknown flags, missing flag values, invalid numbers, and wrong-subcommand flags (exit 2).
+
+fn need_val(args: [str], i: u64, flag: str) -> str fails { tv.domain.TvError } {
+    if i + 1 >= args.len() { fail tv.domain.TvError.Usage("missing value for ${flag}") }
+    args[i + 1].clone()
+}
+
+fn parse_pos_i64(s: str, flag: str) -> i64 fails { tv.domain.TvError } {
+    let n = try { std.num.parse_i64(s)? } catch { _ => fail tv.domain.TvError.Usage("invalid integer for ${flag}: ${s}") }
+    if n < 0 { fail tv.domain.TvError.Usage("${flag} must be >= 0: ${s}") }
+    n
+}
+
+pub fn run_args(raw_args: [str]) -> tv.domain.CmdResult needs { std.sys.Env, std.sys.Stdio, tv.native.TvSys } {
+    try {
+        if raw_args.len() == 0 {
+            fail tv.domain.TvError.Usage("subcommand required (try --help)")
+        }
+        let flag_vault: Option<str> = .None
+        let as_json = false
+        let ndjson = false
+        let cmd: Option<str> = .None
+        let rest = Vec.new<str>()
+
+        // Parse global flags anywhere before/after subcommand; stop after collecting command + args
+        let i: u64 = 0
+        while i < raw_args.len() {
+            let a = raw_args[i]
+            if a == "--version" || a == "-V" {
+                return tv.domain.ok_out("trace-vault ${tv.domain.TV_VERSION}\n")
+            }
+            if a == "--help" || a == "-h" {
+                return tv.domain.ok_out(
+                    "trace-vault ${tv.domain.TV_VERSION} — private, read-only agent trace warehouse (Blood 0.0.25)\nCommands: init config status discover ingest sync watch enroll enrollment unenroll\n  verify doctor conformance adapters rebuild search sessions session lineage\n  repositories files usage context-pack export backup restore gc retention\n  completions support-bundle encrypt-key delete tombstones\n"
+                )
+            }
+            if a == "--json" { as_json = true; i += 1; continue }
+            if a == "--ndjson" { ndjson = true; i += 1; continue }
+            if a == "--vault" { flag_vault = .Some(need_val(raw_args, i, "--vault")?); i += 2; continue }
+            match cmd {
+                .None => {
+                    if a.starts_with("-") { fail tv.domain.TvError.Usage("unknown global flag: ${a}") }
+                    cmd = .Some(a.clone())
+                },
+                .Some(_) => rest.push(a.clone()),
+            }
+            i += 1
+        }
+        let sub = match cmd { .Some(c) => c, .None => fail tv.domain.TvError.Usage("subcommand required (try --help)") }
+        let vdir = tv.store.default_vault_dir(flag_vault)
+        let r = rest.view_of()
+
+        if sub == "init" {
+            reject_extra(r, sub)?
+            return tv.store.cmd_init(vdir, as_json)
+        }
+        if sub == "status" {
+            reject_extra(r, sub)?
+            return tv.store.cmd_status(vdir, as_json)
+        }
+        if sub == "doctor" {
+            reject_extra(r, sub)?
+            return tv.store.cmd_doctor(vdir, as_json)
+        }
+        if sub == "adapters" {
+            reject_extra(r, sub)?
+            return tv.adapters.cmd_adapters(as_json)
+        }
+        if sub == "enrollment" {
+            reject_extra(r, sub)?
+            return tv.ingest.cmd_enrollment(vdir, as_json)
+        }
+        if sub == "unenroll" {
+            reject_extra(r, sub)?
+            return tv.ingest.cmd_unenroll(vdir, as_json)
+        }
+        if sub == "usage" {
+            reject_extra(r, sub)?
+            return tv.ops.cmd_usage(vdir, as_json)
+        }
+        if sub == "encrypt-key" {
+            reject_extra(r, sub)?
+            return tv.store.cmd_encrypt_key(vdir, as_json)
+        }
+        if sub == "config" {
+            let get_k: Option<str> = .None
+            let set_k: Option<str> = .None
+            let val_s: Option<str> = .None
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--get" { get_k = .Some(need_val(r, j, "--get")?); j += 2 }
+                else if r[j] == "--set" { set_k = .Some(need_val(r, j, "--set")?); j += 2 }
+                else if r[j] == "--value" { val_s = .Some(need_val(r, j, "--value")?); j += 2 }
+                else { fail tv.domain.TvError.Usage("unknown flag for config: ${r[j]}") }
+            }
+            return tv.store.cmd_config(vdir, get_k, set_k, val_s, as_json)
+        }
+        if sub == "discover" {
+            let roots = Vec.new<str>()
+            let excludes = Vec.new<str>()
+            let providers = Vec.new<str>()
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--root" { roots.push(need_val(r, j, "--root")?); j += 2 }
+                else if r[j] == "--exclude-root" { excludes.push(need_val(r, j, "--exclude-root")?); j += 2 }
+                else if r[j] == "--provider" { providers.push(need_val(r, j, "--provider")?); j += 2 }
+                else { fail tv.domain.TvError.Usage("unknown flag for discover: ${r[j]}") }
+            }
+            if roots.len() == 0 { fail tv.domain.TvError.Usage("--root required for discover") }
+            return tv.ingest.cmd_discover(roots.view_of(), excludes.view_of(), providers.view_of(), as_json)
+        }
+        if sub == "ingest" {
+            let roots = Vec.new<str>()
+            let excludes = Vec.new<str>()
+            let providers = Vec.new<str>()
+            let batch_size: u64 = 64
+            let fail_fast = false
+            let force_rescan = false
+            let do_rebuild = true
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--root" { roots.push(need_val(r, j, "--root")?); j += 2 }
+                else if r[j] == "--exclude-root" { excludes.push(need_val(r, j, "--exclude-root")?); j += 2 }
+                else if r[j] == "--provider" { providers.push(need_val(r, j, "--provider")?); j += 2 }
+                else if r[j] == "--batch-size" {
+                    let n = parse_pos_i64(need_val(r, j, "--batch-size")?, "--batch-size")?
+                    if n < 1 || n > tv.domain.TV_MAX_BATCH_SIZE.to_i64() {
+                        fail tv.domain.TvError.Usage("--batch-size must be in 1..${tv.domain.TV_MAX_BATCH_SIZE}")
+                    }
+                    batch_size = n.to_u64()
+                    j += 2
+                }
+                else if r[j] == "--fail-fast" { fail_fast = true; j += 1 }
+                else if r[j] == "--force-rescan" { force_rescan = true; j += 1 }
+                else if r[j] == "--rebuild" { do_rebuild = true; j += 1 }
+                else if r[j] == "--no-rebuild" { do_rebuild = false; j += 1 }
+                else { fail tv.domain.TvError.Usage("unknown flag for ingest: ${r[j]}") }
+            }
+            if roots.len() == 0 { fail tv.domain.TvError.Usage("--root required for ingest") }
+            return tv.ingest.cmd_ingest(vdir, roots.view_of(), excludes.view_of(), providers.view_of(), batch_size, fail_fast, force_rescan, do_rebuild, true, as_json)
+        }
+        if sub == "sync" {
+            let roots = Vec.new<str>()
+            let excludes = Vec.new<str>()
+            let providers = Vec.new<str>()
+            let batch_size: u64 = 64
+            let enrolled = false
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--root" { roots.push(need_val(r, j, "--root")?); j += 2 }
+                else if r[j] == "--exclude-root" { excludes.push(need_val(r, j, "--exclude-root")?); j += 2 }
+                else if r[j] == "--provider" { providers.push(need_val(r, j, "--provider")?); j += 2 }
+                else if r[j] == "--batch-size" {
+                    let n = parse_pos_i64(need_val(r, j, "--batch-size")?, "--batch-size")?
+                    if n < 1 || n > tv.domain.TV_MAX_BATCH_SIZE.to_i64() { fail tv.domain.TvError.Usage("--batch-size out of range") }
+                    batch_size = n.to_u64()
+                    j += 2
+                }
+                else if r[j] == "--enrolled" { enrolled = true; j += 1 }
+                else { fail tv.domain.TvError.Usage("unknown flag for sync: ${r[j]}") }
+            }
+            return tv.ingest.cmd_sync(vdir, roots.view_of(), excludes.view_of(), providers.view_of(), batch_size, enrolled, as_json)
+        }
+        if sub == "watch" {
+            let roots = Vec.new<str>()
+            let excludes = Vec.new<str>()
+            let providers = Vec.new<str>()
+            let batch_size: u64 = 64
+            let iv: i64 = 5
+            let once = false
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--root" { roots.push(need_val(r, j, "--root")?); j += 2 }
+                else if r[j] == "--exclude-root" { excludes.push(need_val(r, j, "--exclude-root")?); j += 2 }
+                else if r[j] == "--provider" { providers.push(need_val(r, j, "--provider")?); j += 2 }
+                else if r[j] == "--interval-secs" { iv = parse_pos_i64(need_val(r, j, "--interval-secs")?, "--interval-secs")?; j += 2 }
+                else if r[j] == "--batch-size" { batch_size = parse_pos_i64(need_val(r, j, "--batch-size")?, "--batch-size")?.to_u64(); j += 2 }
+                else if r[j] == "--once" { once = true; j += 1 }
+                else { fail tv.domain.TvError.Usage("unknown flag for watch: ${r[j]}") }
+            }
+            return tv.ingest.cmd_watch(vdir, roots.view_of(), excludes.view_of(), providers.view_of(), iv, once, batch_size, as_json)
+        }
+        if sub == "enroll" {
+            let commit = false
+            let dry_run = false
+            let include_bots = false
+            let no_supervisor = false
+            let iv: i64 = 60
+            let roots = Vec.new<str>()
+            let excludes = Vec.new<str>()
+            let providers = Vec.new<str>()
+            let prov_ivs = Vec.new<str>()
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--commit" { commit = true; j += 1 }
+                else if r[j] == "--dry-run" { dry_run = true; j += 1 }
+                else if r[j] == "--include-bots" { include_bots = true; j += 1 }
+                else if r[j] == "--no-supervisor" { no_supervisor = true; j += 1 }
+                else if r[j] == "--root" { roots.push(need_val(r, j, "--root")?); j += 2 }
+                else if r[j] == "--exclude-root" { excludes.push(need_val(r, j, "--exclude-root")?); j += 2 }
+                else if r[j] == "--provider" { providers.push(need_val(r, j, "--provider")?); j += 2 }
+                else if r[j] == "--provider-interval" { prov_ivs.push(need_val(r, j, "--provider-interval")?); j += 2 }
+                else if r[j] == "--interval-secs" { iv = parse_pos_i64(need_val(r, j, "--interval-secs")?, "--interval-secs")?; j += 2 }
+                else { fail tv.domain.TvError.Usage("unknown flag for enroll: ${r[j]}") }
+            }
+            return tv.ingest.cmd_enroll(vdir, commit, dry_run, include_bots, providers.view_of(), roots.view_of(), excludes.view_of(), iv, prov_ivs.view_of(), no_supervisor, as_json)
+        }
+        if sub == "verify" {
+            let fast = false
+            let strict = false
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--fast" { fast = true; j += 1 }
+                else if r[j] == "--strict" { strict = true; j += 1 }
+                else { fail tv.domain.TvError.Usage("unknown flag for verify: ${r[j]}") }
+            }
+            return tv.ops.cmd_verify(vdir, fast, strict, as_json)
+        }
+        if sub == "conformance" {
+            let dir = "fixtures/providers"
+            if r.len() > 1 { fail tv.domain.TvError.Usage("too many arguments for conformance") }
+            if r.len() == 1 {
+                if r[0].starts_with("-") { fail tv.domain.TvError.Usage("unknown flag for conformance: ${r[0]}") }
+                dir = r[0].clone()
+            }
+            return tv.adapters.cmd_conformance(dir, as_json)
+        }
+        if sub == "rebuild" {
+            let dry_run = false
+            let allow_fts = false
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--dry-run" { dry_run = true; j += 1 }
+                else if r[j] == "--allow-plaintext-fts" { allow_fts = true; j += 1 }
+                else { fail tv.domain.TvError.Usage("unknown flag for rebuild: ${r[j]}") }
+            }
+            let v = tv.store.vault_open(vdir, dry_run)?
+            let out = tv.ops.rebuild_derived(v, dry_run, allow_fts, as_json)
+            tv.store.vault_close(mut v)
+            return out
+        }
+        if sub == "search" {
+            let limit: i64 = 20
+            let query: Option<str> = .None
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--limit" { limit = parse_pos_i64(need_val(r, j, "--limit")?, "--limit")?; j += 2 }
+                else if r[j].starts_with("-") { fail tv.domain.TvError.Usage("unknown flag for search: ${r[j]}") }
+                else if query.is_none() { query = .Some(r[j].clone()); j += 1 }
+                else { fail tv.domain.TvError.Usage("unexpected argument for search: ${r[j]}") }
+            }
+            let q = match query { .Some(qs) => qs, .None => fail tv.domain.TvError.Usage("query required for search") }
+            return tv.ops.cmd_search(vdir, q, limit, as_json, ndjson)
+        }
+        if sub == "sessions" {
+            let limit: i64 = 50
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--limit" { limit = parse_pos_i64(need_val(r, j, "--limit")?, "--limit")?; j += 2 }
+                else { fail tv.domain.TvError.Usage("unknown flag for sessions: ${r[j]}") }
+            }
+            return tv.ops.cmd_sessions(vdir, limit, as_json, ndjson)
+        }
+        if sub == "session" {
+            if r.len() != 1 || r[0].starts_with("-") { fail tv.domain.TvError.Usage("session id required") }
+            return tv.ops.cmd_session(vdir, r[0], as_json)
+        }
+        if sub == "lineage" {
+            if r.len() != 1 || r[0].starts_with("-") { fail tv.domain.TvError.Usage("session id required for lineage") }
+            return tv.ops.cmd_lineage(vdir, r[0], as_json)
+        }
+        if sub == "repositories" {
+            let limit: i64 = 50
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--limit" { limit = parse_pos_i64(need_val(r, j, "--limit")?, "--limit")?; j += 2 }
+                else { fail tv.domain.TvError.Usage("unknown flag for repositories: ${r[j]}") }
+            }
+            return tv.ops.cmd_repositories(vdir, limit, as_json)
+        }
+        if sub == "files" {
+            let limit: i64 = 50
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--limit" { limit = parse_pos_i64(need_val(r, j, "--limit")?, "--limit")?; j += 2 }
+                else { fail tv.domain.TvError.Usage("unknown flag for files: ${r[j]}") }
+            }
+            return tv.ops.cmd_files(vdir, limit, as_json)
+        }
+        if sub == "context-pack" {
+            let sessions = Vec.new<str>()
+            let native_sessions = Vec.new<str>()
+            let refresh_roots = Vec.new<str>()
+            let logical_session: Option<str> = .None
+            let out_path: Option<str> = .None
+            let budget_tokens: i64 = 12000
+            let max_pack_bytes: i64 = 262144
+            let redaction = "vault-default"
+            let format = "json"
+            let include_tool_output = false
+            let include_file_effects = true
+            let refresh = false
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--session" { sessions.push(need_val(r, j, "--session")?); j += 2 }
+                else if r[j] == "--native-session" { native_sessions.push(need_val(r, j, "--native-session")?); j += 2 }
+                else if r[j] == "--refresh-root" { refresh_roots.push(need_val(r, j, "--refresh-root")?); j += 2 }
+                else if r[j] == "--logical-session" { logical_session = .Some(need_val(r, j, "--logical-session")?); j += 2 }
+                else if r[j] == "--budget-tokens" { budget_tokens = parse_pos_i64(need_val(r, j, "--budget-tokens")?, "--budget-tokens")?; j += 2 }
+                else if r[j] == "--max-pack-bytes" { max_pack_bytes = parse_pos_i64(need_val(r, j, "--max-pack-bytes")?, "--max-pack-bytes")?; j += 2 }
+                else if r[j] == "--redaction" { redaction = need_val(r, j, "--redaction")?; j += 2 }
+                else if r[j] == "--format" { format = need_val(r, j, "--format")?; j += 2 }
+                else if r[j] == "--out" { out_path = .Some(need_val(r, j, "--out")?); j += 2 }
+                else if r[j] == "--include-tool-output" { include_tool_output = true; j += 1 }
+                else if r[j] == "--include-file-effects" { include_file_effects = true; j += 1 }
+                else if r[j] == "--no-file-effects" { include_file_effects = false; j += 1 }
+                else if r[j] == "--refresh" { refresh = true; j += 1 }
+                else { fail tv.domain.TvError.Usage("unknown flag for context-pack: ${r[j]}") }
+            }
+            if refresh {
+                let rr = if refresh_roots.len() > 0 {
+                    tv.ingest.cmd_ingest(vdir, refresh_roots.view_of(), Vec.new<str>().view_of(), Vec.new<str>().view_of(), 64, false, false, false, false, false)
+                } else {
+                    tv.ingest.cmd_sync(vdir, Vec.new<str>().view_of(), Vec.new<str>().view_of(), Vec.new<str>().view_of(), 64, false, false)
+                }
+                if rr.code != 0 { return rr }
+            }
+            return tv.ops.cmd_context_pack(vdir, sessions.view_of(), native_sessions.view_of(), logical_session, budget_tokens, max_pack_bytes, redaction, include_tool_output, include_file_effects, format, out_path)
+        }
+        if sub == "export" {
+            let out_path: Option<str> = .None
+            let include_raw = false
+            let ndjson_events = false
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--out" { out_path = .Some(need_val(r, j, "--out")?); j += 2 }
+                else if r[j] == "--include-raw" { include_raw = true; j += 1 }
+                else if r[j] == "--ndjson-events" { ndjson_events = true; j += 1 }
+                else { fail tv.domain.TvError.Usage("unknown flag for export: ${r[j]}") }
+            }
+            let op = match out_path { .Some(p) => p, .None => fail tv.domain.TvError.Usage("--out required for export") }
+            return tv.ops.cmd_export(vdir, op, include_raw, ndjson_events, as_json)
+        }
+        if sub == "backup" {
+            let out_path: Option<str> = .None
+            let include_key = false
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--out" { out_path = .Some(need_val(r, j, "--out")?); j += 2 }
+                else if r[j] == "--include-key-dangerously" { include_key = true; j += 1 }
+                else { fail tv.domain.TvError.Usage("unknown flag for backup: ${r[j]}") }
+            }
+            let op = match out_path { .Some(p) => p, .None => fail tv.domain.TvError.Usage("--out required for backup") }
+            return tv.ops.cmd_backup(vdir, op, include_key, as_json)
+        }
+        if sub == "restore" {
+            let from_p: Option<str> = .None
+            let to_p: Option<str> = .None
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--from" { from_p = .Some(need_val(r, j, "--from")?); j += 2 }
+                else if r[j] == "--to" { to_p = .Some(need_val(r, j, "--to")?); j += 2 }
+                else { fail tv.domain.TvError.Usage("unknown flag for restore: ${r[j]}") }
+            }
+            let fp = match from_p { .Some(p) => p, .None => fail tv.domain.TvError.Usage("--from required for restore") }
+            let tp = match to_p { .Some(p) => p, .None => fail tv.domain.TvError.Usage("--to required for restore") }
+            return tv.ops.cmd_restore(fp, tp, as_json)
+        }
+        if sub == "gc" {
+            let dry_run = false
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--dry-run" { dry_run = true; j += 1 }
+                else { fail tv.domain.TvError.Usage("unknown flag for gc: ${r[j]}") }
+            }
+            return tv.store.cmd_gc(vdir, dry_run, as_json)
+        }
+        if sub == "retention" {
+            let older_days: i64 = 90
+            let dry_run = false
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--older-than-days" { older_days = parse_pos_i64(need_val(r, j, "--older-than-days")?, "--older-than-days")?; j += 2 }
+                else if r[j] == "--dry-run" { dry_run = true; j += 1 }
+                else { fail tv.domain.TvError.Usage("unknown flag for retention: ${r[j]}") }
+            }
+            return tv.store.cmd_retention(vdir, older_days, dry_run, as_json)
+        }
+        if sub == "support-bundle" {
+            let out_path: Option<str> = .None
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--out" { out_path = .Some(need_val(r, j, "--out")?); j += 2 }
+                else { fail tv.domain.TvError.Usage("unknown flag for support-bundle: ${r[j]}") }
+            }
+            let op = match out_path { .Some(p) => p, .None => fail tv.domain.TvError.Usage("--out required for support-bundle") }
+            return tv.ops.cmd_support_bundle(vdir, op, as_json)
+        }
+        if sub == "delete" {
+            let raw_id: Option<str> = .None
+            let source_id: Option<str> = .None
+            let expires_days: Option<i64> = .None
+            let dry_run = false
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--raw-record-id" { raw_id = .Some(need_val(r, j, "--raw-record-id")?); j += 2 }
+                else if r[j] == "--source-id" { source_id = .Some(need_val(r, j, "--source-id")?); j += 2 }
+                else if r[j] == "--expires-in-days" { expires_days = .Some(parse_pos_i64(need_val(r, j, "--expires-in-days")?, "--expires-in-days")?); j += 2 }
+                else if r[j] == "--dry-run" { dry_run = true; j += 1 }
+                else { fail tv.domain.TvError.Usage("unknown flag for delete: ${r[j]}") }
+            }
+            return tv.ops.cmd_delete(vdir, raw_id, source_id, expires_days, dry_run, as_json)
+        }
+        if sub == "tombstones" {
+            let purge = false
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--purge-expired" { purge = true; j += 1 }
+                else { fail tv.domain.TvError.Usage("unknown flag for tombstones: ${r[j]}") }
+            }
+            return tv.store.cmd_tombstones(vdir, purge, as_json)
+        }
+        if sub == "completions" {
+            let sh = if r.len() == 0 { "bash" } else if r.len() == 1 { r[0].clone() } else { fail tv.domain.TvError.Usage("too many arguments for completions") }
+            let cmds = "init config status discover ingest sync watch enroll enrollment unenroll verify doctor conformance adapters rebuild search sessions session lineage repositories files usage context-pack export backup restore gc retention completions support-bundle encrypt-key delete tombstones"
+            if sh == "zsh" { return tv.domain.ok_out("#compdef trace-vault\nlocal -a cmds=(${cmds})\n_describe 'command' cmds\n") }
+            if sh == "fish" { return tv.domain.ok_out("complete -c trace-vault -f -a '${cmds}'\n") }
+            if sh == "bash" { return tv.domain.ok_out("complete -W '${cmds}' trace-vault\n") }
+            fail tv.domain.TvError.Usage("unsupported shell for completions: ${sh} (expected bash|zsh|fish)")
+        }
+        fail tv.domain.TvError.Usage("unknown subcommand: ${sub}")
+    } catch { e => tv.domain.err_out(e) }
+}
+
+fn reject_extra(r: [str], sub: str) fails { tv.domain.TvError } {
+    if r.len() > 0 { fail tv.domain.TvError.Usage("unexpected argument for ${sub}: ${r[0]}") }
+}

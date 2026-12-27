@@ -1,0 +1,2045 @@
+namespace tv.ops
+
+// ---- Derived projections (single atomic transaction — fixes TV-15!) ----
+
+struct EvRow {
+    id: str,
+    session_id: str,
+    seq: i64,
+    etype: str,
+    ntype: str,
+    occurred_at: str,
+    chash: str,
+    payload_stored: str,
+    raw_id: str,
+    provider: str,
+    native_sid: str,
+}
+
+struct UsageAgg {
+    key: str,
+    session_id: str,
+    event_id: str,
+    provider: str,
+    model: str,
+    in_t: i64,
+    out_t: i64,
+    cr_t: i64,
+    cw_t: i64,
+    rs_t: i64,
+    cost: f64,
+    raw_id: str,
+}
+
+fn find_price_rate(db: u64, prov: str, model: str, in_t: i64, out_t: i64, cr_t: i64, cw_t: i64) -> Option<PriceHit> needs { tv.native.TvSys } {
+    if prov.len() == 0 || model.len() == 0 { return .None }
+    let st = try { tv.store.sql_prepare(db, "SELECT id, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok FROM pricing_snapshots WHERE provider=?1 AND model=?2 ORDER BY effective_from DESC LIMIT 1")? } catch { _ => return .None }
+    let res: Option<PriceHit> = try {
+        tv.store.sql_bind_text(st, 1, prov)?
+        tv.store.sql_bind_text(st, 2, model)?
+        if tv.store.sql_step(db, st)? {
+            let pid = tv.store.sql_col_str(st, 0)
+            let ri = tv.native.TvSys.sql_col_f64(st, 1)
+            let ro = tv.native.TvSys.sql_col_f64(st, 2)
+            let rcr = tv.native.TvSys.sql_col_f64(st, 3)
+            let rcw = tv.native.TvSys.sql_col_f64(st, 4)
+            let est = (in_t.to_f64() * ri + out_t.to_f64() * ro + cr_t.to_f64() * rcr + cw_t.to_f64() * rcw) / 1000000.0
+            .Some(PriceHit { id: pid, est })
+        } else { .None }
+    } catch { _ => .None }
+    tv.store.sql_fin(st)
+    res
+}
+
+struct PriceHit {
+    id: str,
+    est: f64,
+}
+
+fn extract_usage(payload_json: str, prov: str) -> Option<UsageParsed> {
+    let doc = try { std.json.Value.parse(payload_json)? } catch { _ => return .None }
+    let model = ""
+    let in_t: i64 = 0
+    let out_t: i64 = 0
+    let cr_t: i64 = 0
+    let cw_t: i64 = 0
+    let rs_t: i64 = 0
+    let cost: f64 = 0.0
+    let found = false
+
+    // Grok params.update.usage + costUsdTicks
+    match doc.get_view("params") {
+        .Some(pv) => match pv.get_view("update") {
+            .Some(uv) => {
+                match uv.get_view("model") { .Some(mv) => { model = mv.as_str() ?? model }, .None => () }
+                match uv.get_view("usage") {
+                    .Some(us) => {
+                        in_t = us.get_view("inputTokens").map({ move x => x.as_i64() ?? 0i64 }) ?? (us.get_view("input_tokens").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64)
+                        out_t = us.get_view("outputTokens").map({ move x => x.as_i64() ?? 0i64 }) ?? (us.get_view("output_tokens").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64)
+                        cr_t = us.get_view("cachedReadTokens").map({ move x => x.as_i64() ?? 0i64 }) ?? (us.get_view("cache_read_tokens").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64)
+                        rs_t = us.get_view("thoughtTokens").map({ move x => x.as_i64() ?? 0i64 }) ?? (us.get_view("reasoning_tokens").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64)
+                        let ticks = us.get_view("costUsdTicks").map({ move x => x.as_f64() ?? 0.0 }) ?? 0.0
+                        if ticks > 0.0 { cost = ticks / 1000000000.0 }
+                        if in_t > 0 || out_t > 0 || cost > 0.0 { found = true }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+
+    // Claude / Pi message.usage
+    if !found {
+        match doc.get_view("message") {
+            .Some(mv) => {
+                match mv.get_view("model") { .Some(mm) => { model = mm.as_str() ?? model }, .None => () }
+                match mv.get_view("usage") {
+                    .Some(us) => {
+                        in_t = us.get_view("input_tokens").map({ move x => x.as_i64() ?? 0i64 }) ?? (us.get_view("input").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64)
+                        out_t = us.get_view("output_tokens").map({ move x => x.as_i64() ?? 0i64 }) ?? (us.get_view("output").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64)
+                        cr_t = us.get_view("cache_read_input_tokens").map({ move x => x.as_i64() ?? 0i64 }) ?? (us.get_view("cacheRead").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64)
+                        cw_t = us.get_view("cache_creation_input_tokens").map({ move x => x.as_i64() ?? 0i64 }) ?? (us.get_view("cacheWrite").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64)
+                        rs_t = us.get_view("reasoning_tokens").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64
+                        match us.get_view("cost") {
+                            .Some(cv) => { cost = cv.get_view("total").map({ move x => x.as_f64() ?? 0.0 }) ?? (cv.as_f64() ?? 0.0) },
+                            .None => (),
+                        }
+                        if in_t > 0 || out_t > 0 || cr_t > 0 || cost > 0.0 { found = true }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+
+    // OpenCode top-level tokens / cost / modelID
+    if !found {
+        match doc.get_view("modelID") { .Some(mm) => { model = mm.as_str() ?? model }, .None => () }
+        match doc.get_view("model") { .Some(mm) => { if model.len() == 0 { model = mm.as_str() ?? model } }, .None => () }
+        match doc.get_view("tokens") {
+            .Some(tk) => {
+                in_t = tk.get_view("input").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64
+                out_t = tk.get_view("output").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64
+                rs_t = tk.get_view("reasoning").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64
+                match tk.get_view("cache") {
+                    .Some(cc) => {
+                        cr_t = cc.get_view("read").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64
+                        cw_t = cc.get_view("write").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64
+                    },
+                    .None => (),
+                }
+                cost = doc.get_view("cost").map({ move x => x.as_f64() ?? 0.0 }) ?? 0.0
+                if in_t > 0 || out_t > 0 || rs_t > 0 || cost > 0.0 { found = true }
+            },
+            .None => {
+                match doc.get_view("usage") {
+                    .Some(us) => {
+                        in_t = us.get_view("input_tokens").map({ move x => x.as_i64() ?? 0i64 }) ?? (us.get_view("input").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64)
+                        out_t = us.get_view("output_tokens").map({ move x => x.as_i64() ?? 0i64 }) ?? (us.get_view("output").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64)
+                        rs_t = us.get_view("reasoning_tokens").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64
+                        let ticks = us.get_view("costUsdTicks").map({ move x => x.as_f64() ?? 0.0 }) ?? 0.0
+                        if ticks > 0.0 { cost = ticks / 1000000000.0 }
+                        if in_t > 0 || out_t > 0 || cost > 0.0 { found = true }
+                    },
+                    .None => (),
+                }
+            },
+        }
+    }
+
+    if !found { return .None }
+    let _ = prov
+    .Some(UsageParsed { model, in_t, out_t, cr_t, cw_t, rs_t, cost })
+}
+
+struct UsageParsed {
+    model: str,
+    in_t: i64,
+    out_t: i64,
+    cr_t: i64,
+    cw_t: i64,
+    rs_t: i64,
+    cost: f64,
+}
+
+fn detect_file_effect(payload_json: str) -> Option<FileEffParsed> {
+    let doc = try { std.json.Value.parse(payload_json)? } catch { _ => return .None }
+    let tool_name = doc.get_view("name").map({ move x => x.as_str() ?? "" }) ?? ""
+    if tool_name.len() == 0 {
+        match doc.get_view("data") {
+            .Some(d) => { tool_name = d.get_view("name").map({ move x => x.as_str() ?? "" }) ?? "" },
+            .None => (),
+        }
+    }
+    let path = ""
+    match doc.get_view("path") { .Some(p) => { path = p.as_str() ?? "" }, .None => () }
+    if path.len() == 0 {
+        match doc.get_view("file_path") { .Some(p) => { path = p.as_str() ?? "" }, .None => () }
+    }
+    if path.len() == 0 {
+        match doc.get_view("input") {
+            .Some(inp) => { path = inp.get_view("path").map({ move x => x.as_str() ?? "" }) ?? (inp.get_view("file_path").map({ move x => x.as_str() ?? "" }) ?? "") },
+            .None => (),
+        }
+    }
+    if path.len() == 0 {
+        match doc.get_view("arguments") {
+            .Some(a) => {
+                if a.is_object() {
+                    path = a.get_view("path").map({ move x => x.as_str() ?? "" }) ?? (a.get_view("file_path").map({ move x => x.as_str() ?? "" }) ?? "")
+                }
+            },
+            .None => (),
+        }
+    }
+    if path.len() == 0 || path.len() > 1024 { return .None }
+    let eff = if tool_name == "write" || tool_name == "Write" || tool_name == "create_file" { "write" }
+              else if tool_name == "edit" || tool_name == "Edit" || tool_name == "patch" || tool_name == "str_replace" { "edit" }
+              else if tool_name == "read" || tool_name == "Read" || tool_name == "view_file" { "read" }
+              else if tool_name == "delete" || tool_name == "rm" { "delete" }
+              else { "touch" }
+    .Some(FileEffParsed { path, effect: eff })
+}
+
+struct FileEffParsed {
+    path: str,
+    effect: str,
+}
+
+pub fn rebuild_derived(v: tv.store.Vault, dry_run: bool, allow_plaintext_fts_flag: bool, as_json: bool) -> tv.domain.CmdResult needs { tv.native.TvSys } {
+    try {
+        let now = tv.domain.now_rfc3339_ms()
+        let write_fts = !v.encrypted || v.allow_plaintext_fts || allow_plaintext_fts_flag
+        let n_docs: i64 = 0
+        let n_turns: i64 = 0
+        let n_usage: i64 = 0
+        let n_repos: i64 = 0
+        let n_files: i64 = 0
+        let n_corrs: i64 = 0
+
+        if dry_run {
+            let ev_cnt = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM events;")?
+            let s_cnt = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM sessions;")?
+            if as_json {
+                return tv.domain.ok_out("{\"dry_run\":true,\"events\":${ev_cnt},\"sessions\":${s_cnt}}\n")
+            }
+            return tv.domain.ok_out("rebuild dry-run: sessions=${s_cnt} events=${ev_cnt}\n")
+        }
+
+        // Single atomic transaction — NEVER commits DELETE before repopulating!
+        tv.store.sql_exec(v.db, "BEGIN IMMEDIATE;")?
+        try {
+            if allow_plaintext_fts_flag && v.encrypted {
+                tv.store.db_meta_set(v.db, "encryption_meta", "allow_plaintext_fts", "1")?
+            }
+            tv.store.sql_exec(v.db,
+                "DELETE FROM search_fts;DELETE FROM search_docs;DELETE FROM turns;DELETE FROM branches;DELETE FROM usage_records;DELETE FROM file_effects;DELETE FROM repository_locations;DELETE FROM repositories;DELETE FROM correlations;")?
+
+            // 1. Branches + repositories from sessions
+            let st_s = tv.store.sql_prepare(v.db, "SELECT id, provider, metadata_json, started_at, raw_record_id FROM sessions ORDER BY id")?
+            let st_br = tv.store.sql_prepare(v.db, "INSERT OR IGNORE INTO branches(id,session_id,native_branch_id,parent_branch_id,head_event_id,is_active,metadata_json,raw_record_id) VALUES(?1,?2,'main',NULL,NULL,1,'{}',?3)")?
+            let st_rp = tv.store.sql_prepare(v.db, "INSERT OR IGNORE INTO repositories(id,canonical_remote,name,root_fingerprint,metadata_json) VALUES(?1,NULL,?2,?3,'{}')")?
+            let st_rl = tv.store.sql_prepare(v.db, "INSERT OR IGNORE INTO repository_locations(id,repository_id,installation_id,local_path,portable_path,branch,commit_hash,first_seen,last_seen) VALUES(?1,?2,NULL,?3,?4,NULL,NULL,?5,?5)")?
+            let repo_by_path = std.Map.new<str, str>()
+            try {
+                while tv.store.sql_step(v.db, st_s)? {
+                    let sid = tv.store.sql_col_str(st_s, 0)
+                    let meta = tv.store.sql_col_str(st_s, 2)
+                    let sat = tv.store.sql_col_str(st_s, 3)
+                    let rid = tv.store.sql_col_str(st_s, 4)
+                    let bid = tv.domain.id_from_parts("br", [sid.clone(), "main"])?
+                    tv.store.sql_reset(st_br)?
+                    tv.store.sql_bind_text(st_br, 1, bid)?
+                    tv.store.sql_bind_text(st_br, 2, sid)?
+                    tv.store.sql_bind_text(st_br, 3, rid)?
+                    tv.store.sql_step_done(v.db, st_br)?
+
+                    if meta.len() > 0 {
+                        let mc = std.json.Cursor.new(meta)
+                        let cwd = try { mc.opt_str("cwd")? } catch { _ => .None }
+                        match cwd {
+                            .Some(c) => if c.len() > 0 {
+                                let rp_id = tv.domain.id_from_parts("repo", [c.clone()])?
+                                let parts = c.split("/")
+                                let rname = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { c.clone() }
+                                if !repo_by_path.contains(c) {
+                                    repo_by_path.insert(c.clone(), rp_id.clone())
+                                    tv.store.sql_reset(st_rp)?
+                                    tv.store.sql_bind_text(st_rp, 1, rp_id)?
+                                    tv.store.sql_bind_text(st_rp, 2, rname)?
+                                    tv.store.sql_bind_text(st_rp, 3, tv.domain.sha256_hex(c)?[0..16].clone())?
+                                    tv.store.sql_step_done(v.db, st_rp)?
+                                    n_repos += 1
+                                }
+                                let rl_id = tv.domain.id_from_parts("rloc", [rp_id.clone(), c.clone()])?
+                                tv.store.sql_reset(st_rl)?
+                                tv.store.sql_bind_text(st_rl, 1, rl_id)?
+                                tv.store.sql_bind_text(st_rl, 2, rp_id)?
+                                tv.store.sql_bind_text(st_rl, 3, c)?
+                                tv.store.sql_bind_text(st_rl, 4, c)?
+                                tv.store.sql_bind_text_nonempty(st_rl, 5, sat)?
+                                tv.store.sql_step_done(v.db, st_rl)?
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+            } catch { e => { tv.store.sql_fin(st_s); tv.store.sql_fin(st_br); tv.store.sql_fin(st_rp); tv.store.sql_fin(st_rl); fail e } }
+            tv.store.sql_fin(st_s); tv.store.sql_fin(st_br); tv.store.sql_fin(st_rp); tv.store.sql_fin(st_rl)
+
+            // 2. Load events for turns, usage (with Grok cumulative dedup), file_effects, search_docs/search_fts, correlations
+            let st_e = tv.store.sql_prepare(v.db,
+                "SELECT e.id, e.session_id, COALESCE(e.sequence, 0), e.event_type, e.native_type, COALESCE(e.occurred_at, ''), e.content_hash_hex, e.payload_json, e.raw_record_id, s.provider, COALESCE(s.native_session_id, '') FROM events e JOIN sessions s ON s.id=e.session_id ORDER BY e.session_id, e.sequence, e.id")?
+            let evs = Vec.new<EvRow>()
+            try {
+                while tv.store.sql_step(v.db, st_e)? {
+                    evs.push(EvRow {
+                        id: tv.store.sql_col_str(st_e, 0),
+                        session_id: tv.store.sql_col_str(st_e, 1),
+                        seq: tv.native.TvSys.sql_col_i64(st_e, 2),
+                        etype: tv.store.sql_col_str(st_e, 3),
+                        ntype: tv.store.sql_col_str(st_e, 4),
+                        occurred_at: tv.store.sql_col_str(st_e, 5),
+                        chash: tv.store.sql_col_str(st_e, 6),
+                        payload_stored: tv.store.sql_col_str(st_e, 7),
+                        raw_id: tv.store.sql_col_str(st_e, 8),
+                        provider: tv.store.sql_col_str(st_e, 9),
+                        native_sid: tv.store.sql_col_str(st_e, 10),
+                    })
+                }
+            } catch { e => { tv.store.sql_fin(st_e); fail e } }
+            tv.store.sql_fin(st_e)
+
+            let st_doc = tv.store.sql_prepare(v.db, "INSERT OR REPLACE INTO search_docs(doc_id,session_id,event_id,kind,title,body_redacted,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7)")?
+            let st_fts = tv.store.sql_prepare(v.db, "INSERT INTO search_fts(doc_id,session_id,event_id,kind,title,body) VALUES(?1,?2,?3,?4,?5,?6)")?
+            let st_turn = tv.store.sql_prepare(v.db, "INSERT OR REPLACE INTO turns(id,session_id,sequence,started_at,ended_at,duration_ms,user_event_id,assistant_event_id,status,confidence,summary,derivation_version,metadata_json) VALUES(?1,?2,?3,?4,?5,NULL,?6,?7,?8,1.0,?9,'1','{}')")?
+            let st_fe = tv.store.sql_prepare(v.db, "INSERT OR IGNORE INTO file_effects(id,session_id,event_id,repository_id,path,portable_path,effect_type,metadata_json,raw_record_id) VALUES(?1,?2,?3,?4,?5,?6,?7,'{}',?8)")?
+            let st_us = tv.store.sql_prepare(v.db, "INSERT OR REPLACE INTO usage_records(id,session_id,event_id,provider,model,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,native_cost,estimated_cost,currency,pricing_snapshot_id,raw_record_id,metadata_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'USD',?13,?14,'{}')")?
+            let st_co = tv.store.sql_prepare(v.db, "INSERT OR IGNORE INTO correlations(id,from_id,to_id,correlation_type,confidence,evidence_json,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)")?
+
+            let grok_max = std.Map.new<str, UsageAgg>()
+            let usage_rows = Vec.new<UsageAgg>()
+            let hash_first_sess = std.Map.new<str, str>()
+            let hash_first_ev = std.Map.new<str, str>()
+
+            let cur_sess = ""
+            let pend_user_id = ""
+            let pend_user_at = ""
+            let pend_user_sum = ""
+            let turn_seq: i64 = 0
+
+            try {
+                let i: u64 = 0
+                while i < evs.len() {
+                    let ev = evs[i]
+                    if ev.session_id != cur_sess {
+                        cur_sess = ev.session_id.clone()
+                        pend_user_id = ""
+                        pend_user_at = ""
+                        pend_user_sum = ""
+                        turn_seq = 0
+                    }
+
+                    // Decrypt payload ONLY if needed (skip plaintext indexing if full encrypted!)
+                    let pj = if !v.encrypted { ev.payload_stored.clone() }
+                             else { tv.store.decode_event_payload(v, ev.payload_stored, ev.chash)? }
+
+                    // Search docs & FTS5 (skipped when full-encrypted without --allow-plaintext-fts!)
+                    let text = tv.domain.json_extract_text(pj)
+                    let red_text = tv.redact.redact_text(if text.len() > 0 { text } else { pj }, false, 16384)
+                    if write_fts && red_text.len() > 0 {
+                        let did = "doc_${ev.id}"
+                        let title = "${ev.provider}:${ev.etype}"
+                        tv.store.sql_reset(st_doc)?
+                        tv.store.sql_bind_text(st_doc, 1, did)?
+                        tv.store.sql_bind_text(st_doc, 2, ev.session_id)?
+                        tv.store.sql_bind_text(st_doc, 3, ev.id)?
+                        tv.store.sql_bind_text(st_doc, 4, ev.etype)?
+                        tv.store.sql_bind_text(st_doc, 5, title)?
+                        tv.store.sql_bind_text(st_doc, 6, red_text)?
+                        tv.store.sql_bind_text(st_doc, 7, now)?
+                        tv.store.sql_step_done(v.db, st_doc)?
+
+                        tv.store.sql_reset(st_fts)?
+                        tv.store.sql_bind_text(st_fts, 1, did)?
+                        tv.store.sql_bind_text(st_fts, 2, ev.session_id)?
+                        tv.store.sql_bind_text(st_fts, 3, ev.id)?
+                        tv.store.sql_bind_text(st_fts, 4, ev.etype)?
+                        tv.store.sql_bind_text(st_fts, 5, title)?
+                        tv.store.sql_bind_text(st_fts, 6, red_text)?
+                        tv.store.sql_step_done(v.db, st_fts)?
+                        n_docs += 1
+                    }
+
+                    // Turns pairing (no plaintext summary when encrypted without allow_plaintext_fts!)
+                    let sum_safe = if write_fts {
+                        let sb = if red_text.len() > 200 { red_text[0..red_text.floor_char_boundary(200)].clone() } else { red_text.clone() }
+                        sb
+                    } else { "" }
+
+                    if ev.etype == "user_message" {
+                        pend_user_id = ev.id.clone()
+                        pend_user_at = ev.occurred_at.clone()
+                        pend_user_sum = sum_safe
+                    } else if ev.etype == "assistant_message" && pend_user_id.len() > 0 {
+                        turn_seq += 1
+                        let tid = tv.domain.id_from_parts("turn", [ev.session_id.clone(), pend_user_id.clone(), ev.id.clone()])?
+                        tv.store.sql_reset(st_turn)?
+                        tv.store.sql_bind_text(st_turn, 1, tid)?
+                        tv.store.sql_bind_text(st_turn, 2, ev.session_id)?
+                        tv.store.sql_bind_i64(st_turn, 3, turn_seq)?
+                        tv.store.sql_bind_text_nonempty(st_turn, 4, pend_user_at)?
+                        tv.store.sql_bind_text_nonempty(st_turn, 5, ev.occurred_at)?
+                        tv.store.sql_bind_text(st_turn, 6, pend_user_id)?
+                        tv.store.sql_bind_text(st_turn, 7, ev.id)?
+                        tv.store.sql_bind_text(st_turn, 8, "paired")?
+                        tv.store.sql_bind_text_nonempty(st_turn, 9, pend_user_sum)?
+                        tv.store.sql_step_done(v.db, st_turn)?
+                        n_turns += 1
+                        pend_user_id = ""
+                    }
+
+                    // Usage extraction (Grok cumulative dedup by native_session + model!)
+                    match extract_usage(pj, ev.provider) {
+                        .Some(up) => {
+                            let use_key = "${ev.provider}|${if ev.native_sid.len() > 0 { ev.native_sid } else { ev.session_id }}|${up.model}"
+                            if ev.provider == "grok" {
+                                match grok_max.get_view(use_key) {
+                                    .Some(prev) => {
+                                        let m_in = if up.in_t > prev.in_t { up.in_t } else { prev.in_t }
+                                        let m_out = if up.out_t > prev.out_t { up.out_t } else { prev.out_t }
+                                        let m_cr = if up.cr_t > prev.cr_t { up.cr_t } else { prev.cr_t }
+                                        let m_cw = if up.cw_t > prev.cw_t { up.cw_t } else { prev.cw_t }
+                                        let m_rs = if up.rs_t > prev.rs_t { up.rs_t } else { prev.rs_t }
+                                        let m_co = if up.cost > prev.cost { up.cost } else { prev.cost }
+                                        grok_max.insert(use_key.clone(), UsageAgg {
+                                            key: use_key, session_id: ev.session_id.clone(), event_id: ev.id.clone(),
+                                            provider: ev.provider.clone(), model: up.model,
+                                            in_t: m_in, out_t: m_out, cr_t: m_cr, cw_t: m_cw, rs_t: m_rs, cost: m_co,
+                                            raw_id: ev.raw_id.clone(),
+                                        })
+                                    },
+                                    .None => grok_max.insert(use_key.clone(), UsageAgg {
+                                        key: use_key, session_id: ev.session_id.clone(), event_id: ev.id.clone(),
+                                        provider: ev.provider.clone(), model: up.model,
+                                        in_t: up.in_t, out_t: up.out_t, cr_t: up.cr_t, cw_t: up.cw_t, rs_t: up.rs_t, cost: up.cost,
+                                        raw_id: ev.raw_id.clone(),
+                                    }),
+                                }
+                            } else {
+                                usage_rows.push(UsageAgg {
+                                    key: ev.id.clone(), session_id: ev.session_id.clone(), event_id: ev.id.clone(),
+                                    provider: ev.provider.clone(), model: up.model,
+                                    in_t: up.in_t, out_t: up.out_t, cr_t: up.cr_t, cw_t: up.cw_t, rs_t: up.rs_t, cost: up.cost,
+                                    raw_id: ev.raw_id.clone(),
+                                })
+                            }
+                        },
+                        .None => (),
+                    }
+
+                    // File effects
+                    match detect_file_effect(pj) {
+                        .Some(fe) => {
+                            let repo_id: Option<str> = .None
+                            let rkeys = repo_by_path.keys_view()
+                            let rk: u64 = 0
+                            while rk < rkeys.len() {
+                                if tv.domain.path_under_dir(fe.path, rkeys[rk]) {
+                                    repo_id = repo_by_path.get_view(rkeys[rk]).map({ move x => x.clone() })
+                                    break
+                                }
+                                rk += 1
+                            }
+                            let fid = tv.domain.id_from_parts("fe", [ev.id.clone(), fe.path.clone(), fe.effect.clone()])?
+                            tv.store.sql_reset(st_fe)?
+                            tv.store.sql_bind_text(st_fe, 1, fid)?
+                            tv.store.sql_bind_text(st_fe, 2, ev.session_id)?
+                            tv.store.sql_bind_text(st_fe, 3, ev.id)?
+                            tv.store.sql_bind_text_opt(st_fe, 4, repo_id)?
+                            tv.store.sql_bind_text(st_fe, 5, fe.path)?
+                            tv.store.sql_bind_text(st_fe, 6, fe.path)?
+                            tv.store.sql_bind_text(st_fe, 7, fe.effect)?
+                            tv.store.sql_bind_text(st_fe, 8, ev.raw_id)?
+                            tv.store.sql_step_done(v.db, st_fe)?
+                            n_files += 1
+                        },
+                        .None => (),
+                    }
+
+                    // same_content correlations across distinct sessions (confidence 0.6)
+                    if ev.etype == "user_message" || ev.etype == "assistant_message" {
+                        match hash_first_sess.get_view(ev.chash) {
+                            .Some(prev_s) => {
+                                if prev_s != ev.session_id {
+                                    let prev_e = hash_first_ev.get_view(ev.chash).map({ move x => x.clone() }) ?? ""
+                                    let cid = tv.domain.id_from_parts("corr", [prev_e.clone(), ev.id.clone(), "same_content"])?
+                                    tv.store.sql_reset(st_co)?
+                                    tv.store.sql_bind_text(st_co, 1, cid)?
+                                    tv.store.sql_bind_text(st_co, 2, prev_e)?
+                                    tv.store.sql_bind_text(st_co, 3, ev.id)?
+                                    tv.store.sql_bind_text(st_co, 4, "same_content")?
+                                    tv.store.sql_bind_f64(st_co, 5, 0.6)?
+                                    tv.store.sql_bind_text(st_co, 6, "{\"content_hash_hex\":${tv.domain.json_quote(ev.chash)}}")?
+                                    tv.store.sql_bind_text(st_co, 7, now)?
+                                    tv.store.sql_step_done(v.db, st_co)?
+                                    n_corrs += 1
+                                }
+                            },
+                            .None => {
+                                hash_first_sess.insert(ev.chash.clone(), ev.session_id.clone())
+                                hash_first_ev.insert(ev.chash.clone(), ev.id.clone())
+                            },
+                        }
+                    }
+                    i += 1
+                }
+
+                // Flush usage records (incl. deduped Grok cumulative totals + pricing_snapshots lookup)
+                let gkeys = grok_max.keys_view()
+                let gi: u64 = 0
+                while gi < gkeys.len() {
+                    match grok_max.get_view(gkeys[gi]) {
+                        .Some(u) => usage_rows.push(UsageAgg {
+                            key: u.key.clone(), session_id: u.session_id.clone(), event_id: u.event_id.clone(),
+                            provider: u.provider.clone(), model: u.model.clone(),
+                            in_t: u.in_t, out_t: u.out_t, cr_t: u.cr_t, cw_t: u.cw_t, rs_t: u.rs_t, cost: u.cost,
+                            raw_id: u.raw_id.clone(),
+                        }),
+                        .None => (),
+                    }
+                    gi += 1
+                }
+                let ui: u64 = 0
+                while ui < usage_rows.len() {
+                    let u = usage_rows[ui]
+                    let uid = tv.domain.id_from_parts("usage", [u.provider.clone(), u.key.clone()])?
+                    let ph = find_price_rate(v.db, u.provider, u.model, u.in_t, u.out_t, u.cr_t, u.cw_t)
+                    let est = match ph { .Some(p) => p.est, .None => u.cost }
+                    let pid: Option<str> = match ph { .Some(p) => .Some(p.id), .None => .None }
+                    tv.store.sql_reset(st_us)?
+                    tv.store.sql_bind_text(st_us, 1, uid)?
+                    tv.store.sql_bind_text(st_us, 2, u.session_id)?
+                    tv.store.sql_bind_text(st_us, 3, u.event_id)?
+                    tv.store.sql_bind_text(st_us, 4, u.provider)?
+                    tv.store.sql_bind_text_nonempty(st_us, 5, u.model)?
+                    tv.store.sql_bind_i64(st_us, 6, u.in_t)?
+                    tv.store.sql_bind_i64(st_us, 7, u.out_t)?
+                    tv.store.sql_bind_i64(st_us, 8, u.cr_t)?
+                    tv.store.sql_bind_i64(st_us, 9, u.cw_t)?
+                    tv.store.sql_bind_i64(st_us, 10, u.rs_t)?
+                    tv.store.sql_bind_f64(st_us, 11, u.cost)?
+                    tv.store.sql_bind_f64(st_us, 12, est)?
+                    tv.store.sql_bind_text_opt(st_us, 13, pid)?
+                    tv.store.sql_bind_text(st_us, 14, u.raw_id)?
+                    tv.store.sql_step_done(v.db, st_us)?
+                    n_usage += 1
+                    ui += 1
+                }
+
+                // tool_call_result correlations from paired tool_executions
+                let st_tp = tv.store.sql_prepare(v.db, "SELECT call_event_id, result_event_id FROM tool_executions WHERE call_event_id IS NOT NULL AND result_event_id IS NOT NULL")?
+                try {
+                    while tv.store.sql_step(v.db, st_tp)? {
+                        let ce = tv.store.sql_col_str(st_tp, 0)
+                        let re = tv.store.sql_col_str(st_tp, 1)
+                        let cid = tv.domain.id_from_parts("corr", [ce.clone(), re.clone(), "tool_call_result"])?
+                        tv.store.sql_reset(st_co)?
+                        tv.store.sql_bind_text(st_co, 1, cid)?
+                        tv.store.sql_bind_text(st_co, 2, ce)?
+                        tv.store.sql_bind_text(st_co, 3, re)?
+                        tv.store.sql_bind_text(st_co, 4, "tool_call_result")?
+                        tv.store.sql_bind_f64(st_co, 5, 1.0)?
+                        tv.store.sql_bind_text(st_co, 6, "{}")?
+                        tv.store.sql_bind_text(st_co, 7, now)?
+                        tv.store.sql_step_done(v.db, st_co)?
+                        n_corrs += 1
+                    }
+                } catch { e => { tv.store.sql_fin(st_tp); fail e } }
+                tv.store.sql_fin(st_tp)
+            } catch { e => {
+                tv.store.sql_fin(st_doc); tv.store.sql_fin(st_fts); tv.store.sql_fin(st_turn)
+                tv.store.sql_fin(st_fe); tv.store.sql_fin(st_us); tv.store.sql_fin(st_co)
+                fail e
+            } }
+            tv.store.sql_fin(st_doc); tv.store.sql_fin(st_fts); tv.store.sql_fin(st_turn)
+            tv.store.sql_fin(st_fe); tv.store.sql_fin(st_us); tv.store.sql_fin(st_co)
+
+            let dr_id = tv.domain.id_from_parts("drun", [now.clone(), "rebuild"])?
+            let stats_j = "{\"correlations\":${n_corrs},\"file_effects\":${n_files},\"repositories\":${n_repos},\"search_docs\":${n_docs},\"turns\":${n_turns},\"usage_records\":${n_usage}}"
+            let sd = tv.store.sql_prepare(v.db, "INSERT OR REPLACE INTO derivation_runs(id,kind,version,started_at,finished_at,status,stats_json) VALUES(?1,'rebuild','1',?2,?2,'completed',?3)")?
+            try {
+                tv.store.sql_bind_text(sd, 1, dr_id)?
+                tv.store.sql_bind_text(sd, 2, now)?
+                tv.store.sql_bind_text(sd, 3, stats_j)?
+                tv.store.sql_step_done(v.db, sd)?
+            } catch { e => { tv.store.sql_fin(sd); fail e } }
+            tv.store.sql_fin(sd)
+
+            tv.store.sql_exec(v.db, "COMMIT;")?
+        } catch { e => {
+            let _ = try { tv.store.sql_exec(v.db, "ROLLBACK;")? } catch { _ => () }
+            fail e
+        } }
+
+        if as_json {
+            tv.domain.ok_out("{\"correlations\":${n_corrs},\"dry_run\":false,\"file_effects\":${n_files},\"fts_indexed\":${if write_fts { "true" } else { "false" }},\"repositories\":${n_repos},\"search_docs\":${n_docs},\"turns\":${n_turns},\"usage_records\":${n_usage}}\n")
+        } else {
+            tv.domain.ok_out("rebuild: docs=${n_docs} turns=${n_turns} usage=${n_usage} repos=${n_repos} files=${n_files} correlations=${n_corrs}\n")
+        }
+    } catch { e => tv.domain.err_out(e) }
+}
+
+// ---- Complete 10-invariant verify (fixes TV-14!) ----
+
+pub fn cmd_verify(vault_dir: str, fast: bool, strict: bool, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        let v = tv.store.vault_open(vault_dir, true)?
+        let res = try { verify_open_vault(v, fast, strict, as_json)? } catch { e => { tv.store.vault_close(mut v); fail e } }
+        tv.store.vault_close(mut v)
+        res
+    } catch { e => tv.domain.code_out(3, "{\"error\":${tv.domain.json_quote(tv.domain.error_message(e))},\"ok\":false}\n") }
+}
+
+fn verify_open_vault(v: tv.store.Vault, fast: bool, strict: bool, as_json: bool) -> tv.domain.CmdResult needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let pragma = if fast { "PRAGMA quick_check;" } else { "PRAGMA integrity_check;" }
+    let ic = tv.store.sql_scalar_str(v.db, pragma)? ?? ""
+    let sqlite_ok = ic == "ok"
+    let fk_errs = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM pragma_foreign_key_check;")?
+    let sources = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM source_objects;")?
+    let raw_cnt = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM raw_records;")?
+    let events_cnt = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM events;")?
+    let occs_cnt = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM occurrences;")?
+    let quar = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM quarantine;")?
+    let unk = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM raw_records WHERE parse_state='unknown';")?
+    let failed = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM raw_records WHERE parse_state='failed';")?
+    let outbox_fail = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM blob_delete_outbox WHERE state='failed';")?
+
+    // 1. Inline raw_records SHA-256 + encryption boundary check
+    let inline_bad: i64 = 0
+    let enc_leaks: i64 = 0
+    let blob_ref_missing: i64 = 0
+    let st_r = tv.store.sql_prepare(v.db, "SELECT r.content_hash_hex, r.payload_kind, r.payload_json, r.native_json, (SELECT COUNT(*) FROM blobs b WHERE b.hash_hex=r.content_hash_hex) FROM raw_records r")?
+    try {
+        while tv.store.sql_step(v.db, st_r)? {
+            let hhex = tv.store.sql_col_str(st_r, 0)
+            let pkind = tv.store.sql_col_str(st_r, 1)
+            let pjson = tv.store.sql_col_str(st_r, 2)
+            let nj_null = tv.native.TvSys.sql_col_type(st_r, 3) == tv.domain.SQL_NULL
+            let has_blob = tv.native.TvSys.sql_col_i64(st_r, 4) > 0
+            if v.encrypted && !nj_null { enc_leaks += 1 }
+            if pkind == "blob_ref" {
+                if !has_blob { blob_ref_missing += 1 }
+            } else if pkind == "inline" {
+                if v.encrypted { enc_leaks += 1 }
+                let c = std.json.Cursor.new(pjson)
+                let enc = try { c.opt_str("encoding")? } catch { _ => .None }
+                let b64 = try { c.opt_str("bytes_b64")? } catch { _ => .None }
+                match b64 {
+                    .Some(s) => {
+                        let is_hx = match enc { .Some(e) => e == "hex", .None => false }
+                        let got = if is_hx {
+                            try {
+                                let raw_b = tv.domain.hex_decode(s)?
+                                tv.domain.sha256_hex(raw_b.view_of())?
+                            } catch { _ => "" }
+                        } else {
+                            try { tv.domain.sha256_hex(s)? } catch { _ => "" }
+                        }
+                        if got != hhex { inline_bad += 1 }
+                    },
+                    .None => { inline_bad += 1 },
+                }
+            }
+        }
+    } catch { e => { tv.store.sql_fin(st_r); fail e } }
+    tv.store.sql_fin(st_r)
+
+    // 2. Events content hash + encryption boundary check
+    let event_bad: i64 = 0
+    let st_ev = tv.store.sql_prepare(v.db, "SELECT content_hash_hex, payload_json FROM events")?
+    try {
+        while tv.store.sql_step(v.db, st_ev)? {
+            let hhex = tv.store.sql_col_str(st_ev, 0)
+            let pjson = tv.store.sql_col_str(st_ev, 1)
+            if v.encrypted && !pjson.starts_with("{\"alg\":\"aes-256-gcm-v2\",\"blob_ref\":") {
+                enc_leaks += 1
+            } else {
+                let decoded: Option<str> = try { .Some(tv.store.decode_event_payload(v, pjson, hhex)?) } catch { _ => .None }
+                match decoded {
+                    .Some(pt) => {
+                        let got = tv.domain.sha256_hex(pt)?
+                        if got != hhex { event_bad += 1 }
+                    },
+                    .None => { event_bad += 1 },
+                }
+            }
+        }
+    } catch { e => { tv.store.sql_fin(st_ev); fail e } }
+    tv.store.sql_fin(st_ev)
+
+    // 3. Bi-directional blobs check (relative path + openat nofollow + GCM/zstd + SHA-256 + orphans)
+    let blob_missing: i64 = 0
+    let blob_bad: i64 = 0
+    let blob_orphans: i64 = 0
+    let st_b = tv.store.sql_prepare(v.db, "SELECT hash_hex, compression, path FROM blobs")?
+    let live_rels = std.Set.new<str>()
+    try {
+        while tv.store.sql_step(v.db, st_b)? {
+            let hhex = tv.store.sql_col_str(st_b, 0)
+            let comp = tv.store.sql_col_opt_str(st_b, 1)
+            let rel = tv.store.sql_col_str(st_b, 2)
+            live_rels.insert(rel.clone())
+            if v.encrypted {
+                let is_v2 = match comp { .Some(c) => c == tv.domain.TV_ENC_ALG_V2, .None => false }
+                if !is_v2 { enc_leaks += 1 }
+            }
+            if !tv.domain.validate_rel_blob_path(hhex, rel) {
+                blob_bad += 1
+                continue
+            }
+            if !tv.store.px_exists("${v.vault_dir}/blobs/${rel}") {
+                blob_missing += 1
+                continue
+            }
+            let pt_res: Option<Vec<u8>> = try { .Some(tv.store.read_blob_plain(v, hhex, rel, comp, hhex)?) } catch { _ => .None }
+            match pt_res {
+                .Some(pt) => {
+                    let got = tv.domain.sha256_hex(pt.view_of())?
+                    if got != hhex { blob_bad += 1 }
+                },
+                .None => { blob_bad += 1 },
+            }
+        }
+    } catch { e => { tv.store.sql_fin(st_b); fail e } }
+    tv.store.sql_fin(st_b)
+
+    // Scan disk blobs/<hh>/<sha256> for unreferenced orphan files
+    let bdir = "${v.vault_dir}/blobs"
+    if tv.store.px_is_dir(bdir) {
+        let shards = try { tv.store.px_listdir(bdir)? } catch { _ => Vec.new<str>() }
+        let si: u64 = 0
+        while si < shards.len() {
+            let sd = "${bdir}/${shards[si]}"
+            if tv.store.px_is_dir(sd) {
+                let files = try { tv.store.px_listdir(sd)? } catch { _ => Vec.new<str>() }
+                let fi: u64 = 0
+                while fi < files.len() {
+                    let r = "${shards[si]}/${files[fi]}"
+                    if !live_rels.contains(r) { blob_orphans += 1 }
+                    fi += 1
+                }
+            }
+            si += 1
+        }
+    }
+
+    // 4. Orphan blobs table rows
+    let blob_row_orphans = tv.store.sql_scalar_i64(v.db,
+        "SELECT COUNT(*) FROM blobs b WHERE NOT EXISTS (SELECT 1 FROM raw_records r WHERE r.content_hash_hex=b.hash_hex AND r.payload_kind='blob_ref') AND NOT EXISTS (SELECT 1 FROM events e WHERE e.content_hash_hex=b.hash_hex AND e.payload_json LIKE '{\"alg\":\"aes-256-gcm-v2\",\"blob_ref\":%')")?
+
+    // 5. FTS5 vs search_docs drift + integrity-check (skip when full-encrypted without plaintext FTS!)
+    let fts_drift: i64 = 0
+    if !v.encrypted || v.allow_plaintext_fts {
+        let dc = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM search_docs;")?
+        let fc = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM search_fts;")?
+        if dc != fc {
+            fts_drift += 1
+        } else {
+            let sd = tv.store.sql_prepare(v.db, "SELECT doc_id, body_redacted FROM search_docs ORDER BY doc_id")?
+            let sf = tv.store.sql_prepare(v.db, "SELECT doc_id, body FROM search_fts ORDER BY doc_id")?
+            try {
+                loop {
+                    let hd = tv.store.sql_step(v.db, sd)?
+                    let hf = tv.store.sql_step(v.db, sf)?
+                    if hd != hf { fts_drift += 1; break }
+                    if !hd { break }
+                    if tv.store.sql_col_str(sd, 0) != tv.store.sql_col_str(sf, 0) ||
+                       tv.store.sql_col_str(sd, 1) != tv.store.sql_col_str(sf, 1) {
+                        fts_drift += 1
+                        break
+                    }
+                }
+            } catch { e => { tv.store.sql_fin(sd); tv.store.sql_fin(sf); fail e } }
+            tv.store.sql_fin(sd)
+            tv.store.sql_fin(sf)
+        }
+    } else {
+        let dc = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM search_docs;")?
+        let fc = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM search_fts;")?
+        if dc > 0 || fc > 0 { enc_leaks += dc + fc }
+    }
+
+    // 6. Tombstone leaks
+    let tomb_leaks = tv.store.sql_scalar_i64(v.db,
+        "SELECT COUNT(*) FROM tombstones t WHERE (t.entity_kind='raw_record' AND EXISTS (SELECT 1 FROM raw_records r WHERE r.id=t.entity_id)) OR (t.entity_kind='source_object' AND EXISTS (SELECT 1 FROM raw_records r WHERE r.source_id=t.entity_id))")?
+
+    // 7. Graph checks: tool_ref_orphans, tool_half_orphans, edge_orphans, handoff_origin_orphans, handoff cycles
+    let tool_ref_orphans = tv.store.sql_scalar_i64(v.db,
+        "SELECT COUNT(*) FROM tool_executions t WHERE (t.call_event_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id=t.call_event_id)) OR (t.result_event_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e WHERE e.id=t.result_event_id)) OR NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=t.session_id)")?
+    let tool_half_orphans = tv.store.sql_scalar_i64(v.db,
+        "SELECT COUNT(*) FROM tool_executions WHERE result_event_id IS NULL AND status='called'")?
+    let edge_orphans = tv.store.sql_scalar_i64(v.db,
+        "SELECT COUNT(*) FROM edges e WHERE e.edge_type!='handoff' AND (NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=e.from_id) OR NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=e.to_id))")?
+    let handoff_origin_orphans = tv.store.sql_scalar_i64(v.db,
+        "SELECT COUNT(*) FROM edges e WHERE e.edge_type='handoff' AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=e.from_id)")?
+
+    // Handoff cycle detection (DFS with 3-color states: 0=unseen, 1=visiting, 2=done)
+    let handoff_cycles = detect_handoff_cycles(v.db)?
+
+    // 8. Cursor vs last ingest batch + JSONL byte-range continuity check
+    let cursor_mismatch = tv.store.sql_scalar_i64(v.db,
+        "SELECT COUNT(*) FROM source_cursors c WHERE EXISTS (SELECT 1 FROM ingest_batches b WHERE b.source_id=c.source_id) AND c.position != (SELECT b.cursor_after FROM ingest_batches b WHERE b.source_id=c.source_id ORDER BY b.committed_at DESC, b.batch_index DESC LIMIT 1)")?
+
+    let hard_fail = !sqlite_ok || fk_errs > 0 || failed > 0 || inline_bad > 0 || event_bad > 0 ||
+                    blob_missing > 0 || blob_bad > 0 || blob_ref_missing > 0 || enc_leaks > 0 ||
+                    fts_drift > 0 || tomb_leaks > 0 || tool_ref_orphans > 0 || edge_orphans > 0 ||
+                    handoff_cycles > 0 || cursor_mismatch > 0
+    let warn = quar > 0 || unk > 0 || outbox_fail > 0 || blob_orphans > 0 || blob_row_orphans > 0 ||
+               tool_half_orphans > 0 || handoff_origin_orphans > 0
+
+    let fail_now = hard_fail || (strict && warn)
+    let rc: u8 = if fail_now { 3 } else if warn { 2 } else { 0 }
+    let ok = !fail_now
+    let body = if as_json {
+        "{\"blob_hash_mismatches\":${blob_bad},\"blob_missing\":${blob_missing},\"blob_orphans\":${blob_orphans},\"blob_ref_missing\":${blob_ref_missing},\"blob_row_orphans\":${blob_row_orphans},\"cursor_mismatch\":${cursor_mismatch},\"edge_orphans\":${edge_orphans},\"encryption_leaks\":${enc_leaks},\"event_count\":${events_cnt},\"event_hash_mismatches\":${event_bad},\"failed\":${failed},\"foreign_key_errors\":${fk_errs},\"fts_drift\":${fts_drift},\"handoff_cycles\":${handoff_cycles},\"handoff_origin_orphans\":${handoff_origin_orphans},\"inline_hash_mismatches\":${inline_bad},\"occurrence_count\":${occs_cnt},\"ok\":${if ok { "true" } else { "false" }},\"outbox_failed\":${outbox_fail},\"quarantine_count\":${quar},\"quarantined\":${quar},\"quick_check_only\":${if fast { "true" } else { "false" }},\"raw_records\":${raw_cnt},\"source_objects\":${sources},\"sqlite_ok\":${if sqlite_ok { "true" } else { "false" }},\"tombstone_leaks\":${tomb_leaks},\"tool_half_orphans\":${tool_half_orphans},\"tool_ref_orphans\":${tool_ref_orphans},\"unknown\":${unk}}\n"
+    } else {
+        "verify: ${if fail_now { "FAIL" } else if warn { "WARN" } else { "OK" }} raw=${raw_cnt} events=${events_cnt} quarantined=${quar} unknown=${unk} failed=${failed} blob_bad=${blob_missing + blob_bad} inline_bad=${inline_bad} event_bad=${event_bad} enc_leaks=${enc_leaks} fts_drift=${fts_drift} tomb_leaks=${tomb_leaks} cycles=${handoff_cycles}\n"
+    }
+    tv.domain.code_out(rc, body)
+}
+
+fn detect_handoff_cycles(db: u64) -> i64 needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let adj = std.Map.new<str, Vec<str>>()
+    let st = tv.store.sql_prepare(db, "SELECT from_id, to_id FROM edges WHERE edge_type='handoff'")?
+    try {
+        while tv.store.sql_step(db, st)? {
+            let f = tv.store.sql_col_str(st, 0)
+            let t = tv.store.sql_col_str(st, 1)
+            if f == t { tv.store.sql_fin(st); return 1 }
+            match adj.get_view(f) {
+                .Some(lst) => {
+                    let nl = Vec.with_capacity<str>(lst.len() + 1)
+                    let li: u64 = 0
+                    while li < lst.len() { nl.push(lst[li].clone()); li += 1 }
+                    nl.push(t)
+                    adj.insert(f, nl)
+                },
+                .None => {
+                    let nl = Vec.new<str>()
+                    nl.push(t)
+                    adj.insert(f, nl)
+                },
+            }
+        }
+    } catch { e => { tv.store.sql_fin(st); fail e } }
+    tv.store.sql_fin(st)
+
+    let state = std.Map.new<str, i32>() // 1=visiting, 2=done
+    let keys = adj.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let start = keys[i]
+        let s0 = state.get_view(start).map({ move x => x }) ?? 0
+        if s0 == 0 {
+            if dfs_cycle(start, adj, mut state) { return 1 }
+        }
+        i += 1
+    }
+    0
+}
+
+fn dfs_cycle(node: str, adj: std.Map<str, Vec<str>>, mut state: std.Map<str, i32>) -> bool {
+    state.insert(node.clone(), 1)
+    match adj.get_view(node) {
+        .Some(nexts) => {
+            let j: u64 = 0
+            while j < nexts.len() {
+                let nx = nexts[j]
+                let st = state.get_view(nx).map({ move x => x }) ?? 0
+                if st == 1 { return true }
+                if st == 0 && dfs_cycle(nx.clone(), adj, mut state) { return true }
+                j += 1
+            }
+        },
+        .None => (),
+    }
+    state.insert(node.clone(), 2)
+    false
+}
+
+// ---- Transitive handoff-cascade + dual-provenance delete (fixes TV-07!) ----
+
+pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, expires_days: Option<i64>, dry_run: bool, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        let is_raw = match raw_id { .Some(r) => r.len() > 0, .None => false }
+        let is_src = match source_id { .Some(s) => s.len() > 0, .None => false }
+        if is_raw == is_src {
+            fail tv.domain.TvError.Usage("pass exactly one of --raw-record-id or --source-id")
+        }
+        let kind = if is_raw { "raw_record" } else { "source_object" }
+        let target = if is_raw { raw_id ?? "" } else { source_id ?? "" }
+        let v = tv.store.vault_open(vault_dir, dry_run)?
+        let affected_raw: i64 = 0
+        let cascaded_raw: i64 = 0
+        try {
+            let del_raws = std.Set.new<str>()
+            // Seed target raw records
+            let sq = if is_raw { "SELECT id FROM raw_records WHERE id=?1" } else { "SELECT id FROM raw_records WHERE source_id=?1" }
+            let s0 = tv.store.sql_prepare(v.db, sq)?
+            try {
+                tv.store.sql_bind_text(s0, 1, target)?
+                while tv.store.sql_step(v.db, s0)? { del_raws.insert(tv.store.sql_col_str(s0, 0)) }
+            } catch { e => { tv.store.sql_fin(s0); fail e } }
+            tv.store.sql_fin(s0)
+            affected_raw = del_raws.len().to_i64()
+
+            // Compute transitive closure over handoff edges!
+            let del_sessions = std.Set.new<str>()
+            let frontier = Vec.new<str>()
+            let seed_r = del_raws.items_view()
+            let si: u64 = 0
+            while si < seed_r.len() {
+                let ss = tv.store.sql_prepare(v.db, "SELECT id FROM sessions WHERE raw_record_id=?1")?
+                try {
+                    tv.store.sql_bind_text(ss, 1, seed_r[si])?
+                    while tv.store.sql_step(v.db, ss)? {
+                        let sid = tv.store.sql_col_str(ss, 0)
+                        if del_sessions.insert(sid.clone()) { frontier.push(sid) }
+                    }
+                } catch { e => { tv.store.sql_fin(ss); fail e } }
+                tv.store.sql_fin(ss)
+                si += 1
+            }
+            let fidx: u64 = 0
+            while fidx < frontier.len() {
+                let from_sid = frontier[fidx].clone()
+                fidx += 1
+                let hs = tv.store.sql_prepare(v.db, "SELECT to_id, raw_record_id FROM edges WHERE edge_type='handoff' AND from_id=?1")?
+                try {
+                    tv.store.sql_bind_text(hs, 1, from_sid)?
+                    while tv.store.sql_step(v.db, hs)? {
+                        let to_sid = tv.store.sql_col_str(hs, 0)
+                        let edge_rid = tv.store.sql_col_str(hs, 1)
+                        if edge_rid.len() > 0 && del_raws.insert(edge_rid) { cascaded_raw += 1 }
+                        if del_sessions.insert(to_sid.clone()) { frontier.push(to_sid) }
+                    }
+                } catch { e => { tv.store.sql_fin(hs); fail e } }
+                tv.store.sql_fin(hs)
+                // Also cascade any raw_records that belong exclusively to the cascaded descendant session
+                if fidx > 1 {
+                    let rs = tv.store.sql_prepare(v.db, "SELECT DISTINCT raw_record_id FROM events WHERE session_id=?1")?
+                    try {
+                        tv.store.sql_bind_text(rs, 1, from_sid)?
+                        while tv.store.sql_step(v.db, rs)? {
+                            let cr = tv.store.sql_col_str(rs, 0)
+                            if del_raws.insert(cr) { cascaded_raw += 1 }
+                        }
+                    } catch { e => { tv.store.sql_fin(rs); fail e } }
+                    tv.store.sql_fin(rs)
+                }
+            }
+
+            if !dry_run {
+                let now = tv.domain.now_rfc3339_ms()
+                let prov = match expires_days {
+                    .Some(days) => {
+                        let exp_at = tv.domain.unix_ms_to_rfc3339(tv.native.TvSys.px_now_unix_ms() + days * 86400000)
+                        "{\"expires_at\":${tv.domain.json_quote(exp_at)},\"expires_in_days\":${days}}"
+                    },
+                    .None => "{}",
+                }
+                tv.store.sql_exec(v.db, "BEGIN IMMEDIATE;")?
+                try {
+                    // 1. Insert primary tombstone FIRST (checked!)
+                    let tid = tv.domain.id_from_parts("tomb", [kind.clone(), target.clone()])?
+                    let ts = tv.store.sql_prepare(v.db, "INSERT OR REPLACE INTO tombstones(id,entity_kind,entity_id,reason,deleted_at,provenance_json) VALUES(?1,?2,?3,'user_delete',?4,?5)")?
+                    try {
+                        tv.store.sql_bind_text(ts, 1, tid)?
+                        tv.store.sql_bind_text(ts, 2, kind)?
+                        tv.store.sql_bind_text(ts, 3, target)?
+                        tv.store.sql_bind_text(ts, 4, now)?
+                        tv.store.sql_bind_text(ts, 5, prov)?
+                        tv.store.sql_step_done(v.db, ts)?
+                    } catch { e => { tv.store.sql_fin(ts); fail e } }
+                    tv.store.sql_fin(ts)
+
+                    // Also tombstone every cascaded raw_record so rebuild/re-ingest never resurrects origin content!
+                    let rlist = del_raws.items_view()
+                    let ri: u64 = 0
+                    while ri < rlist.len() {
+                        let rid = rlist[ri]
+                        if !(is_raw && rid == target) {
+                            let ctid = tv.domain.id_from_parts("tomb", ["raw_record", rid.clone()])?
+                            let cts = tv.store.sql_prepare(v.db, "INSERT OR IGNORE INTO tombstones(id,entity_kind,entity_id,reason,deleted_at,provenance_json) VALUES(?1,'raw_record',?2,'handoff_cascade',?3,?4)")?
+                            try {
+                                tv.store.sql_bind_text(cts, 1, ctid)?
+                                tv.store.sql_bind_text(cts, 2, rid)?
+                                tv.store.sql_bind_text(cts, 3, now)?
+                                tv.store.sql_bind_text(cts, 4, prov)?
+                                tv.store.sql_step_done(v.db, cts)?
+                            } catch { e => { tv.store.sql_fin(cts); fail e } }
+                            tv.store.sql_fin(cts)
+                        }
+                        ri += 1
+                    }
+
+                    // 2. Delete occurrences owned by deleted raw_records FIRST (preserves sibling dual-provenance!)
+                    ri = 0
+                    while ri < rlist.len() {
+                        exec_del_p1(v.db, "DELETE FROM occurrences WHERE raw_record_id=?1", rlist[ri])?
+                        exec_del_p1(v.db, "DELETE FROM quarantine WHERE raw_record_id=?1", rlist[ri])?
+                        exec_del_p1(v.db, "DELETE FROM tool_executions WHERE raw_record_id=?1", rlist[ri])?
+                        exec_del_p1(v.db, "DELETE FROM edges WHERE raw_record_id=?1", rlist[ri])?
+                        exec_del_p1(v.db, "DELETE FROM usage_records WHERE raw_record_id=?1", rlist[ri])?
+                        exec_del_p1(v.db, "DELETE FROM file_effects WHERE raw_record_id=?1", rlist[ri])?
+                        ri += 1
+                    }
+
+                    // 3. Delete events ONLY when no surviving occurrence still references them (dual-provenance safety!)
+                    let dead_evs = Vec.new<str>()
+                    ri = 0
+                    while ri < rlist.len() {
+                        let es = tv.store.sql_prepare(v.db,
+                            "SELECT id FROM events WHERE raw_record_id=?1 AND NOT EXISTS (SELECT 1 FROM occurrences o WHERE o.canonical_event_id=events.id)")?
+                        try {
+                            tv.store.sql_bind_text(es, 1, rlist[ri])?
+                            while tv.store.sql_step(v.db, es)? { dead_evs.push(tv.store.sql_col_str(es, 0)) }
+                        } catch { e => { tv.store.sql_fin(es); fail e } }
+                        tv.store.sql_fin(es)
+                        ri += 1
+                    }
+                    let ei: u64 = 0
+                    while ei < dead_evs.len() {
+                        let eid = dead_evs[ei]
+                        exec_del_p1(v.db, "DELETE FROM search_fts WHERE event_id=?1", eid)?
+                        exec_del_p1(v.db, "DELETE FROM search_docs WHERE event_id=?1", eid)?
+                        exec_del_p1(v.db, "DELETE FROM correlations WHERE from_id=?1 OR to_id=?1", eid)?
+                        exec_del_p1(v.db, "DELETE FROM tool_executions WHERE call_event_id=?1 OR result_event_id=?1", eid)?
+                        exec_del_p1(v.db, "DELETE FROM usage_records WHERE event_id=?1", eid)?
+                        exec_del_p1(v.db, "DELETE FROM file_effects WHERE event_id=?1", eid)?
+                        exec_del_p1(v.db, "DELETE FROM turns WHERE user_event_id=?1 OR assistant_event_id=?1", eid)?
+                        exec_del_p1(v.db, "DELETE FROM events WHERE id=?1", eid)?
+                        ei += 1
+                    }
+
+                    // 4. For surviving sessions whose genesis raw_record is being deleted, repoint raw_record_id to a surviving event's raw_record_id!
+                    let slist = del_sessions.items_view()
+                    let sli: u64 = 0
+                    while sli < slist.len() {
+                        let sid = slist[sli]
+                        let surv = tv.store.sql_scalar_str_p1(v.db, "SELECT raw_record_id FROM events WHERE session_id=?1 LIMIT 1", sid)?
+                        match surv {
+                            .Some(new_rid) => {
+                                // Only repoint if NOT a cascaded handoff descendant; cascaded sessions have 0 surviving events
+                                let us = tv.store.sql_prepare(v.db, "UPDATE sessions SET raw_record_id=?1 WHERE id=?2")?
+                                try { tv.store.sql_bind_text(us, 1, new_rid)?; tv.store.sql_bind_text(us, 2, sid)?; tv.store.sql_step_done(v.db, us)? } catch { e => { tv.store.sql_fin(us); fail e } }
+                                tv.store.sql_fin(us)
+                            },
+                            .None => {
+                                // No surviving events — delete session & all session-scoped rows (incl. search_docs with event_id IS NULL!)
+                                exec_del_p1(v.db, "DELETE FROM search_fts WHERE session_id=?1", sid)?
+                                exec_del_p1(v.db, "DELETE FROM search_docs WHERE session_id=?1", sid)?
+                                exec_del_p1(v.db, "DELETE FROM turns WHERE session_id=?1", sid)?
+                                exec_del_p1(v.db, "DELETE FROM branches WHERE session_id=?1", sid)?
+                                exec_del_p1(v.db, "DELETE FROM tool_executions WHERE session_id=?1", sid)?
+                                exec_del_p1(v.db, "DELETE FROM usage_records WHERE session_id=?1", sid)?
+                                exec_del_p1(v.db, "DELETE FROM file_effects WHERE session_id=?1", sid)?
+                                exec_del_p1(v.db, "DELETE FROM edges WHERE from_id=?1 OR to_id=?1", sid)?
+                                exec_del_p1(v.db, "DELETE FROM sessions WHERE id=?1", sid)?
+                            },
+                        }
+                        sli += 1
+                    }
+
+                    // 5. Delete raw_records
+                    ri = 0
+                    while ri < rlist.len() {
+                        exec_del_p1(v.db, "DELETE FROM raw_records WHERE id=?1", rlist[ri])?
+                        ri += 1
+                    }
+
+                    // 6. Enqueue unreferenced blobs into outbox AND DELETE FROM blobs inside the SAME transaction! (Fixes TV-07!)
+                    let unref_sql = "SELECT b.hash_hex, b.path FROM blobs b WHERE NOT EXISTS (SELECT 1 FROM raw_records r WHERE r.content_hash_hex=b.hash_hex AND r.payload_kind='blob_ref') AND NOT EXISTS (SELECT 1 FROM events e WHERE e.content_hash_hex=b.hash_hex AND e.payload_json LIKE '{\"alg\":\"aes-256-gcm-v2\",\"blob_ref\":%')"
+                    let bs = tv.store.sql_prepare(v.db, unref_sql)?
+                    let del_blobs = Vec.new<StrPair>()
+                    try {
+                        while tv.store.sql_step(v.db, bs)? {
+                            del_blobs.push(StrPair { a: tv.store.sql_col_str(bs, 0), b: tv.store.sql_col_str(bs, 1) })
+                        }
+                    } catch { e => { tv.store.sql_fin(bs); fail e } }
+                    tv.store.sql_fin(bs)
+                    let bi: u64 = 0
+                    while bi < del_blobs.len() {
+                        let bp = del_blobs[bi]
+                        let os = tv.store.sql_prepare(v.db, "INSERT OR IGNORE INTO blob_delete_outbox(hash_hex,path,state,enqueued_at) VALUES(?1,?2,'pending',?3)")?
+                        try { tv.store.sql_bind_text(os, 1, bp.a)?; tv.store.sql_bind_text(os, 2, bp.b)?; tv.store.sql_bind_text(os, 3, now)?; tv.store.sql_step_done(v.db, os)? } catch { e => { tv.store.sql_fin(os); fail e } }
+                        tv.store.sql_fin(os)
+                        exec_del_p1(v.db, "DELETE FROM blobs WHERE hash_hex=?1", bp.a)?
+                        bi += 1
+                    }
+
+                    tv.store.db_audit(v.db, "delete_by_provenance", "{\"cascaded\":${cascaded_raw},\"kind\":${tv.domain.json_quote(kind)},\"raw_records\":${affected_raw}}")?
+                    tv.store.sql_exec(v.db, "COMMIT;")?
+                } catch { e => {
+                    let _ = try { tv.store.sql_exec(v.db, "ROLLBACK;")? } catch { _ => () }
+                    fail e
+                } }
+                // Drain unlinks + scrub FTS5 shadow tables + VACUUM + truncate WAL!
+                tv.store.drain_blob_outbox(v)?
+                let _ = try { tv.store.sql_exec(v.db, "INSERT INTO search_fts(search_fts) VALUES('optimize');")? } catch { _ => () }
+                let _ = try { tv.store.sql_exec(v.db, "VACUUM;")? } catch { _ => () }
+                let _ = tv.native.TvSys.sql_wal_checkpoint_truncate(v.db)
+            }
+        } catch { e => { tv.store.vault_close(mut v); fail e } }
+        tv.store.vault_close(mut v)
+        if as_json {
+            tv.domain.ok_out("{\"cascaded\":${cascaded_raw},\"dry_run\":${if dry_run { "true" } else { "false" }},\"kind\":${tv.domain.json_quote(kind)},\"raw_records\":${affected_raw},\"target\":${tv.domain.json_quote(target)}}\n")
+        } else {
+            tv.domain.ok_out("delete: raw_records=${affected_raw} cascaded=${cascaded_raw}\n")
+        }
+    } catch { e => tv.domain.err_out(e) }
+}
+
+struct StrPair { a: str, b: str }
+
+fn exec_del_p1(db: u64, sql: str, p1: str) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let st = tv.store.sql_prepare(db, sql)?
+    try { tv.store.sql_bind_text(st, 1, p1)?; tv.store.sql_step_done(db, st)? } catch { e => { tv.store.sql_fin(st); fail e } }
+    tv.store.sql_fin(st)
+}
+
+// ---- Manifest-verified bundle backup & restore (DB + relative blobs/ — fixes TV-03 & TV-22!) ----
+
+pub fn cmd_backup(vault_dir: str, out_dir: str, include_key_dangerously: bool, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        // Acquire exclusive lock FIRST (never bypass lock failure or WAL checkpoint!)
+        let v = tv.store.vault_open(vault_dir, false)?
+        let res = try {
+            if tv.native.TvSys.sql_wal_checkpoint_truncate(v.db) != 0 {
+                fail tv.domain.TvError.Db("WAL checkpoint failed; refusing inconsistent backup")
+            }
+            let staging = "${out_dir}.staging.${tv.domain.uuid_v4()?}"
+            tv.store.px_mkdir_0700(staging)?
+            tv.store.px_mkdir_0700("${staging}/blobs")?
+            let staged_db = "${staging}/vault.sqlite3"
+            let sdb_b: [u8] = staged_db
+            if tv.native.TvSys.sql_backup_file(v.db, sdb_b) != 0 {
+                fail tv.domain.TvError.Db("sqlite online backup failed")
+            }
+            let db_sha = tv.domain.sha256_file_hex(staged_db)?
+            let db_meta = tv.store.px_lstat(staged_db)
+            let db_bytes = match db_meta { .Some(m) => m.size, .None => 0i64 }
+
+            // Copy EVERY live blob referenced in blobs table via openat+O_NOFOLLOW!
+            let blobs_json = std.bytes.Bytes.new()
+            blobs_json.push_byte(91)
+            let blob_count: i64 = 0
+            let st_b = tv.store.sql_prepare(v.db, "SELECT hash_hex, path, size_bytes, compression FROM blobs ORDER BY hash_hex")?
+            try {
+                while tv.store.sql_step(v.db, st_b)? {
+                    let hhex = tv.store.sql_col_str(st_b, 0)
+                    let rel = tv.store.sql_col_str(st_b, 1)
+                    let orig_sz = tv.native.TvSys.sql_col_i64(st_b, 2)
+                    let comp = tv.store.sql_col_opt_str(st_b, 3)
+                    if !tv.domain.validate_rel_blob_path(hhex, rel) {
+                        fail tv.domain.TvError.VerifyFail("invalid blob path in DB during backup: ${rel}")
+                    }
+                    let raw_disk = tv.store.px_openat_read("${v.vault_dir}/blobs", rel, tv.domain.TV_MAX_BLOB_READ_BYTES)?
+                    let disk_sha = tv.domain.sha256_hex(raw_disk.view_of())?
+                    let _ = tv.store.px_openat_write_0600("${staging}/blobs", rel, raw_disk.view_of(), true)?
+                    if blob_count > 0 { blobs_json.push_byte(44) }
+                    blobs_json.push_str("{\"compression\":${tv.domain.json_quote_opt(comp)},\"disk_sha256\":${tv.domain.json_quote(disk_sha)},\"disk_size_bytes\":${raw_disk.len()},\"hash_hex\":${tv.domain.json_quote(hhex)},\"rel_path\":${tv.domain.json_quote(rel)},\"size_bytes\":${orig_sz}}")
+                    blob_count += 1
+                }
+            } catch { e => { tv.store.sql_fin(st_b); fail e } }
+            tv.store.sql_fin(st_b)
+            blobs_json.push_byte(93)
+
+            let kfp = if v.encrypted { tv.store.key_fingerprint(v.key.view_of())? } else { "" }
+            if include_key_dangerously && v.encrypted {
+                let kp = tv.store.key_file_path(vault_dir)
+                let kb = tv.store.px_read_nofollow(kp, 4096, true)?
+                tv.store.px_mkdir_0700("${staging}/keys")?
+                tv.store.px_write_atomic_0600("${staging}/keys/master.key", kb.view_of(), true)?
+            }
+
+            let now = tv.domain.now_rfc3339_ms()
+            let bl_str = try { blobs_json.to_str()? } catch { _ => "[]" }
+            let man = "{\"algorithm\":${if v.encrypted { tv.domain.json_quote(v.enc_alg) } else { "null" }},\"blob_count\":${blob_count},\"blobs\":${bl_str},\"created_at\":${tv.domain.json_quote(now)},\"encryption_enabled\":${if v.encrypted { "true" } else { "false" }},\"format_version\":2,\"key_fingerprint\":${if kfp.len() > 0 { tv.domain.json_quote(kfp) } else { "null" }},\"schema_version\":5,\"sqlite_bytes\":${db_bytes},\"sqlite_sha256\":${tv.domain.json_quote(db_sha)},\"vault_id\":${tv.domain.json_quote(v.vault_id)}}\n"
+            let mb: [u8] = man
+            tv.store.px_write_atomic_0600("${staging}/manifest.json", mb, true)?
+
+            // Do not delete an existing backup dir before staging succeeds!
+            if tv.store.px_exists(out_dir) {
+                fail tv.domain.TvError.Io("backup destination already exists: ${out_dir} (remove or pick a new path)")
+            }
+            let sb: [u8] = staging
+            let ob: [u8] = out_dir
+            if tv.native.TvSys.px_rename(sb, ob) != 0 {
+                fail tv.domain.TvError.Io("failed to publish backup bundle to ${out_dir}")
+            }
+            if as_json {
+                "{\"blob_count\":${blob_count},\"encrypted\":${if v.encrypted { "true" } else { "false" }},\"encryption_enabled\":${if v.encrypted { "true" } else { "false" }},\"key_fingerprint\":${if kfp.len() > 0 { tv.domain.json_quote(kfp) } else { "null" }},\"manifest\":${tv.domain.json_quote("${out_dir}/manifest.json")},\"out\":${tv.domain.json_quote(out_dir)},\"path\":${tv.domain.json_quote(out_dir)},\"sha256\":${tv.domain.json_quote(db_sha)},\"size_bytes\":${db_bytes},\"sqlite_sha256\":${tv.domain.json_quote(db_sha)}}\n"
+            } else {
+                "backed up to ${out_dir} (blobs=${blob_count} sha256=${db_sha})\n"
+            }
+        } catch { e => { tv.store.vault_close(mut v); fail e } }
+        tv.store.vault_close(mut v)
+        tv.domain.ok_out(res)
+    } catch { e => tv.domain.err_out(e) }
+}
+
+pub fn cmd_restore(from_dir: str, to_dir: str, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        // Refuse non-empty --to directory (prevents stale WAL/SHM replay & clobber!)
+        if tv.store.px_exists(to_dir) {
+            if !tv.store.px_is_dir(to_dir) {
+                fail tv.domain.TvError.Io("restore target exists and is not a directory: ${to_dir}")
+            }
+            let existing = tv.store.px_listdir(to_dir)?
+            if existing.len() > 0 {
+                fail tv.domain.TvError.Io("refusing to restore into non-empty directory: ${to_dir}")
+            }
+        }
+
+        // Fail closed on missing, malformed, or incomplete manifest.json!
+        let man_path = "${from_dir}/manifest.json"
+        if !tv.store.px_is_reg(man_path) {
+            fail tv.domain.TvError.VerifyFail("backup manifest.json missing: ${man_path}")
+        }
+        let man_bytes = tv.store.px_read_nofollow(man_path, 16777216, false)?
+        let man = try { std.json.Value.parse_bytes(man_bytes.view_of())? } catch { _ => fail tv.domain.TvError.VerifyFail("malformed manifest.json") }
+        let want_sha = man.get_view("sqlite_sha256").map({ move x => x.as_str() ?? "" }) ?? ""
+        let want_bytes = man.get_view("sqlite_bytes").map({ move x => x.as_i64() ?? -1 }) ?? -1
+        let enc_enabled = man.get_view("encryption_enabled").map({ move x => x.as_bool() ?? false }) ?? false
+        let want_kfp = man.get_view("key_fingerprint").map({ move x => x.as_str() ?? "" }) ?? ""
+        let blobs_arr = man.get_view("blobs")
+        if want_sha.len() != 64 || want_bytes <= 0 || blobs_arr.is_none() {
+            fail tv.domain.TvError.VerifyFail("manifest.json missing required fields (sqlite_sha256, sqlite_bytes, blobs)")
+        }
+
+        // Stage into sibling temp directory
+        let staging = "${to_dir}.staging.${tv.domain.uuid_v4()?}"
+        tv.store.px_mkdir_0700(staging)?
+        tv.store.px_mkdir_0700("${staging}/blobs")?
+        tv.store.px_mkdir_0700("${staging}/snapshots")?
+        tv.store.px_mkdir_0700("${staging}/keys")?
+
+        let src_db = "${from_dir}/vault.sqlite3"
+        let dst_db = "${staging}/vault.sqlite3"
+        let db_bytes = tv.store.px_read_nofollow(src_db, 1073741824, false)?
+        if db_bytes.len().to_i64() != want_bytes {
+            fail tv.domain.TvError.VerifyFail("backup sqlite_bytes mismatch")
+        }
+        let got_sha = tv.domain.sha256_hex(db_bytes.view_of())?
+        if got_sha != want_sha {
+            fail tv.domain.TvError.VerifyFail("backup sqlite_sha256 mismatch")
+        }
+        tv.store.px_write_atomic_0600(dst_db, db_bytes.view_of(), true)?
+
+        // Copy & verify every single blob from manifest.json
+        let copied: i64 = 0
+        match blobs_arr {
+            .Some(bv) => {
+                if !bv.is_array() { fail tv.domain.TvError.VerifyFail("manifest blobs is not an array") }
+                let i: u64 = 0
+                while i < bv.len() {
+                    let item = bv.at_view(i)
+                    match item {
+                        .Some(bo) => {
+                            let hhex = bo.get_view("hash_hex").map({ move x => x.as_str() ?? "" }) ?? ""
+                            let rel = bo.get_view("rel_path").map({ move x => x.as_str() ?? "" }) ?? ""
+                            let dsha = bo.get_view("disk_sha256").map({ move x => x.as_str() ?? "" }) ?? ""
+                            let dsz = bo.get_view("disk_size_bytes").map({ move x => x.as_i64() ?? -1 }) ?? -1
+                            if !tv.domain.validate_rel_blob_path(hhex, rel) || dsha.len() != 64 || dsz < 0 {
+                                fail tv.domain.TvError.VerifyFail("invalid blob entry in manifest")
+                            }
+                            let raw_b = tv.store.px_openat_read("${from_dir}/blobs", rel, tv.domain.TV_MAX_BLOB_READ_BYTES)?
+                            if raw_b.len().to_i64() != dsz {
+                                fail tv.domain.TvError.VerifyFail("blob size mismatch: ${rel}")
+                            }
+                            let got_bsha = tv.domain.sha256_hex(raw_b.view_of())?
+                            if got_bsha != dsha {
+                                fail tv.domain.TvError.VerifyFail("blob sha256 mismatch: ${rel}")
+                            }
+                            let _ = tv.store.px_openat_write_0600("${staging}/blobs", rel, raw_b.view_of(), true)?
+                            copied += 1
+                        },
+                        .None => (),
+                    }
+                    i += 1
+                }
+            },
+            .None => (),
+        }
+
+        // If encrypted, verify key availability & key_fingerprint match!
+        if enc_enabled {
+            let bundled_key = "${from_dir}/keys/master.key"
+            if tv.store.px_is_reg(bundled_key) {
+                let kb = tv.store.px_read_nofollow(bundled_key, 4096, true)?
+                tv.store.px_write_atomic_0600("${staging}/keys/master.key", kb.view_of(), true)?
+            }
+            let ko = tv.store.load_master_key_opt(staging)?
+            match ko {
+                .Some(k) => {
+                    let got_fp = tv.store.key_fingerprint(k.view_of())?
+                    if want_kfp.len() > 0 && got_fp != want_kfp {
+                        fail tv.domain.TvError.Crypto("master key fingerprint mismatch for backup")
+                    }
+                },
+                .None => fail tv.domain.TvError.Crypto("encrypted backup requires valid master key (TRACE_VAULT_KEY_FILE)"),
+            }
+        }
+
+        // Run full verify on staged restore BEFORE adopting!
+        let vr = cmd_verify(staging, false, false, true)
+        if vr.code == 3 {
+            fail tv.domain.TvError.VerifyFail("restored vault failed verify: ${vr.output}")
+        }
+
+        // Remove empty pre-created target dir if present, then atomic rename
+        if tv.store.px_exists(to_dir) {
+            let tb: [u8] = to_dir
+            let _ = tv.native.TvSys.px_rmdir(tb)
+        }
+        let sb: [u8] = staging
+        let tb2: [u8] = to_dir
+        if tv.native.TvSys.px_rename(sb, tb2) != 0 {
+            fail tv.domain.TvError.Io("failed to adopt restored vault at ${to_dir}")
+        }
+        if as_json {
+            tv.domain.ok_out("{\"blobs_restored\":${copied},\"from\":${tv.domain.json_quote(from_dir)},\"sha256\":${tv.domain.json_quote(got_sha)},\"to\":${tv.domain.json_quote(to_dir)},\"verify_ok\":true}\n")
+        } else {
+            tv.domain.ok_out("restored to ${to_dir} (blobs=${copied} sha256=${got_sha})\n")
+        }
+    } catch { e => tv.domain.err_out(e) }
+}
+
+// ---- Query commands ----
+
+pub fn cmd_search(vault_dir: str, query: str, limit: i64, as_json: bool, ndjson: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        let lim = if limit <= 0 { 20i64 } else { limit }
+        let v = tv.store.vault_open(vault_dir, true)?
+        let res = try {
+            let out = std.bytes.Bytes.new()
+            if as_json && !ndjson { out.push_byte(91) }
+            let first = true
+            if v.encrypted && !v.allow_plaintext_fts {
+                // Full-encrypted vault: scan decrypted event payloads in memory (zero plaintext persisted in SQLite!)
+                let qlow = query.trim()
+                let st = tv.store.sql_prepare(v.db, "SELECT id, session_id, event_type, content_hash_hex, payload_json FROM events ORDER BY occurred_at DESC, id")?
+                let found: i64 = 0
+                try {
+                    while tv.store.sql_step(v.db, st)? && found < lim {
+                        let eid = tv.store.sql_col_str(st, 0)
+                        let sid = tv.store.sql_col_str(st, 1)
+                        let et = tv.store.sql_col_str(st, 2)
+                        let ch = tv.store.sql_col_str(st, 3)
+                        let pj = tv.store.decode_event_payload(v, tv.store.sql_col_str(st, 4), ch)?
+                        let txt = tv.domain.json_extract_text(pj)
+                        if txt.contains(qlow) || pj.contains(qlow) {
+                            let red = tv.redact.redact_text(if txt.len() > 0 { txt } else { pj }, false, 16384)
+                            let did = "doc_${eid}"
+                            if as_json || ndjson {
+                                if !ndjson && !first { out.push_byte(44) }
+                                first = false
+                                out.push_str("{\"doc_id\":${tv.domain.json_quote(did)},\"event_id\":${tv.domain.json_quote(eid)},\"kind\":${tv.domain.json_quote(et)},\"score\":0.0,\"session_id\":${tv.domain.json_quote(sid)},\"snippet\":${tv.domain.json_quote(red)}}")
+                                if ndjson { out.push_byte(10) }
+                            } else {
+                                out.push_str("${sid} ${et} | ${red}\n")
+                            }
+                            found += 1
+                        }
+                    }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            } else {
+                let st = tv.store.sql_prepare(v.db,
+                    "SELECT doc_id, session_id, event_id, kind, snippet(search_fts, 5, '[', ']', '...', 12), bm25(search_fts) FROM search_fts WHERE search_fts MATCH ?1 ORDER BY bm25(search_fts) LIMIT ?2")?
+                try {
+                    tv.store.sql_bind_text(st, 1, query)?
+                    tv.store.sql_bind_i64(st, 2, lim)?
+                    while tv.store.sql_step(v.db, st)? {
+                        let did = tv.store.sql_col_str(st, 0)
+                        let sid = tv.store.sql_col_str(st, 1)
+                        let eid = tv.store.sql_col_str(st, 2)
+                        let kind = tv.store.sql_col_str(st, 3)
+                        let snip = tv.store.sql_col_str(st, 4)
+                        let score = tv.native.TvSys.sql_col_f64(st, 5)
+                        if as_json || ndjson {
+                            if !ndjson && !first { out.push_byte(44) }
+                            first = false
+                            out.push_str("{\"doc_id\":${tv.domain.json_quote(did)},\"event_id\":${tv.domain.json_quote(eid)},\"kind\":${tv.domain.json_quote(kind)},\"score\":${score},\"session_id\":${tv.domain.json_quote(sid)},\"snippet\":${tv.domain.json_quote(snip)}}")
+                            if ndjson { out.push_byte(10) }
+                        } else {
+                            out.push_str("${sid} ${kind} | ${snip}\n")
+                        }
+                    }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+            if as_json && !ndjson { out.push_str("]\n") }
+            try { out.to_str()? } catch { _ => "[]\n" }
+        } catch { e => { tv.store.vault_close(mut v); fail e } }
+        tv.store.vault_close(mut v)
+        tv.domain.ok_out(res)
+    } catch { e => tv.domain.err_out(e) }
+}
+
+pub fn cmd_sessions(vault_dir: str, limit: i64, as_json: bool, ndjson: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        let lim = if limit <= 0 { 50i64 } else { limit }
+        let v = tv.store.vault_open(vault_dir, true)?
+        let res = try {
+            let st = tv.store.sql_prepare(v.db,
+                "SELECT s.id, s.provider, s.native_session_id, s.started_at, (SELECT MAX(e.occurred_at) FROM events e WHERE e.session_id=s.id) AS last_at, (SELECT COUNT(*) FROM events e WHERE e.session_id=s.id) AS ev_cnt, s.metadata_json FROM sessions s ORDER BY COALESCE(last_at, s.started_at, '') DESC, s.id LIMIT ?1")?
+            let out = std.bytes.Bytes.new()
+            if as_json && !ndjson { out.push_byte(91) }
+            let first = true
+            try {
+                tv.store.sql_bind_i64(st, 1, lim)?
+                while tv.store.sql_step(v.db, st)? {
+                    let id = tv.store.sql_col_str(st, 0)
+                    let prov = tv.store.sql_col_str(st, 1)
+                    let nat = tv.store.sql_col_opt_str(st, 2)
+                    let started = tv.store.sql_col_opt_str(st, 3)
+                    let last = tv.store.sql_col_opt_str(st, 4)
+                    let cnt = tv.native.TvSys.sql_col_i64(st, 5)
+                    let meta = tv.store.sql_col_str(st, 6)
+                    let cwd: Option<str> = if meta.len() > 0 { try { std.json.Cursor.new(meta).opt_str("cwd")? } catch { _ => .None } } else { .None }
+                    let lsid: Option<str> = if meta.len() > 0 { try { std.json.Cursor.new(meta).opt_str("logical_session_id")? } catch { _ => .None } } else { .None }
+                    if as_json || ndjson {
+                        if !ndjson && !first { out.push_byte(44) }
+                        first = false
+                        out.push_str("{\"cwd\":${tv.domain.json_quote_opt(cwd)},\"event_count\":${cnt},\"id\":${tv.domain.json_quote(id)},\"last_at\":${tv.domain.json_quote_opt(last)},\"logical_session_id\":${tv.domain.json_quote_opt(lsid)},\"native_session_id\":${tv.domain.json_quote_opt(nat)},\"provider\":${tv.domain.json_quote(prov)},\"started_at\":${tv.domain.json_quote_opt(started)}}")
+                        if ndjson { out.push_byte(10) }
+                    } else {
+                        out.push_str("${id} provider=${prov} native=${nat ?? ""} events=${cnt}\n")
+                    }
+                }
+            } catch { e => { tv.store.sql_fin(st); fail e } }
+            tv.store.sql_fin(st)
+            if as_json && !ndjson { out.push_str("]\n") }
+            try { out.to_str()? } catch { _ => "[]\n" }
+        } catch { e => { tv.store.vault_close(mut v); fail e } }
+        tv.store.vault_close(mut v)
+        tv.domain.ok_out(res)
+    } catch { e => tv.domain.err_out(e) }
+}
+
+pub fn cmd_session(vault_dir: str, id: str, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        let v = tv.store.vault_open(vault_dir, true)?
+        let res = try {
+            let st = tv.store.sql_prepare(v.db, "SELECT id, provider, native_session_id, parent_session_id, started_at, ended_at, metadata_json FROM sessions WHERE id=?1 OR native_session_id=?1 LIMIT 1")?
+            let out = try {
+                tv.store.sql_bind_text(st, 1, id)?
+                if !tv.store.sql_step(v.db, st)? { fail tv.domain.TvError.NotFound("session not found: ${id}") }
+                let sid = tv.store.sql_col_str(st, 0)
+                let prov = tv.store.sql_col_str(st, 1)
+                let nat = tv.store.sql_col_opt_str(st, 2)
+                let par = tv.store.sql_col_opt_str(st, 3)
+                let sa = tv.store.sql_col_opt_str(st, 4)
+                let ea = tv.store.sql_col_opt_str(st, 5)
+                let meta = tv.store.sql_col_str(st, 6)
+                let meta_safe = try { tv.domain.json_canon_str(meta)? } catch { _ => "{}" }
+                if as_json {
+                    "{\"ended_at\":${tv.domain.json_quote_opt(ea)},\"id\":${tv.domain.json_quote(sid)},\"metadata\":${meta_safe},\"native_session_id\":${tv.domain.json_quote_opt(nat)},\"parent_session_id\":${tv.domain.json_quote_opt(par)},\"provider\":${tv.domain.json_quote(prov)},\"started_at\":${tv.domain.json_quote_opt(sa)}}\n"
+                } else {
+                    "${sid} provider=${prov} native=${nat ?? ""}\n"
+                }
+            } catch { e => { tv.store.sql_fin(st); fail e } }
+            tv.store.sql_fin(st)
+            out
+        } catch { e => { tv.store.vault_close(mut v); fail e } }
+        tv.store.vault_close(mut v)
+        tv.domain.ok_out(res)
+    } catch { e => tv.domain.err_out(e) }
+}
+
+pub fn cmd_lineage(vault_dir: str, sid: str, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        let v = tv.store.vault_open(vault_dir, true)?
+        let res = try {
+            let st = tv.store.sql_prepare(v.db, "SELECT id, from_id, to_id, edge_type, evidence_json FROM edges WHERE from_id=?1 OR to_id=?1 ORDER BY id")?
+            let out = std.bytes.Bytes.new()
+            if as_json { out.push_str("{\"edges\":[") }
+            let first = true
+            try {
+                tv.store.sql_bind_text(st, 1, sid)?
+                while tv.store.sql_step(v.db, st)? {
+                    let eid = tv.store.sql_col_str(st, 0)
+                    let fid = tv.store.sql_col_str(st, 1)
+                    let tid = tv.store.sql_col_str(st, 2)
+                    let et = tv.store.sql_col_str(st, 3)
+                    let ev = tv.store.sql_col_str(st, 4)
+                    let ev_safe = try { tv.domain.json_canon_str(ev)? } catch { _ => "{}" }
+                    if as_json {
+                        if !first { out.push_byte(44) }
+                        first = false
+                        out.push_str("{\"edge_type\":${tv.domain.json_quote(et)},\"evidence\":${ev_safe},\"from_id\":${tv.domain.json_quote(fid)},\"id\":${tv.domain.json_quote(eid)},\"to_id\":${tv.domain.json_quote(tid)}}")
+                    } else {
+                        out.push_str("${fid} --${et}--> ${tid}\n")
+                    }
+                }
+            } catch { e => { tv.store.sql_fin(st); fail e } }
+            tv.store.sql_fin(st)
+            if as_json { out.push_str("],\"session_id\":${tv.domain.json_quote(sid)}}\n") }
+            try { out.to_str()? } catch { _ => "{}\n" }
+        } catch { e => { tv.store.vault_close(mut v); fail e } }
+        tv.store.vault_close(mut v)
+        tv.domain.ok_out(res)
+    } catch { e => tv.domain.err_out(e) }
+}
+
+pub fn cmd_repositories(vault_dir: str, limit: i64, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        let v = tv.store.vault_open(vault_dir, true)?
+        let res = try {
+            let st = tv.store.sql_prepare(v.db, "SELECT id, name, root_fingerprint FROM repositories ORDER BY id LIMIT ?1")?
+            let out = std.bytes.Bytes.new()
+            if as_json { out.push_byte(91) }
+            let first = true
+            try {
+                tv.store.sql_bind_i64(st, 1, if limit > 0 { limit } else { 50i64 })?
+                while tv.store.sql_step(v.db, st)? {
+                    let id = tv.store.sql_col_str(st, 0)
+                    let nm = tv.store.sql_col_str(st, 1)
+                    let fp = tv.store.sql_col_str(st, 2)
+                    if as_json {
+                        if !first { out.push_byte(44) }
+                        first = false
+                        out.push_str("{\"id\":${tv.domain.json_quote(id)},\"name\":${tv.domain.json_quote(nm)},\"root_fingerprint\":${tv.domain.json_quote(fp)}}")
+                    } else { out.push_str("${id} ${nm} ${fp}\n") }
+                }
+            } catch { e => { tv.store.sql_fin(st); fail e } }
+            tv.store.sql_fin(st)
+            if as_json { out.push_str("]\n") }
+            try { out.to_str()? } catch { _ => "[]\n" }
+        } catch { e => { tv.store.vault_close(mut v); fail e } }
+        tv.store.vault_close(mut v)
+        tv.domain.ok_out(res)
+    } catch { e => tv.domain.err_out(e) }
+}
+
+pub fn cmd_files(vault_dir: str, limit: i64, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        let v = tv.store.vault_open(vault_dir, true)?
+        let res = try {
+            let st = tv.store.sql_prepare(v.db, "SELECT id, session_id, path, effect_type, repository_id FROM file_effects ORDER BY id LIMIT ?1")?
+            let out = std.bytes.Bytes.new()
+            if as_json { out.push_byte(91) }
+            let first = true
+            try {
+                tv.store.sql_bind_i64(st, 1, if limit > 0 { limit } else { 50i64 })?
+                while tv.store.sql_step(v.db, st)? {
+                    let id = tv.store.sql_col_str(st, 0)
+                    let sid = tv.store.sql_col_str(st, 1)
+                    let pa = tv.store.sql_col_str(st, 2)
+                    let ef = tv.store.sql_col_str(st, 3)
+                    let rid = tv.store.sql_col_opt_str(st, 4)
+                    if as_json {
+                        if !first { out.push_byte(44) }
+                        first = false
+                        out.push_str("{\"effect_type\":${tv.domain.json_quote(ef)},\"id\":${tv.domain.json_quote(id)},\"path\":${tv.domain.json_quote(pa)},\"repository_id\":${tv.domain.json_quote_opt(rid)},\"session_id\":${tv.domain.json_quote(sid)}}")
+                    } else { out.push_str("${ef} ${pa}\n") }
+                }
+            } catch { e => { tv.store.sql_fin(st); fail e } }
+            tv.store.sql_fin(st)
+            if as_json { out.push_str("]\n") }
+            try { out.to_str()? } catch { _ => "[]\n" }
+        } catch { e => { tv.store.vault_close(mut v); fail e } }
+        tv.store.vault_close(mut v)
+        tv.domain.ok_out(res)
+    } catch { e => tv.domain.err_out(e) }
+}
+
+pub fn cmd_usage(vault_dir: str, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        let v = tv.store.vault_open(vault_dir, true)?
+        let res = try {
+            let st = tv.store.sql_prepare(v.db, "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0), COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(native_cost),0.0), COALESCE(SUM(estimated_cost),0.0) FROM usage_records")?
+            let out = try {
+                if !tv.store.sql_step(v.db, st)? { fail tv.domain.TvError.Db("usage query failed") }
+                let rc = tv.native.TvSys.sql_col_i64(st, 0)
+                let it = tv.native.TvSys.sql_col_i64(st, 1)
+                let ot = tv.native.TvSys.sql_col_i64(st, 2)
+                let cr = tv.native.TvSys.sql_col_i64(st, 3)
+                let cw = tv.native.TvSys.sql_col_i64(st, 4)
+                let rt = tv.native.TvSys.sql_col_i64(st, 5)
+                let nc = tv.native.TvSys.sql_col_f64(st, 6)
+                let ec = tv.native.TvSys.sql_col_f64(st, 7)
+                if as_json {
+                    "{\"cache_read_tokens\":${cr},\"cache_write_tokens\":${cw},\"estimated_cost\":${ec},\"input_tokens\":${it},\"native_cost\":${nc},\"output_tokens\":${ot},\"reasoning_tokens\":${rt},\"records\":${rc}}\n"
+                } else {
+                    "usage: records=${rc} input=${it} output=${ot} reasoning=${rt} cost=${nc}\n"
+                }
+            } catch { e => { tv.store.sql_fin(st); fail e } }
+            tv.store.sql_fin(st)
+            out
+        } catch { e => { tv.store.vault_close(mut v); fail e } }
+        tv.store.vault_close(mut v)
+        tv.domain.ok_out(res)
+    } catch { e => tv.domain.err_out(e) }
+}
+
+// ---- context-pack.v1 (strict --redaction, --logical-session, working_state, exact max_pack_bytes!) ----
+
+struct PackTurn {
+    role: str,
+    trust: str,
+    at: str,
+    eid: str,
+    text: str,
+}
+
+fn build_pack_body(
+    elided_json: str,
+    tok_est: u64,
+    gen_at: Option<str>,
+    integ_json: Option<str>,
+    logical_session: Option<str>,
+    segs_json: str,
+    pack_id: Option<str>,
+    applied: bool,
+    policy: str,
+    turns_json: str,
+    working_state_json: Option<str>,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(512 + turns_json.len())
+    // Strictly UTF-8 byte-order keys!
+    b.push_str("{\"budget\":{\"elided\":${elided_json},\"token_estimate\":${tok_est},\"token_estimator\":\"bytes/4\"}")
+    match gen_at { .Some(g) => b.push_str(",\"generated_at\":${tv.domain.json_quote(g)}"), .None => () }
+    match integ_json { .Some(ij) => b.push_str(",\"integrity\":${ij}"), .None => () }
+    b.push_str(",\"logical_session_id\":${tv.domain.json_quote_opt(logical_session)}")
+    b.push_str(",\"origin\":{\"segments\":${segs_json}}")
+    match pack_id { .Some(pid) => b.push_str(",\"pack_id\":${tv.domain.json_quote(pid)}"), .None => () }
+    b.push_str(",\"pack_version\":\"1\"")
+    b.push_str(",\"redaction\":{\"applied\":${if applied { "true" } else { "false" }},\"policy\":${tv.domain.json_quote(policy)}}")
+    b.push_str(",\"turns\":${turns_json}")
+    match working_state_json { .Some(ws) => b.push_str(",\"working_state\":${ws}"), .None => () }
+    b.push_byte(125)
+    try { b.to_str()? } catch { _ => "{}" }
+}
+
+pub fn cmd_context_pack(
+    vault_dir: str,
+    sessions: [str],
+    native_sessions: [str],
+    logical_session: Option<str>,
+    budget_tokens: i64,
+    max_pack_bytes: i64,
+    redaction: str,
+    include_tool_output: bool,
+    include_file_effects: bool,
+    format: str,
+    out_path: Option<str>,
+) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        // Strict --redaction validation (fixes TV-25!)
+        let policy = if redaction == "default" || redaction == "vault-default" { "vault-default" }
+                     else if redaction == "strict" { "strict" }
+                     else if redaction == "none" { "none" }
+                     else { fail tv.domain.TvError.Usage("invalid --redaction policy: ${redaction} (expected vault-default|strict|none)") }
+        let strict = policy == "strict"
+        let no_red = policy == "none"
+        let bud_tok = if budget_tokens <= 0 { 12000u64 } else { budget_tokens.to_u64() }
+        let max_b = if max_pack_bytes <= 0 { 262144u64 } else { max_pack_bytes.to_u64() }
+        if format != "json" && format != "handoff" && format != "text" && format != "markdown" {
+            fail tv.domain.TvError.Usage("invalid --format: ${format} (expected json|handoff|text|markdown)")
+        }
+        match logical_session {
+            .Some(ls) => if ls.len() > 0 && !tv.domain.is_safe_marker_token(ls) {
+                fail tv.domain.TvError.Usage("invalid characters in --logical-session")
+            },
+            .None => (),
+        }
+
+        let v = tv.store.vault_open(vault_dir, true)?
+        let res = try {
+            // Resolve & deduplicate sessions (supporting --session, --native-session, AND --logical-session!)
+            let seen = std.Set.new<str>()
+            let resolved = Vec.new<str>()
+            let i: u64 = 0
+            while i < sessions.len() {
+                let s = tv.store.sql_scalar_str_p1(v.db, "SELECT id FROM sessions WHERE id=?1 OR native_session_id=?1 LIMIT 1", sessions[i])?
+                match s { .Some(id) => if seen.insert(id.clone()) { resolved.push(id) }, .None => () }
+                i += 1
+            }
+            i = 0
+            while i < native_sessions.len() {
+                let spec = native_sessions[i]
+                let colon = try { spec.find(":")? } catch { _ => { i += 1; continue } }
+                let praw = spec[0..colon].clone()
+                let nid = spec[colon + 1..spec.len()].clone()
+                let prov = if praw == "claude" { "claude-code" } else if praw == "opencode2" { "opencode" } else { praw }
+                if nid == "latest" {
+                    // Aligned ordering with `sessions --json`!
+                    let st = tv.store.sql_prepare(v.db, "SELECT s.id FROM sessions s WHERE s.provider=?1 ORDER BY COALESCE((SELECT MAX(e.occurred_at) FROM events e WHERE e.session_id=s.id), s.started_at, '') DESC, s.id DESC LIMIT 1")?
+                    try {
+                        tv.store.sql_bind_text(st, 1, prov)?
+                        if tv.store.sql_step(v.db, st)? {
+                            let id = tv.store.sql_col_str(st, 0)
+                            if seen.insert(id.clone()) { resolved.push(id) }
+                        }
+                    } catch { e => { tv.store.sql_fin(st); fail e } }
+                    tv.store.sql_fin(st)
+                } else {
+                    let st = tv.store.sql_prepare(v.db, "SELECT id FROM sessions WHERE provider=?1 AND native_session_id=?2 LIMIT 1")?
+                    try {
+                        tv.store.sql_bind_text(st, 1, prov)?
+                        tv.store.sql_bind_text(st, 2, nid)?
+                        if tv.store.sql_step(v.db, st)? {
+                            let id = tv.store.sql_col_str(st, 0)
+                            if seen.insert(id.clone()) { resolved.push(id) }
+                        }
+                    } catch { e => { tv.store.sql_fin(st); fail e } }
+                    tv.store.sql_fin(st)
+                }
+                i += 1
+            }
+            match logical_session {
+                .Some(ls) => if ls.len() > 0 {
+                    let st = tv.store.sql_prepare(v.db, "SELECT id, metadata_json FROM sessions ORDER BY COALESCE(started_at,''), id")?
+                    try {
+                        while tv.store.sql_step(v.db, st)? {
+                            let id = tv.store.sql_col_str(st, 0)
+                            let meta = tv.store.sql_col_str(st, 1)
+                            if meta.contains("logical_session_id") {
+                                let mls = try { std.json.Cursor.new(meta).opt_str("logical_session_id")? } catch { _ => .None }
+                                match mls {
+                                    .Some(m) => if m == ls && seen.insert(id.clone()) { resolved.push(id) },
+                                    .None => (),
+                                }
+                            }
+                        }
+                    } catch { e => { tv.store.sql_fin(st); fail e } }
+                    tv.store.sql_fin(st)
+                },
+                .None => (),
+            }
+            if resolved.len() == 0 {
+                fail tv.domain.TvError.NotFound("no matching session for context-pack")
+            }
+
+            // Build segments JSON with first_at, last_at, logical_session_id
+            let segs = std.bytes.Bytes.new()
+            segs.push_byte(91)
+            i = 0
+            while i < resolved.len() {
+                let st = tv.store.sql_prepare(v.db,
+                    "SELECT s.provider, s.native_session_id, s.id, (SELECT MIN(e.occurred_at) FROM events e WHERE e.session_id=s.id), (SELECT MAX(e.occurred_at) FROM events e WHERE e.session_id=s.id), s.raw_record_id, s.metadata_json FROM sessions s WHERE s.id=?1")?
+                try {
+                    tv.store.sql_bind_text(st, 1, resolved[i])?
+                    if tv.store.sql_step(v.db, st)? {
+                        if i > 0 { segs.push_byte(44) }
+                        let meta = tv.store.sql_col_str(st, 6)
+                        let sls: Option<str> = if meta.len() > 0 { try { std.json.Cursor.new(meta).opt_str("logical_session_id")? } catch { _ => .None } } else { .None }
+                        segs.push_str("{\"first_at\":${tv.domain.json_quote_opt(tv.store.sql_col_opt_str(st, 3))},\"genesis_raw_record_id\":${tv.domain.json_quote(tv.store.sql_col_str(st, 5))},\"harness\":${tv.domain.json_quote(tv.store.sql_col_str(st, 0))},\"last_at\":${tv.domain.json_quote_opt(tv.store.sql_col_opt_str(st, 4))},\"logical_session_id\":${tv.domain.json_quote_opt(sls)},\"native_session_id\":${tv.domain.json_quote_opt(tv.store.sql_col_opt_str(st, 1))},\"vault_session_id\":${tv.domain.json_quote(tv.store.sql_col_str(st, 2))}}")
+                    }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+                i += 1
+            }
+            segs.push_byte(93)
+            let segs_json = try { segs.to_str()? } catch { _ => "[]" }
+
+            // Collect turns (decrypting if encrypted!)
+            let turns = Vec.new<PackTurn>()
+            let dropped_tools: i64 = 0
+            i = 0
+            while i < resolved.len() {
+                let st = tv.store.sql_prepare(v.db, "SELECT id, event_type, occurred_at, content_hash_hex, payload_json FROM events WHERE session_id=?1 ORDER BY sequence, id")?
+                try {
+                    tv.store.sql_bind_text(st, 1, resolved[i])?
+                    while tv.store.sql_step(v.db, st)? {
+                        let eid = tv.store.sql_col_str(st, 0)
+                        let et = tv.store.sql_col_str(st, 1)
+                        let at = tv.store.sql_col_str(st, 2)
+                        let ch = tv.store.sql_col_str(st, 3)
+                        let pj_raw = tv.store.sql_col_str(st, 4)
+                        let role = ""
+                        let trust = ""
+                        if et == "user_message" { role = "user"; trust = "user" }
+                        else if et == "assistant_message" { role = "assistant"; trust = "model" }
+                        else if et == "system_message" { role = "system"; trust = "model" }
+                        else if et == "tool_result" {
+                            if !include_tool_output { dropped_tools += 1; continue }
+                            role = "tool"; trust = "untrusted_tool_output"
+                        } else { continue }
+                        let pj = tv.store.decode_event_payload(v, pj_raw, ch)?
+                        let raw_t = tv.domain.json_extract_text(pj)
+                        let txt_in = if raw_t.len() > 0 { raw_t } else { pj }
+                        let red_t = if no_red { txt_in } else { tv.redact.redact_text(txt_in, strict, 8000) }
+                        turns.push(PackTurn { role, trust, at, eid, text: red_t })
+                    }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+                i += 1
+            }
+
+            // Build working_state when include_file_effects
+            let ws_json: Option<str> = if include_file_effects {
+                let files_b = std.bytes.Bytes.new()
+                files_b.push_byte(91)
+                let fcnt: u64 = 0
+                let tools_b = std.bytes.Bytes.new()
+                tools_b.push_byte(91)
+                let tcnt: u64 = 0
+                i = 0
+                while i < resolved.len() {
+                    let sf = tv.store.sql_prepare(v.db, "SELECT path, effect_type, event_id FROM file_effects WHERE session_id=?1 ORDER BY id LIMIT 64")?
+                    try {
+                        tv.store.sql_bind_text(sf, 1, resolved[i])?
+                        while tv.store.sql_step(v.db, sf)? && fcnt < 64 {
+                            if fcnt > 0 { files_b.push_byte(44) }
+                            files_b.push_str("{\"effect\":${tv.domain.json_quote(tv.store.sql_col_str(sf, 1))},\"event_id\":${tv.domain.json_quote_opt(tv.store.sql_col_opt_str(sf, 2))},\"path\":${tv.domain.json_quote(tv.store.sql_col_str(sf, 0))}}")
+                            fcnt += 1
+                        }
+                    } catch { e => { tv.store.sql_fin(sf); fail e } }
+                    tv.store.sql_fin(sf)
+                    let stt = tv.store.sql_prepare(v.db, "SELECT tool_name, status FROM tool_executions WHERE session_id=?1 ORDER BY id LIMIT 64")?
+                    try {
+                        tv.store.sql_bind_text(stt, 1, resolved[i])?
+                        while tv.store.sql_step(v.db, stt)? && tcnt < 64 {
+                            if tcnt > 0 { tools_b.push_byte(44) }
+                            tools_b.push_str("{\"name\":${tv.domain.json_quote(tv.store.sql_col_str(stt, 0))},\"status\":${tv.domain.json_quote(tv.store.sql_col_str(stt, 1))}}")
+                            tcnt += 1
+                        }
+                    } catch { e => { tv.store.sql_fin(stt); fail e } }
+                    tv.store.sql_fin(stt)
+                    i += 1
+                }
+                files_b.push_byte(93)
+                tools_b.push_byte(93)
+                let fs = try { files_b.to_str()? } catch { _ => "[]" }
+                let ts = try { tools_b.to_str()? } catch { _ => "[]" }
+                .Some("{\"files\":${fs},\"open_todos\":[],\"repositories\":[],\"tools\":${ts}}")
+            } else { .None }
+
+            // Enforce BOTH token budget AND exact serialized max_pack_bytes!
+            let start_idx: u64 = 0
+            let now = tv.domain.now_rfc3339_ms()
+            let rendered = ""
+            loop {
+                let tb = std.bytes.Bytes.new()
+                tb.push_byte(91)
+                let tok_bytes: u64 = 0
+                let j = start_idx
+                while j < turns.len() {
+                    if j > start_idx { tb.push_byte(44) }
+                    let tr = turns[j]
+                    tok_bytes += tr.text.len()
+                    tb.push_str("{\"at\":${if tr.at.len() > 0 { tv.domain.json_quote(tr.at) } else { "null" }},\"role\":${tv.domain.json_quote(tr.role)},\"source_event_id\":${if tr.eid.len() > 0 { tv.domain.json_quote(tr.eid) } else { "null" }},\"text\":${tv.domain.json_quote(tr.text)},\"trust\":${tv.domain.json_quote(tr.trust)}}")
+                    j += 1
+                }
+                tb.push_byte(93)
+                let turns_json = try { tb.to_str()? } catch { _ => "[]" }
+
+                let el = std.bytes.Bytes.new()
+                el.push_byte(91)
+                let ef = true
+                if dropped_tools > 0 {
+                    el.push_str("{\"dropped\":${dropped_tools},\"kind\":\"tool_output\",\"reason\":\"include_tool_output=false\"}")
+                    ef = false
+                }
+                if start_idx > 0 {
+                    if !ef { el.push_byte(44) }
+                    el.push_str("{\"dropped\":${start_idx},\"kind\":\"turns\",\"range\":[0,${start_idx - 1}],\"reason\":\"budget\"}")
+                }
+                el.push_byte(93)
+                let el_json = try { el.to_str()? } catch { _ => "[]" }
+
+                let tok_est = tok_bytes / 4
+                let id_body = build_pack_body(el_json, tok_est, .None, .None, logical_session, segs_json, .None, !no_red, policy, turns_json, ws_json)
+                let id_hex = tv.domain.sha256_hex(id_body)?
+                let pack_id = "cp_${id_hex[0..32]}"
+                let full_body = build_pack_body(el_json, tok_est, .Some(now.clone()), .None, logical_session, segs_json, .Some(pack_id.clone()), !no_red, policy, turns_json, ws_json)
+                let integ_hex = tv.domain.sha256_hex(full_body)?
+                let integ_json = "{\"algo\":\"sha256\",\"hex\":${tv.domain.json_quote(integ_hex)}}"
+                let json_out = "${build_pack_body(el_json, tok_est, .Some(now.clone()), .Some(integ_json), logical_session, segs_json, .Some(pack_id.clone()), !no_red, policy, turns_json, ws_json)}\n"
+
+                let over_tok = tok_est > bud_tok
+                let over_bytes = json_out.len() > max_b
+                if (over_tok || over_bytes) && start_idx < turns.len() {
+                    start_idx += 1
+                    continue
+                }
+                if over_bytes && ws_json.is_some() {
+                    ws_json = .None
+                    continue
+                }
+                if format != "json" {
+                    let mb = std.bytes.Bytes.new()
+                    let lpart = match logical_session { .Some(ls) => if ls.len() > 0 { " logical=${ls}" } else { "" }, .None => "" }
+                    mb.push_str("[trace-vault:handoff v1 pack=${pack_id} origin=${resolved[0]}${lpart}]\n\n")
+                    let k = start_idx
+                    while k < turns.len() {
+                        mb.push_str("${turns[k].role}: ${turns[k].text}\n")
+                        k += 1
+                    }
+                    rendered = try { mb.to_str()? } catch { _ => "" }
+                } else {
+                    rendered = json_out
+                }
+                break
+            }
+
+            match out_path {
+                .Some(op) => {
+                    let rb: [u8] = rendered
+                    tv.store.px_write_atomic_0600(op, rb, false)?
+                    ""
+                },
+                .None => rendered,
+            }
+        } catch { e => { tv.store.vault_close(mut v); fail e } }
+        tv.store.vault_close(mut v)
+        tv.domain.ok_out(res)
+    } catch { e => tv.domain.err_out(e) }
+}
+
+// ---- Checked atomic export (no 8000B truncation, real --include-raw!) ----
+
+pub fn cmd_export(vault_dir: str, out_path: str, include_raw: bool, ndjson_events: bool, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        let v = tv.store.vault_open(vault_dir, true)?
+        let count: i64 = 0
+        try {
+            let buf = std.bytes.Bytes.new()
+            if ndjson_events {
+                let st = tv.store.sql_prepare(v.db, "SELECT id, session_id, event_type, occurred_at, content_hash_hex, payload_json FROM events ORDER BY session_id, sequence, id")?
+                try {
+                    while tv.store.sql_step(v.db, st)? {
+                        let id = tv.store.sql_col_str(st, 0)
+                        let sid = tv.store.sql_col_str(st, 1)
+                        let et = tv.store.sql_col_str(st, 2)
+                        let at = tv.store.sql_col_opt_str(st, 3)
+                        let ch = tv.store.sql_col_str(st, 4)
+                        let pj = tv.store.decode_event_payload(v, tv.store.sql_col_str(st, 5), ch)?
+                        let red = tv.redact.redact_text(pj, false, 0)
+                        buf.push_str("{\"event_type\":${tv.domain.json_quote(et)},\"id\":${tv.domain.json_quote(id)},\"occurred_at\":${tv.domain.json_quote_opt(at)},\"payload\":${tv.domain.json_quote(red)},\"session_id\":${tv.domain.json_quote(sid)}}\n")
+                        count += 1
+                    }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            } else {
+                buf.push_str("{\"events\":[")
+                let first = true
+                let se = tv.store.sql_prepare(v.db, "SELECT id, session_id, event_type, occurred_at, content_hash_hex, payload_json FROM events ORDER BY session_id, sequence, id")?
+                try {
+                    while tv.store.sql_step(v.db, se)? {
+                        if !first { buf.push_byte(44) }
+                        first = false
+                        let ch = tv.store.sql_col_str(se, 4)
+                        let pj = tv.store.decode_event_payload(v, tv.store.sql_col_str(se, 5), ch)?
+                        let red = tv.redact.redact_text(pj, false, 0)
+                        buf.push_str("{\"event_type\":${tv.domain.json_quote(tv.store.sql_col_str(se, 2))},\"id\":${tv.domain.json_quote(tv.store.sql_col_str(se, 0))},\"occurred_at\":${tv.domain.json_quote_opt(tv.store.sql_col_opt_str(se, 3))},\"payload\":${tv.domain.json_quote(red)},\"session_id\":${tv.domain.json_quote(tv.store.sql_col_str(se, 1))}}")
+                        count += 1
+                    }
+                } catch { e => { tv.store.sql_fin(se); fail e } }
+                tv.store.sql_fin(se)
+                buf.push_str("],\"sessions\":[")
+                first = true
+                let ss = tv.store.sql_prepare(v.db, "SELECT id, provider, native_session_id, started_at FROM sessions ORDER BY id")?
+                try {
+                    while tv.store.sql_step(v.db, ss)? {
+                        if !first { buf.push_byte(44) }
+                        first = false
+                        buf.push_str("{\"id\":${tv.domain.json_quote(tv.store.sql_col_str(ss, 0))},\"native_session_id\":${tv.domain.json_quote_opt(tv.store.sql_col_opt_str(ss, 2))},\"provider\":${tv.domain.json_quote(tv.store.sql_col_str(ss, 1))},\"started_at\":${tv.domain.json_quote_opt(tv.store.sql_col_opt_str(ss, 3))}}")
+                    }
+                } catch { e => { tv.store.sql_fin(ss); fail e } }
+                tv.store.sql_fin(ss)
+                if include_raw {
+                    buf.push_str("],\"raw_records\":[")
+                    first = true
+                    let sr = tv.store.sql_prepare(v.db, "SELECT id, source_id, coordinate, content_hash_hex, parse_state, payload_kind, payload_json FROM raw_records ORDER BY id")?
+                    try {
+                        while tv.store.sql_step(v.db, sr)? {
+                            if !first { buf.push_byte(44) }
+                            first = false
+                            let ch = tv.store.sql_col_str(sr, 3)
+                            let pk = tv.store.sql_col_str(sr, 5)
+                            let pj = tv.store.sql_col_str(sr, 6)
+                            let raw_text = if pk == "blob_ref" {
+                                let c = std.json.Cursor.new(pj)
+                                let rel = try { c.opt_str("blob")? } catch { _ => .None }
+                                let rel_use = rel ?? (try { tv.domain.rel_blob_path(ch)? } catch { _ => "" })
+                                let comp: Option<str> = if v.encrypted { .Some(tv.domain.TV_ENC_ALG_V2) } else { .None }
+                                let pt = tv.store.read_blob_plain(v, ch, rel_use, comp, ch)?
+                                let s = try { std.text.from_utf8_slice(pt.view_of())? } catch { _ => tv.domain.hex_encode(pt.view_of()) }
+                                tv.redact.redact_text(s, false, 0)
+                            } else {
+                                let hx = try { std.json.Cursor.new(pj).opt_str("bytes_b64")? } catch { _ => .None }
+                                let rb = try { tv.domain.hex_decode(hx ?? "")? } catch { _ => Vec.new<u8>() }
+                                let s = try { std.text.from_utf8_slice(rb.view_of())? } catch { _ => "" }
+                                tv.redact.redact_text(s, false, 0)
+                            }
+                            buf.push_str("{\"content_hash_hex\":${tv.domain.json_quote(ch)},\"coordinate\":${tv.domain.json_quote(tv.store.sql_col_str(sr, 2))},\"id\":${tv.domain.json_quote(tv.store.sql_col_str(sr, 0))},\"parse_state\":${tv.domain.json_quote(tv.store.sql_col_str(sr, 4))},\"payload\":${tv.domain.json_quote(raw_text)},\"source_id\":${tv.domain.json_quote(tv.store.sql_col_str(sr, 1))}}")
+                        }
+                    } catch { e => { tv.store.sql_fin(sr); fail e } }
+                    tv.store.sql_fin(sr)
+                }
+                buf.push_str("],\"version\":\"1\"}\n")
+            }
+            tv.store.px_write_atomic_0600(out_path, buf.view_of(), false)?
+        } catch { e => { tv.store.vault_close(mut v); fail e } }
+        tv.store.vault_close(mut v)
+        if as_json { tv.domain.ok_out("{\"count\":${count},\"out\":${tv.domain.json_quote(out_path)}}\n") }
+        else { tv.domain.ok_out("exported ${count} records to ${out_path}\n") }
+    } catch { e => tv.domain.err_out(e) }
+}
+
+pub fn cmd_support_bundle(vault_dir: str, out_path: str, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        let st_res = tv.store.cmd_status(vault_dir, true)
+        if st_res.code != 0 { return st_res }
+        let doc_res = tv.store.cmd_doctor(vault_dir, true)
+        let ver_res = cmd_verify(vault_dir, false, false, true)
+        let v = tv.store.vault_open(vault_dir, true)?
+        let extra = try {
+            let runs = std.bytes.Bytes.new()
+            runs.push_byte(91)
+            let rf = true
+            let sr = tv.store.sql_prepare(v.db, "SELECT id, state, started_at, finished_at, stats_json FROM ingest_runs ORDER BY started_at DESC LIMIT 20")?
+            try {
+                while tv.store.sql_step(v.db, sr)? {
+                    if !rf { runs.push_byte(44) }
+                    rf = false
+                    runs.push_str("{\"finished_at\":${tv.domain.json_quote_opt(tv.store.sql_col_opt_str(sr, 3))},\"id\":${tv.domain.json_quote(tv.store.sql_col_str(sr, 0))},\"started_at\":${tv.domain.json_quote(tv.store.sql_col_str(sr, 2))},\"state\":${tv.domain.json_quote(tv.store.sql_col_str(sr, 1))},\"stats\":${tv.store.sql_col_str(sr, 4)}}")
+                }
+            } catch { e => { tv.store.sql_fin(sr); fail e } }
+            tv.store.sql_fin(sr)
+            runs.push_byte(93)
+
+            let qs = std.bytes.Bytes.new()
+            qs.push_byte(91)
+            let qf = true
+            let sq = tv.store.sql_prepare(v.db, "SELECT reason, COUNT(*) FROM quarantine GROUP BY reason ORDER BY COUNT(*) DESC LIMIT 50")?
+            try {
+                while tv.store.sql_step(v.db, sq)? {
+                    if !qf { qs.push_byte(44) }
+                    qf = false
+                    qs.push_str("{\"count\":${tv.native.TvSys.sql_col_i64(sq, 1)},\"reason\":${tv.domain.json_quote(tv.store.sql_col_str(sq, 0))}}")
+                }
+            } catch { e => { tv.store.sql_fin(sq); fail e } }
+            tv.store.sql_fin(sq)
+            qs.push_byte(93)
+
+            let rs = try { runs.to_str()? } catch { _ => "[]" }
+            let qss = try { qs.to_str()? } catch { _ => "[]" }
+            "{\"doctor\":${doc_res.output.trim()},\"ingest_runs\":${rs},\"quarantine_reasons\":${qss},\"raw_payloads_included\":false,\"status\":${st_res.output.trim()},\"verify\":${ver_res.output.trim()}}\n"
+        } catch { e => { tv.store.vault_close(mut v); fail e } }
+        tv.store.vault_close(mut v)
+        let eb: [u8] = extra
+        tv.store.px_write_atomic_0600(out_path, eb, false)?
+        if as_json { tv.domain.ok_out("{\"out\":${tv.domain.json_quote(out_path)},\"raw_payloads_included\":false}\n") }
+        else { tv.domain.ok_out("support bundle written to ${out_path}\n") }
+    } catch { e => tv.domain.err_out(e) }
+}
