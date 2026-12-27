@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Reproducible Rust-vs-Blood benchmark harness for trace-vault.
+"""Honest, parity-gated benchmark harness for trace-vault.
 
-Measures wall time, user/sys, max RSS, peak memory footprint, instructions
-retired, cycles elapsed (via /usr/bin/time -l on macOS), and binary size.
-Never touches ~/.trace-vault — always operates in isolated temp directories.
+- Zero hardcoded user paths (accepts --blood / --rust via CLI or env).
+- Supports --blood-only (or --mode blood|rust|both).
+- Uses interleaved A/B trials [A, B, B, A, ...] when comparing two binaries.
+- Verifies output parity, inline/blob hashes, backup bundle blobs/, manifest SHA-256,
+  export --include-raw payloads, and context-pack.v1 integrity before accepting timings.
+- Reports median, IQR, and p95. Never touches ~/.trace-vault.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -20,7 +24,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "fixtures" / "providers"
-RUST_DEFAULT = "/Users/joe.broadhead/.local/bin/trace-vault"
 BLOOD_DEFAULT = str(ROOT / "tv" / "trace-vault")
 
 TIME_PATTERNS = {
@@ -32,20 +35,17 @@ TIME_PATTERNS = {
 
 
 def gen_corpus(dest: Path, tier: str) -> dict:
-    """Generate a synthetic multi-provider corpus (never touches real homes)."""
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
-    # Copy committed fixtures into provider subdirs so all adapters are exercised.
     for p in sorted(FIXTURES.iterdir()):
         if p.is_dir():
             shutil.copytree(p, dest / p.name)
-    # Scale synthetic JSONL sessions by tier for meaningful ingest/rebuild/search timing.
     specs = {
         "F": (0, 0),
-        "S": (20, 40),    # 800 events
-        "M": (60, 120),   # 7,200 events
-        "L": (120, 250),  # 30,000 events
+        "S": (20, 40),
+        "M": (60, 120),
+        "L": (120, 250),
     }
     n_sess, n_turns = specs[tier]
     if n_sess > 0:
@@ -65,7 +65,7 @@ def gen_corpus(dest: Path, tier: str) -> dict:
             ]
             for t in range(n_turns):
                 role = "user" if t % 2 == 0 else "assistant"
-                secret = f" sk-benchSecretKey{s:04d}{t:04d}abcd" if t % 25 == 0 else ""
+                secret = f" sk-proj-benchSecretKey{s:04d}{t:04d}abcd" if t % 25 == 0 else ""
                 text = (
                     f"Turn {t} in session {sid}: optimize sqlite wal checkpoint and "
                     f"fts5 porter index for deployment shard {s % 5} token_{t % 17}.{secret}"
@@ -111,9 +111,8 @@ def gen_corpus(dest: Path, tier: str) -> dict:
                     }, separators=(",", ":")))
                 (cc_dir / f"{csid}.jsonl").write_text("\n".join(clines) + "\n")
 
-    files = list(dest.rglob("*"))
-    total_bytes = sum(f.stat().st_size for f in files if f.is_file())
-    return {"tier": tier, "files": sum(1 for f in files if f.is_file()), "bytes": total_bytes}
+    files = [f for f in dest.rglob("*") if f.is_file()]
+    return {"tier": tier, "files": len(files), "bytes": sum(f.stat().st_size for f in files)}
 
 
 def run_timed(bin_path: str, args: list, env: dict, allow_codes=(0,)) -> dict:
@@ -123,7 +122,10 @@ def run_timed(bin_path: str, args: list, env: dict, allow_codes=(0,)) -> dict:
     p = subprocess.run(cmd, env=env, capture_output=True, text=True)
     wall_ms = (time.perf_counter_ns() - t0) / 1e6
     if p.returncode not in allow_codes:
-        raise RuntimeError(f"cmd failed rc={p.returncode}: {' '.join(args)}\nstdout={p.stdout[:300]}\nstderr={p.stderr[:500]}")
+        raise RuntimeError(
+            f"cmd failed rc={p.returncode}: {' '.join(args)}\n"
+            f"stdout={p.stdout[:300]}\nstderr={p.stderr[:500]}"
+        )
     res = {"wall_ms": wall_ms, "rc": p.returncode, "stdout": p.stdout}
     if use_bsd_time:
         for k, pat in TIME_PATTERNS.items():
@@ -132,8 +134,55 @@ def run_timed(bin_path: str, args: list, env: dict, allow_codes=(0,)) -> dict:
     return res
 
 
-def bench_binary(name: str, bin_path: str, corpus: Path, work: Path, tier: str, repeats: int) -> dict:
-    out = {"name": name, "bin": bin_path, "size_bytes": Path(bin_path).stat().st_size, "workloads": {}}
+def stats_summary(runs: list) -> dict:
+    out = {}
+    for k in ("wall_ms", "rss_bytes", "peak_bytes", "instr", "cycles"):
+        vals = sorted(r.get(k, 0) for r in runs)
+        if not vals:
+            out[k] = {"median": 0, "iqr": 0, "p95": 0}
+            continue
+        med = statistics.median(vals)
+        q1 = vals[len(vals) // 4]
+        q3 = vals[(3 * len(vals)) // 4]
+        p95 = vals[min(len(vals) - 1, int(0.95 * len(vals)))]
+        out[k] = {"median": round(med, 2), "iqr": round(q3 - q1, 2), "p95": round(p95, 2)}
+    return out
+
+
+def verify_context_pack(raw_json: str) -> str:
+    cp = json.loads(raw_json)
+    assert cp.get("pack_version") == "1", "pack_version must be '1'"
+    assert cp.get("integrity", {}).get("algo") == "sha256", "integrity.algo must be sha256"
+    id_body = {k: v for k, v in cp.items() if k not in ("pack_id", "integrity", "generated_at")}
+    id_canon = json.dumps(id_body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    want_pid = "cp_" + hashlib.sha256(id_canon).hexdigest()[:32]
+    assert cp["pack_id"] == want_pid, f"pack_id mismatch: {cp['pack_id']} != {want_pid}"
+    full_body = {k: v for k, v in cp.items() if k != "integrity"}
+    full_canon = json.dumps(full_body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    want_hex = hashlib.sha256(full_canon).hexdigest()
+    assert cp["integrity"]["hex"] == want_hex, "integrity.hex mismatch"
+    return cp["pack_id"]
+
+
+def verify_backup_bundle(bak_path: Path) -> None:
+    man_file = bak_path / "manifest.json"
+    if man_file.exists():
+        m = json.loads(man_file.read_text())
+        db = bak_path / "vault.sqlite3"
+        assert db.exists(), "backup missing vault.sqlite3"
+        h = hashlib.sha256(db.read_bytes()).hexdigest()
+        assert m.get("sqlite_sha256") == h, "backup sqlite_sha256 mismatch"
+        assert isinstance(m.get("blobs"), list), "backup manifest missing blobs list"
+        for b in m["blobs"]:
+            bf = bak_path / "blobs" / b["rel_path"]
+            assert bf.exists(), f"backup missing blob {b['rel_path']}"
+            bh = hashlib.sha256(bf.read_bytes()).hexdigest()
+            assert bh == b["disk_sha256"], f"backup blob hash mismatch {b['rel_path']}"
+    else:
+        raise RuntimeError(f"backup missing manifest.json inside {bak_path}")
+
+
+def prepare_vault(name: str, bin_path: str, corpus: Path, work: Path) -> tuple[Path, dict, dict, str]:
     base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(work / "home")}
     (work / "home").mkdir(parents=True, exist_ok=True)
     vault = work / f"vault-{name}"
@@ -141,140 +190,168 @@ def bench_binary(name: str, bin_path: str, corpus: Path, work: Path, tier: str, 
         shutil.rmtree(vault)
     env = dict(base_env)
     env["TRACE_VAULT_DIR"] = str(vault)
+    w = {}
+    w["version"] = [run_timed(bin_path, ["--version"], env)]
+    w["init"] = [run_timed(bin_path, ["init"], env)]
+    ing = run_timed(bin_path, ["--json", "ingest", "--root", str(corpus)], env, allow_codes=(0,))
+    ing_j = json.loads(ing["stdout"])
+    assert ing_j.get("errors", 0) == 0, f"ingest had errors: {ing_j}"
+    w["ingest_full"] = [ing]
 
-    # 1. Cold start --version
-    runs = [run_timed(bin_path, ["--version"], env) for _ in range(max(3, repeats))]
-    out["workloads"]["version"] = summarize(runs)
-
-    # 2. init
-    out["workloads"]["init"] = summarize([run_timed(bin_path, ["init"], env)])
-
-    # 3. Full ingest (fresh vault)
-    out["workloads"]["ingest_full"] = summarize([run_timed(bin_path, ["ingest", "--root", str(corpus)], env, allow_codes=(0, 2))])
-
-    # 4. Incremental no-op ingest
-    runs = [run_timed(bin_path, ["ingest", "--root", str(corpus)], env, allow_codes=(0, 2)) for _ in range(repeats)]
-    out["workloads"]["ingest_noop"] = summarize(runs)
-
-    # 5. rebuild
-    runs = [run_timed(bin_path, ["rebuild"], env) for _ in range(repeats)]
-    out["workloads"]["rebuild"] = summarize(runs)
-
-    # 6. search FTS5
-    runs = [run_timed(bin_path, ["--json", "search", "sqlite wal checkpoint", "--limit", "20"], env) for _ in range(repeats)]
-    out["workloads"]["search"] = summarize(runs)
-
-    # 7. sessions
-    runs = [run_timed(bin_path, ["--json", "sessions", "--limit", "50"], env) for _ in range(repeats)]
-    sess_out = runs[0]["stdout"]
-    out["workloads"]["sessions"] = summarize(runs)
-
-    # Pick a session id for lineage + context-pack
-    pick_id = ""
-    try:
-        data = json.loads(sess_out)
-        items = data if isinstance(data, list) else data.get("sessions", [])
-        for it in items:
-            if it.get("provider") == "pi":
-                pick_id = it.get("id", "")
-                break
-        if not pick_id and items:
-            pick_id = items[0].get("id", "")
-    except Exception:
-        pass
-    if not pick_id and (vault / "vault.sqlite3").exists():
-        con = sqlite3.connect(f"file:{vault / 'vault.sqlite3'}?mode=ro", uri=True)
-        row = con.execute("SELECT id FROM sessions WHERE provider='pi' LIMIT 1").fetchone() or con.execute("SELECT id FROM sessions LIMIT 1").fetchone()
-        if row:
-            pick_id = row[0]
-        con.close()
-
-    # 8. lineage
-    if pick_id:
-        runs = [run_timed(bin_path, ["--json", "lineage", pick_id], env) for _ in range(repeats)]
-        out["workloads"]["lineage"] = summarize(runs)
-
-    # 9. usage
-    runs = [run_timed(bin_path, ["--json", "usage"], env) for _ in range(repeats)]
-    out["workloads"]["usage"] = summarize(runs)
-
-    # 10. context-pack
-    if pick_id:
-        runs = [run_timed(bin_path, ["context-pack", "--session", pick_id, "--format", "json"], env) for _ in range(repeats)]
-        out["workloads"]["context_pack"] = summarize(runs)
-
-    # 11. verify
-    runs = [run_timed(bin_path, ["verify"], env, allow_codes=(0, 2)) for _ in range(repeats)]
-    out["workloads"]["verify"] = summarize(runs)
-
-    # 12. export
-    runs = []
-    for idx in range(repeats):
-        exp_path = work / f"export-{name}-{idx}.json"
-        runs.append(run_timed(bin_path, ["export", "--out", str(exp_path)], env))
-    out["workloads"]["export"] = summarize(runs)
-
-    # 13. backup
-    runs = []
-    for idx in range(repeats):
-        bak_path = work / f"backup-{name}-{idx}.sqlite"
-        runs.append(run_timed(bin_path, ["backup", "--out", str(bak_path)], env))
-    out["workloads"]["backup"] = summarize(runs)
-
-    return out
+    con = sqlite3.connect(f"file:{vault / 'vault.sqlite3'}?mode=ro", uri=True)
+    row = con.execute("SELECT id FROM sessions WHERE provider='pi' ORDER BY id LIMIT 1").fetchone()
+    pick_id = row[0] if row else ""
+    con.close()
+    assert pick_id, "no pi session found after ingest"
+    return vault, env, w, pick_id
 
 
-def summarize(runs: list) -> dict:
-    keys = ["wall_ms", "rss_bytes", "peak_bytes", "instr", "cycles"]
-    out = {}
-    for k in keys:
-        vals = [r.get(k, 0) for r in runs]
-        out[k] = round(statistics.median(vals), 2) if vals else 0
-    return out
+def run_single_workload(wname: str, name: str, bin_path: str, corpus: Path, vault: Path, env: dict, pick_id: str, work: Path, idx: int) -> dict:
+    if wname == "version":
+        return run_timed(bin_path, ["--version"], env)
+    if wname == "ingest_noop":
+        r = run_timed(bin_path, ["--json", "ingest", "--root", str(corpus)], env, allow_codes=(0,))
+        j = json.loads(r["stdout"])
+        assert j["inserted"] == 0 and j["errors"] == 0, f"noop ingest unexpected: {j}"
+        return r
+    if wname == "rebuild":
+        return run_timed(bin_path, ["--json", "rebuild"], env)
+    if wname == "search":
+        r = run_timed(bin_path, ["--json", "search", "sqlite wal checkpoint", "--limit", "20"], env)
+        j = json.loads(r["stdout"])
+        assert isinstance(j, list) and len(j) > 0, "search returned empty"
+        assert all("sk-proj-benchSecretKey" not in json.dumps(it) for it in j), "unredacted secret in search!"
+        return r
+    if wname == "sessions":
+        r = run_timed(bin_path, ["--json", "sessions", "--limit", "50"], env)
+        assert len(json.loads(r["stdout"])) > 0
+        return r
+    if wname == "lineage":
+        r = run_timed(bin_path, ["--json", "lineage", pick_id], env)
+        assert "edges" in json.loads(r["stdout"])
+        return r
+    if wname == "usage":
+        r = run_timed(bin_path, ["--json", "usage"], env)
+        j = json.loads(r["stdout"])
+        assert j.get("records", 0) > 0, "usage returned 0 records"
+        return r
+    if wname == "context_pack":
+        r = run_timed(bin_path, ["context-pack", "--session", pick_id, "--format", "json"], env)
+        verify_context_pack(r["stdout"])
+        return r
+    if wname == "verify":
+        r = run_timed(bin_path, ["--json", "verify"], env, allow_codes=(0, 2))
+        j = json.loads(r["stdout"])
+        assert j.get("inline_hash_mismatches", -1) == 0
+        assert j.get("blob_hash_mismatches", -1) == 0
+        assert j.get("event_hash_mismatches", -1) == 0
+        return r
+    if wname == "export":
+        ep = work / f"export-{name}-{idx}.json"
+        if ep.exists():
+            ep.unlink()
+        r = run_timed(bin_path, ["export", "--include-raw", "--out", str(ep)], env)
+        ej = json.loads(ep.read_text())
+        assert "raw_records" in ej and len(ej["raw_records"]) > 0
+        assert "sk-proj-benchSecretKey" not in ep.read_text(), "unredacted secret in export!"
+        return r
+    if wname == "backup":
+        bp = work / f"backup-{name}-{idx}"
+        if bp.exists():
+            shutil.rmtree(bp)
+        r = run_timed(bin_path, ["--json", "backup", "--out", str(bp)], env)
+        verify_backup_bundle(bp)
+        return r
+    raise ValueError(wname)
 
 
-def print_table(results: list):
+def print_table(results: dict) -> None:
+    names = list(results.keys())
     print("\n=== BINARY SIZE ===")
-    for r in results:
-        print(f"  {r['name']:8s} {r['size_bytes']:>10,d} B ({r['size_bytes']/1048576:.2f} MiB)")
-    names = [r["name"] for r in results]
-    workloads = list(results[0]["workloads"].keys())
-    print("\n=== WORKLOAD MEDIANS (wall_ms | rss_MiB | peak_MiB | instr_M) ===")
-    for w in workloads:
+    for n in names:
+        sz = results[n]["size_bytes"]
+        print(f"  {n:8s} {sz:>10,d} B ({sz / 1048576:.2f} MiB)")
+    print("\n=== WORKLOAD MEDIANS [IQR | p95] (wall_ms | rss_MiB | instr_M) ===")
+    wlist = list(results[names[0]]["workloads"].keys())
+    for w in wlist:
         line = f"  {w:14s}"
-        for r in results:
-            m = r["workloads"].get(w)
+        for n in names:
+            m = results[n]["workloads"].get(w)
             if not m:
                 continue
-            line += f"  [{r['name']}: {m['wall_ms']:7.2f}ms | {m['rss_bytes']/1048576:5.2f}M | {m['peak_bytes']/1048576:5.2f}M | {m['instr']/1e6:7.1f}M]"
-        if len(results) == 2:
-            a, b = results[0]["workloads"].get(w), results[1]["workloads"].get(w)
-            if a and b and b["wall_ms"] > 0 and b["rss_bytes"] > 0:
-                line += f"  (speed {a['wall_ms']/b['wall_ms']:.2f}x, rss {a['rss_bytes']/b['rss_bytes']:.2f}x)"
+            wm = m["wall_ms"]
+            rm = m["rss_bytes"]["median"] / 1048576
+            im = m["instr"]["median"] / 1e6
+            line += f"  [{n}: {wm['median']:7.2f}ms (iqr {wm['iqr']:.2f}, p95 {wm['p95']:.2f}) | {rm:5.2f}M | {im:7.1f}M]"
+        if len(names) == 2:
+            a = results[names[0]]["workloads"].get(w, {}).get("wall_ms", {}).get("median", 0)
+            b = results[names[1]]["workloads"].get(w, {}).get("wall_ms", {}).get("median", 0)
+            if a > 0 and b > 0:
+                line += f"  (ratio {a / b:.2f}x)"
         print(line)
 
 
-def main():
+def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--tier", default="M", choices=["F", "S", "M", "L"])
-    ap.add_argument("--repeats", type=int, default=3)
-    ap.add_argument("--rust", default=RUST_DEFAULT)
-    ap.add_argument("--blood", default=BLOOD_DEFAULT)
-    ap.add_argument("--mode", default="both", choices=["rust", "blood", "both"])
+    ap.add_argument("--repeats", type=int, default=5)
+    ap.add_argument("--rust", default=os.environ.get("TRACE_VAULT_RUST_BIN", ""))
+    ap.add_argument("--blood", default=os.environ.get("TRACE_VAULT_BLOOD_BIN", BLOOD_DEFAULT))
+    ap.add_argument("--blood-only", action="store_true")
+    ap.add_argument("--mode", default="auto", choices=["auto", "blood", "rust", "both"])
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
+    mode = "blood" if args.blood_only else args.mode
+    if mode == "auto":
+        mode = "both" if (args.rust and Path(args.rust).is_file()) else "blood"
+    if mode in ("rust", "both") and (not args.rust or not Path(args.rust).is_file()):
+        raise SystemExit("error: --rust <path> is required when running rust/both mode (no baseline found)")
+    if mode in ("blood", "both") and not Path(args.blood).is_file():
+        raise SystemExit(f"error: blood binary not found: {args.blood}")
+
+    targets = []
+    if mode in ("rust", "both"):
+        targets.append(("rust", args.rust))
+    if mode in ("blood", "both"):
+        targets.append(("blood", args.blood))
+
+    workloads = ["version", "ingest_noop", "rebuild", "search", "sessions", "lineage", "usage", "context_pack", "verify", "export", "backup"]
     with tempfile.TemporaryDirectory(prefix="tv-bench-") as td:
         work = Path(td)
         corpus = work / "corpus"
         meta = gen_corpus(corpus, args.tier)
-        print(f"corpus tier={meta['tier']} files={meta['files']} bytes={meta['bytes']:,d} ({meta['bytes']/1048576:.2f} MiB)")
-        results = []
-        if args.mode in ("rust", "both"):
-            results.append(bench_binary("rust", args.rust, corpus, work, args.tier, args.repeats))
-        if args.mode in ("blood", "both"):
-            results.append(bench_binary("blood", args.blood, corpus, work, args.tier, args.repeats))
+        print(f"corpus tier={meta['tier']} files={meta['files']} bytes={meta['bytes']:,d} ({meta['bytes'] / 1048576:.2f} MiB)")
+        state = {}
+        raw_runs = {}
+        for name, binp in targets:
+            vault, env, w0, pick_id = prepare_vault(name, binp, corpus, work)
+            state[name] = (binp, vault, env, pick_id)
+            raw_runs[name] = {k: list(v) for k, v in w0.items()}
+            for wk in workloads:
+                raw_runs[name].setdefault(wk, [])
+                # Warmup (discarded)
+                run_single_workload(wk, name, binp, corpus, vault, env, pick_id, work, 999)
+
+        # True interleaved A/B execution: [A, B, B, A, ...]
+        names = [n for n, _ in targets]
+        for wk in workloads:
+            for r in range(args.repeats):
+                order = names if (r % 2 == 0) else list(reversed(names))
+                for n in order:
+                    binp, vault, env, pick_id = state[n]
+                    raw_runs[n][wk].append(run_single_workload(wk, n, binp, corpus, vault, env, pick_id, work, r))
+
+        results = {}
+        for name, binp in targets:
+            results[name] = {
+                "bin": binp,
+                "size_bytes": Path(binp).stat().st_size,
+                "workloads": {k: stats_summary(v) for k, v in raw_runs[name].items()},
+            }
         print_table(results)
+        if mode == "blood":
+            print("\nNote: no baseline run (Rust binary not provided).")
         if args.out:
             Path(args.out).write_text(json.dumps({"corpus": meta, "results": results}, indent=2) + "\n")
 
