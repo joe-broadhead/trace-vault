@@ -6,17 +6,17 @@ fn run_cli(args: str) -> i32 needs { tv.native.TvSys } {
 }
 
 fn fixtures_dir() -> str needs { std.sys.Env, std.sys.Fs } {
-    let env_dir = try { std.sys.Env.var("TRACE_VAULT_FIXTURES_DIR")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    let env_dir = std.sys.Env.var("TRACE_VAULT_FIXTURES_DIR") ?? ""
     if env_dir.len() > 0 && (try { std.sys.Fs.exists(env_dir.clone())? } catch { std.sys.IoError { .. } => false }) {
         return env_dir
     }
     if try { std.sys.Fs.exists("fixtures/providers")? } catch { std.sys.IoError { .. } => false } {
         return "fixtures/providers"
     }
-    let home = try { std.sys.Env.var("HOME")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    let home = std.sys.Env.var("HOME") ?? ""
     let cand = home.clone()
     cand.push("/trace-vault-blood/fixtures/providers")
-    if cand.len() > 0 && (try { std.sys.Fs.exists(cand.clone())? } catch { std.sys.IoError { .. } => false }) {
+    if home.len() > 0 && (try { std.sys.Fs.exists(cand.clone())? } catch { std.sys.IoError { .. } => false }) {
         return cand
     }
     "fixtures/providers"
