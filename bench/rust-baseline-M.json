@@ -1,0 +1,107 @@
+{
+  "corpus": {
+    "tier": "M",
+    "files": 92,
+    "bytes": 2892387
+  },
+  "results": [
+    {
+      "name": "rust",
+      "bin": "/Users/joe.broadhead/.local/bin/trace-vault",
+      "size_bytes": 5708704,
+      "workloads": {
+        "version": {
+          "wall_ms": 16.07,
+          "rss_bytes": 7258112,
+          "peak_bytes": 2228560,
+          "instr": 34865782,
+          "cycles": 11658580
+        },
+        "init": {
+          "wall_ms": 18.28,
+          "rss_bytes": 10207232,
+          "peak_bytes": 3424616,
+          "instr": 78527964,
+          "cycles": 24166832
+        },
+        "ingest_full": {
+          "wall_ms": 1228.96,
+          "rss_bytes": 21741568,
+          "peak_bytes": 13533544,
+          "instr": 19974434283,
+          "cycles": 4376898537
+        },
+        "ingest_noop": {
+          "wall_ms": 550.1,
+          "rss_bytes": 21446656,
+          "peak_bytes": 13271400,
+          "instr": 9700739278,
+          "cycles": 2068059506
+        },
+        "rebuild": {
+          "wall_ms": 573.31,
+          "rss_bytes": 20578304,
+          "peak_bytes": 12927336,
+          "instr": 9412084266,
+          "cycles": 1984941203
+        },
+        "search": {
+          "wall_ms": 30.88,
+          "rss_bytes": 11976704,
+          "peak_bytes": 5161320,
+          "instr": 151018678,
+          "cycles": 48905847
+        },
+        "sessions": {
+          "wall_ms": 29.51,
+          "rss_bytes": 11894784,
+          "peak_bytes": 5226856,
+          "instr": 156742212,
+          "cycles": 50398137
+        },
+        "lineage": {
+          "wall_ms": 23.94,
+          "rss_bytes": 12091392,
+          "peak_bytes": 5423464,
+          "instr": 150850337,
+          "cycles": 48513828
+        },
+        "usage": {
+          "wall_ms": 30.9,
+          "rss_bytes": 12615680,
+          "peak_bytes": 5898600,
+          "instr": 239275066,
+          "cycles": 66006018
+        },
+        "context_pack": {
+          "wall_ms": 25.19,
+          "rss_bytes": 14745600,
+          "peak_bytes": 7356776,
+          "instr": 189100291,
+          "cycles": 57220145
+        },
+        "verify": {
+          "wall_ms": 218.6,
+          "rss_bytes": 68534272,
+          "peak_bytes": 9863600,
+          "instr": 3455126013,
+          "cycles": 779216180
+        },
+        "export": {
+          "wall_ms": 50.47,
+          "rss_bytes": 31539200,
+          "peak_bytes": 24756656,
+          "instr": 487780914,
+          "cycles": 118517492
+        },
+        "backup": {
+          "wall_ms": 297.83,
+          "rss_bytes": 65585152,
+          "peak_bytes": 58900888,
+          "instr": 1230385081,
+          "cycles": 378844860
+        }
+      }
+    }
+  ]
+}

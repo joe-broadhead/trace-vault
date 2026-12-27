@@ -1,0 +1,104 @@
+namespace tv.tests
+
+fn run_cli(args: str) -> i32 needs { tv.native.TvSys } {
+    let bytes: [u8] = args
+    tv.native.TvSys.cli_main(bytes)
+}
+
+test "version, adapters, and conformance pass" {
+    provide { tv.native.TvSys, std.sys.Host } {
+        assert run_cli("--version") == 0
+        assert run_cli("--json\nadapters") == 0
+        let fx = if std.sys.Fs.exists("fixtures/providers") ?? false {
+            "fixtures/providers"
+        } else {
+            "/Users/joe.broadhead/trace-vault-blood/fixtures/providers"
+        }
+        let cmd = "conformance\n"
+        cmd.push(fx)
+        assert run_cli(cmd) == 0
+    }
+}
+
+test "full vault lifecycle over all provider fixtures" {
+    provide { tv.native.TvSys, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tv-blood-e2e")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let vault = dir.path(); vault.push("/vault")
+        let fx = "/Users/joe.broadhead/trace-vault-blood/fixtures/providers"
+
+        let c_init = "--vault\n"; c_init.push(vault); c_init.push("\ninit")
+        assert run_cli(c_init) == 0
+
+        let c_disc = "--vault\n"; c_disc.push(vault); c_disc.push("\n--json\ndiscover\n--root\n"); c_disc.push(fx)
+        assert run_cli(c_disc) == 0
+
+        let c_ing = "--vault\n"; c_ing.push(vault); c_ing.push("\n--json\ningest\n--root\n"); c_ing.push(fx)
+        assert run_cli(c_ing) == 0
+
+        let c_noop = "--vault\n"; c_noop.push(vault); c_noop.push("\n--json\ningest\n--root\n"); c_noop.push(fx)
+        assert run_cli(c_noop) == 0
+
+        let c_reb = "--vault\n"; c_reb.push(vault); c_reb.push("\n--json\nrebuild")
+        assert run_cli(c_reb) == 0
+
+        let c_stat = "--vault\n"; c_stat.push(vault); c_stat.push("\n--json\nstatus")
+        assert run_cli(c_stat) == 0
+
+        let c_ver = "--vault\n"; c_ver.push(vault); c_ver.push("\n--json\nverify")
+        let vrc = run_cli(c_ver)
+        assert vrc == 0 || vrc == 2
+
+        let c_srch = "--vault\n"; c_srch.push(vault); c_srch.push("\n--json\nsearch\nfixture")
+        assert run_cli(c_srch) == 0
+
+        let c_sess = "--vault\n"; c_sess.push(vault); c_sess.push("\n--json\nsessions")
+        assert run_cli(c_sess) == 0
+
+        let c_use = "--vault\n"; c_use.push(vault); c_use.push("\n--json\nusage")
+        assert run_cli(c_use) == 0
+
+        let c_miss = "--vault\n"; c_miss.push(vault); c_miss.push("\ncontext-pack\n--session\nno-such-session")
+        assert run_cli(c_miss) == 5
+
+        let exp = dir.path(); exp.push("/export.json")
+        let c_exp = "--vault\n"; c_exp.push(vault); c_exp.push("\nexport\n--out\n"); c_exp.push(exp); c_exp.push("\n--include-raw")
+        assert run_cli(c_exp) == 0
+        assert std.sys.Fs.exists(exp)?
+
+        let bak = dir.path(); bak.push("/backup.sqlite")
+        let c_bak = "--vault\n"; c_bak.push(vault); c_bak.push("\nbackup\n--out\n"); c_bak.push(bak)
+        assert run_cli(c_bak) == 0
+        assert std.sys.Fs.exists(bak)?
+
+        let res = dir.path(); res.push("/restored")
+        let c_res = "restore\n--from\n"; c_res.push(bak); c_res.push("\n--to\n"); c_res.push(res)
+        assert run_cli(c_res) == 0
+        let rdb = res.clone(); rdb.push("/vault.sqlite3")
+        assert std.sys.Fs.exists(rdb)?
+
+        let sb = dir.path(); sb.push("/support.json")
+        let c_sb = "--vault\n"; c_sb.push(vault); c_sb.push("\nsupport-bundle\n--out\n"); c_sb.push(sb)
+        assert run_cli(c_sb) == 0
+
+        let c_enr = "--vault\n"; c_enr.push(vault); c_enr.push("\nenroll\n--dry-run\n--provider\nclaude")
+        assert run_cli(c_enr) == 0
+
+        let c_cfg = "--vault\n"; c_cfg.push(vault); c_cfg.push("\nconfig\n--set\nretention_days\n--value\n30")
+        assert run_cli(c_cfg) == 0
+
+        let c_gc = "--vault\n"; c_gc.push(vault); c_gc.push("\ngc\n--dry-run")
+        assert run_cli(c_gc) == 0
+
+        let c_ret = "--vault\n"; c_ret.push(vault); c_ret.push("\nretention\n--dry-run")
+        assert run_cli(c_ret) == 0
+
+        let c_unk = "--vault\n"; c_unk.push(vault); c_unk.push("\nbogus-cmd")
+        assert run_cli(c_unk) == 2
+
+        let c_enc = "--vault\n"; c_enc.push(vault); c_enc.push("\nencrypt-key")
+        assert run_cli(c_enc) == 0
+        let kf = vault.clone(); kf.push("/keys/master.key")
+        assert std.sys.Fs.exists(kf)?
+    }
+}

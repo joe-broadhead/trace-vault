@@ -1,0 +1,5 @@
+namespace tv.native
+
+extern service TvSys {
+    fn cli_main(argv_nl: [u8]) -> i32 = "tv_cli_main"
+}
