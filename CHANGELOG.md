@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Rebuilt `trace-vault` in pure Blood `0.0.25` (`workspace.blood`, `tv/`)** with no `deps` field in `tv/package.blood` (zero third-party Blood package dependencies) and a strictly `< 1,000`-line thin C shim under `tv/c/` (`tv_abi.h`, `tv_sqlite.c`, `tv_crypto.c`, `tv_zstd.c`, `tv_posix.c`) wrapping only `libsqlite3` (+ FTS5), OpenSSL `libcrypto`, `libzstd`, and POSIX syscalls.
+- **Strict binary seal & CI gates (`.github/workflows/ci.yml`, `Makefile`):** `blood (ubuntu-latest)` and `blood (macos-latest)` verify pinned Blood `0.0.25` installer SHA-256, `< 1,000` C shim LOC, strict `clang -Werror`, `blood check --all-errors`, native tests (`tv/tests.blood`, `TV-01`..`TV-25`), `ASan + UBSan`, `--release --opt z --lto full --strip-blame` build (`./tv/trace-vault`), zero `.Net` capability and zero network symbols (`make seal`), adapter conformance, and CLI smoke tests. `docs & hygiene` runs `scripts/check_action_pins.sh`, `scripts/version_check.sh`, and `mkdocs build --strict`.
+- **Full `TV02` (`aes-256-gcm-v2`) encryption at rest** using OpenSSL `EVP` (`EVP_aes_256_gcm`, `HKDF-SHA256`, `RAND_bytes`, `OPENSSL_cleanse`, `CRYPTO_memcmp`) with mandatory AAD binding (`TV02|<vault_id>|<obj_id>|<content_hash_hex>|aes-256-gcm-v2`), `encryption_scope = "full"` (`raw_records.native_json = NULL`, encrypted event blobs, empty FTS/summary tables unless `rebuild --allow-plaintext-fts`), raw-32-byte-safe key loading, and `encrypt-key --migrate` for migrating existing unencrypted vaults.
+- **Hardened CLI & durability:** `banner`, strict typed flag parsing (rejecting unknown and wrong-subcommand flags with exit `2`), `enroll` with `--provider-interval` throttling (`enrollment-attempts.json`) and optional `launchd`/`systemd` service generation, atomic single-transaction `rebuild`, 10-invariant `verify`, transitive handoff-cascade + dual-provenance `delete` (outbox unlinks via `openat`+`unlinkat`, FTS5 `optimize`, `VACUUM`, `wal_checkpoint(TRUNCATE)`), manifest-verified bundle `backup`/`restore`, relative `blobs/<hh>/<sha256>` paths, linear-time multi-stage secret redaction (`tv/redact.blood`), bounded `TV_MAX_RECORD_BYTES` `pread` reader with mid-file rewrite detection, and `file:...?mode=ro` snapshots with `SQLITE_DBCONFIG_DEFENSIVE=1` and `trusted_schema=OFF`.
+- **Parity-gated benchmark harness** (`bench/compare.py`) supporting `--blood-only` and `--rust <bin>` comparisons.
+
+### Changed
+- Consolidated release docs around `docs/release/STATUS.md`, `docs/release/RC_GATE.md`, `docs/release/PLATFORM_MATRIX.md`, `docs/release/SOAK.md`, `docs/release/BRANCH_PROTECTION.md`, and `docs/release/V1_SOLE_ARCHIVE_DECISION.md`.
+- Updated `SECURITY.md`, `THIRD_PARTY_NOTICES.md`, `CONTRIBUTING.md`, `AGENTS.md`, `RELEASE_NOTES.md`, `.github/PULL_REQUEST_TEMPLATE.md`, and `docs/` for the Blood `0.0.25` toolchain and `./tv/trace-vault` CLI.
+- All 13 adapters (`claude-code`, `codex`, `dsh`, `goose`, `grok`, `hermes`, `openclaw`, `opencode`, `pi`, `pi-durable`, `prime`, `reference`, `reference-sqlite`, plus aliases `claude` → `claude-code` and `opencode2` → `opencode`) live in `tv/adapters.blood`.
+
+### Removed
+- Removed obsolete Rust `1.0.0` release/audit evidence files and stale `bench/compare-{L,M}.json` snapshots from `master`. The complete historical Rust `1.0.0` codebase, Cargo dependency tree, and release evidence are preserved on branch `rust-archive` (tag `rust-archive-9431342`).
+
+## Historical Rust Releases (archived on `rust-archive`, tag `rust-archive-9431342`)
+
+The entries below document the archived Rust `1.0.0` and pre-1.0 releases preserved on branch `rust-archive` (tag `rust-archive-9431342`).
+
+### Pre-cutover Rust `[Unreleased]` highlights (archived)
+
 ### Fixed
 - `enroll --commit` writes `enrollment.json` with `bootstrap: in_progress` before the first pass and installs the supervisor first, so a killed pass can resume through `sync --enrolled`. `bootstrap` becomes `complete` only after a pass exits 0. A file that omits the field is complete. A second commit of the same roots continues from the cursors.
 - An unchanged SQLite source is not snapshotted again after a clean pass stored `#sq:1` and the file fingerprint, including the `-wal` sidecar, still matches. A cursor that is not settled, a WAL change, and `--force-rescan` still snapshot. The skip does not open the live database.
@@ -62,7 +83,7 @@ All notable changes to this project are documented in this file.
   always fresh in one call. A `pi` origin ingests `~/.pi` when that directory
   exists, plus roots this vault already tracks. It does not discover an
   unrelated home.
-- `Vault::known_roots()` and `tv_ingest::provider_roots`.
+- `known_roots` and provider-root discovery (now in `tv/ingest.blood`).
 - `trace-vault watch`: a foreground polling loop that incrementally re-ingests
   the roots the vault tracks (default every 5s; `--once` for a single pass). It
   is not a daemon — Ctrl-C stops it — consistent with the on-demand design.
@@ -111,7 +132,7 @@ All notable changes to this project are documented in this file.
   tool pairing. OpenClaw does not claim tool pairing. Hermes still records
   `parent_session_id` as the session parent, and OpenClaw still emits
   `subagent_runs`.
-- `release-candidate.yml` triggers on `v*` (it still matched only the retired
+- The archived Rust release-candidate workflow triggered on `v*` (it still matched only the retired
   `v0.1.0` line, so no current tag could fire it).
 - `verify`'s `sqlite_hwm` "no raw rowids retained" diagnostic was unreachable
   (shadowed by the preceding `mx < h` branch); it now reports the specific note.
@@ -147,9 +168,9 @@ All notable changes to this project are documented in this file.
 ### Removed
 - Dead code found by the second dead-material audit: `DomainError::Compatibility`,
   `JsonlError::InvalidUtf8`, `HWM_FULL_SAMPLE_MAX`, `ContextPack::estimate_tokens`,
-  `Vault`'s unused `OpenOptions`, the `tv-adapters` duplicate `str_field`, a no-op
+  `Vault`'s unused `OpenOptions`, the archived adapters duplicate `str_field`, a no-op
   `let _ = &mut env;` binding, and the no-op `--force-dev-insecure` flag. The
-  `uuid` `serde` feature is dropped too (no serialized type contains a `Uuid`).
+  unused `uuid` serialization feature was dropped too (no serialized type contains a `Uuid`).
 - **StarTrace provider support** (adapter, discovery rules, conformance suite, fixtures,
   and the StarTrace-specific per-session sequence/meta checks in `verify`). Current
   provider set is Pi, Claude Code, Grok, OpenCode, Codex, Hermes, OpenClaw,
@@ -164,7 +185,7 @@ All notable changes to this project are documented in this file.
   made by a stronger test were removed. `crash_boundary_batch_idempotent` stays
   because the v1 claim matrix names it.
 
-## [1.0.0] — 2026-08-02
+## [1.0.0] — 2026-08-02 (historical Rust, tag `rust-archive-9431342`)
 
 ### Added
 - Public **v1.0.0** ship track (Linear S0–S3): claim freeze, GA vs experimental provider matrix, sole-archive refusal
@@ -196,7 +217,7 @@ All notable changes to this project are documented in this file.
 - Process-kill harness (`scripts/fault-kill-harness.sh`) and inject-fault env gates
 - Atomic restore staging with verify-before-adopt
 - Dual-build compare + fixture accounting scripts
-- CI Actions pinned by full commit SHA; dual-build + kill harness jobs
+- CI Actions pinned by full commit SHA; reproducible build comparison + kill harness jobs (historical Rust CI, `rust-archive-9431342`)
 
 ## [0.1.0-alpha.2] — 2026-07-30
 

@@ -20,3 +20,5 @@
 
 ## License
 Contributions are dual-licensed Apache-2.0 OR MIT.
+
+Historical Rust `1.0.0` source is preserved on branch `rust-archive` (tag `rust-archive-9431342`).

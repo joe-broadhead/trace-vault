@@ -1,8 +1,8 @@
 # VISION.md — trace-vault
 
-**Binding product vision** · Owner: Joseph Broadhead  
+**Binding product vision** · Owner: repository maintainer  
 **Canonical issue:** [joe-broadhead/trace-vault#1](https://github.com/joe-broadhead/trace-vault/issues/1)  
-**Visibility:** repository remains **private** until Joseph manually publishes  
+**Visibility:** repository remains **private** until the repository maintainer manually publishes  
 **Glossary:** [`docs/GLOSSARY.md`](GLOSSARY.md) · **Claims:** [`docs/architecture/CLAIM_MATRIX.md`](architecture/CLAIM_MATRIX.md)
 
 This file is kept in lockstep with issue #1. Prefer editing both together; the issue is the durable discussion surface, this file is the in-repo contract for agents and contributors.
@@ -219,7 +219,7 @@ Concepts such as “company”, “project”, “ticket”, or “customer” a
 5. **Copied history is not double-counted as unique executions.**  
 6. **Privacy by default** — private FS modes; redacted search; no telemetry; support bundles exclude raw.  
 7. **Fail closed** — encryption without key, path escape, verify hard failures, restore adopt gates.  
-8. **Publication is human-only** — no automation may make the repo public or publish packages without Joseph.  
+8. **Publication is human-only** — no automation may make the repo public or publish packages without repository maintainer approval.  
 9. **Claims require evidence** — RC language tracks the claim matrix; alpha does not pretend to be sole archive until gates say so.
 
 ---

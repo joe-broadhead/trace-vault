@@ -12,10 +12,10 @@
 
 ## Checklist
 
-- [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings`
-- [ ] `cargo test --workspace --locked`
-- [ ] `cargo deny check`
+- [ ] `make check` (C shim LOC `< 1,000`, strict `clang -Werror`, `blood check --all-errors`)
+- [ ] `make test` (`TRACE_VAULT_FIXTURES_DIR=$PWD/fixtures/providers blood test --timeout 180 --all-errors`)
+- [ ] `make sanitize` (`blood test --dev --asan` and `blood test --dev --ubsan`)
+- [ ] `make seal && make conformance && make smoke` (release `--strip-blame` build, zero network symbols)
 - [ ] `./scripts/version_check.sh`
 - [ ] `./scripts/check_action_pins.sh`
 - [ ] `mkdocs build --strict` if docs, `README.md`, or `mkdocs.yml` changed
@@ -26,7 +26,8 @@
 - [ ] Native provider stores are still only ever read (never written)
 - [ ] No observed record becomes silently invisible (quarantine/partial is explicit)
 - [ ] Derived layers remain rebuildable byte-for-byte from raw/canonical
-- [ ] No new network calls, telemetry, or hidden environment variables
+- [ ] Zero `.Net` capability and zero network symbols (`make seal`), no telemetry, no hidden environment variables
+- [ ] `tv/c/` thin C shim remains strictly `< 1,000` lines (`.c` + `.h`) with zero hand-rolled cryptography
 
 ## Testing
 

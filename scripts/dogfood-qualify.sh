@@ -8,6 +8,7 @@ OUT="${1:-$ROOT/dist/dogfood-report.json}"
 source "$ROOT/scripts/lib/common.sh"
 ensure_bin
 WORKDIR=$(mktemp -d /tmp/tv-dogfood.XXXXXX)
+trap 'rm -rf "$WORKDIR"' EXIT
 V1="$WORKDIR/v1"
 V2="$WORKDIR/v2"
 BAK="$WORKDIR/bak"
@@ -20,6 +21,9 @@ echo "==> dogfood in $WORKDIR"
 "$BIN" --vault "$V1" search "hi" --limit 5 >/dev/null || true
 "$BIN" --vault "$V1" rebuild
 FROM=$(backup_path "$V1" "$BAK")
+test -f "$FROM/manifest.json"
+test -f "$FROM/vault.sqlite3"
+test -d "$FROM/blobs"
 "$BIN" --vault "$V1" ingest --root fixtures/providers
 "$BIN" --vault "$V1" verify
 "$BIN" --vault "$V1" restore --from "$FROM" --to "$V2"

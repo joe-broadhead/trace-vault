@@ -7,6 +7,7 @@ cd "$ROOT"
 
 REPORT="${FAULT_REPORT:-$ROOT/dist/fault-kill-report.json}"
 WORKDIR=$(mktemp -d /tmp/tv-fault-kill.XXXXXX)
+trap 'rm -rf "$WORKDIR"' EXIT
 VAULT="$WORKDIR/vault"
 LOG="$WORKDIR/child.log"
 mkdir -p "$(dirname "$REPORT")"
@@ -27,7 +28,7 @@ echo "==> fault-kill harness vault=$VAULT"
 ) &
 CHILD=$!
 sleep 0.5
-# Kill process group so nested cargo/children die too
+# Kill process group so nested children die too
 kill -9 "$CHILD" 2>/dev/null || true
 # Also kill any leftover bin holding the vault
 pkill -9 -f "$VAULT" 2>/dev/null || true
@@ -40,14 +41,14 @@ fi
 
 # Reopen after kill: must not panic; verify structural integrity.
 set +e
-STATUS_JSON=$("$BIN" --json --vault "$VAULT" status 2>/tmp/tv-fault-status.err)
+STATUS_JSON=$("$BIN" --json --vault "$VAULT" status 2>"$WORKDIR/status.err")
 STATUS_EC=$?
-VERIFY_OUT=$("$BIN" --json --vault "$VAULT" verify 2>/tmp/tv-fault-verify.err)
+VERIFY_OUT=$("$BIN" --json --vault "$VAULT" verify 2>"$WORKDIR/verify.err")
 VERIFY_EC=$?
 # Re-ingest must be safe (replay from committed cursor)
-"$BIN" --vault "$VAULT" ingest --root fixtures/providers >/dev/null 2>/tmp/tv-fault-ingest.err
+"$BIN" --vault "$VAULT" ingest --root fixtures/providers >/dev/null 2>"$WORKDIR/ingest.err"
 REINGEST_EC=$?
-VERIFY2_OUT=$("$BIN" --json --vault "$VAULT" verify 2>/tmp/tv-fault-verify2.err)
+VERIFY2_OUT=$("$BIN" --json --vault "$VAULT" verify 2>"$WORKDIR/verify2.err")
 VERIFY2_EC=$?
 set -e
 
@@ -87,4 +88,3 @@ json.dump(out, open(report,"w"), indent=2)
 print(json.dumps(out, indent=2))
 sys.exit(0 if ok else 1)
 PY
-rm -rf "$WORKDIR"

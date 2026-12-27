@@ -1,93 +1,85 @@
+---
+hide:
+  - navigation
+  - toc
+---
+
 # trace-vault
 
-**The local evidence plane for agent work.**
+<p class="subtitle">
+Private, read-only evidence vault for coding-agent traces — rebuilt in <strong>Blood 0.0.25</strong> over an audited thin C shim (&lt; 1,000 LOC).
+</p>
 
-Point `trace-vault` at your agent home directories and get a private, read-only
-SQLite vault for agent work traces.
+Point `trace-vault` at your agent home directories to get a private, content-addressed SQLite vault with exact provenance, linear-time secret redaction, optional `TV02` AES-256-GCM encryption, FTS5 search, 10-invariant verification, and cross-harness Context Packs.
+
+<div class="grid cards" markdown>
+
+-   :material-clock-fast:{ .lg .middle } __30-Second Quickstart__
+
+    ---
+
+    Build in Blood `0.0.25`, initialize an owner-only vault, ingest local sessions, and verify every invariant.
+
+    [:octicons-arrow-right-24: Quickstart](user/QUICKSTART.md)
+
+-   :material-shield-lock:{ .lg .middle } __Zero Network · TV02 Encryption__
+
+    ---
+
+    No `.Net` capability and zero network symbols (CI-sealed). Optional `TV02` HKDF-SHA256 + AES-256-GCM encrypts payloads and leaves FTS empty by default (operational metadata remains plaintext in SQLite).
+
+    [:octicons-arrow-right-24: Security](security/SECURITY.md)
+
+-   :material-database-search:{ .lg .middle } __13 Agent Providers__
+
+    ---
+
+    Read-only adapters for Pi, Claude Code, Codex, OpenCode (v1+v2), Grok, Hermes, OpenClaw, Goose, Prime, Pi Durable, and dsh.
+
+    [:octicons-arrow-right-24: Support Matrix](providers/SUPPORT_MATRIX.md)
+
+-   :material-swap-horizontal:{ .lg .middle } __Context Packs (`v1`)__
+
+    ---
+
+    Emit integrity-hashed, redacted `context-pack.v1` handoffs for continuing work across harnesses with `harness-relay`.
+
+    [:octicons-arrow-right-24: Context Packs](user/CONTEXT_PACK.md)
+
+-   :material-check-decagram:{ .lg .middle } __10-Invariant Verify__
+
+    ---
+
+    SQLite integrity, FK checks, inline/event/blob SHA-256, encryption boundary, FTS5 parity, tombstone leaks, handoff cycles, and JSONL continuity.
+
+    [:octicons-arrow-right-24: Testing](architecture/TESTING.md)
+
+-   :material-backup-restore:{ .lg .middle } __Manifest Backup & Restore__
+
+    ---
+
+    Consistent online SQLite snapshot + relative `blobs/` + SHA-256 manifest, verified before atomic adopt on restore.
+
+    [:octicons-arrow-right-24: Disaster Recovery](runbooks/DISASTER_RECOVERY.md)
+
+</div>
 
 !!! warning "Not a sole archive"
-    trace-vault is **not** a system of record and makes **no network, telemetry,
-    or cloud** calls. Provider depth varies; verification is strong but is not a
-    complete zero-drop certificate on multi-GB vaults. See the
-    [claim matrix](architecture/CLAIM_MATRIX.md).
-
-The full product boundary (what `trace-vault` is and is not) is the durable
-contract in [VISION.md](VISION.md).
+    `trace-vault` is **read-only toward native agent stores** and makes **no network, telemetry, or cloud calls**. Keep native provider stores as your primary archive. See [Vision](VISION.md) and [Claim Matrix](architecture/CLAIM_MATRIX.md).
 
 ## 30-second path
 
 ```bash
-git clone https://github.com/joe-broadhead/trace-vault
-cd trace-vault
-cargo build --locked --release
+# Prerequisites: Blood 0.0.25, clang, libsqlite3, OpenSSL libcrypto, libzstd
+git clone https://github.com/joe-broadhead/trace-vault.git && cd trace-vault
+make ci                       # C LOC gate + -Werror + check + native/ASan/UBSan + build + seal + conformance + smoke
 
-export TRACE_VAULT_DIR=~/.trace-vault        # optional
-trace-vault init
-trace-vault ingest --root ~/.claude --root ~/.codex --root ~/.pi
-trace-vault status
-trace-vault search "migration"
-trace-vault verify
+export TRACE_VAULT_DIR=~/.trace-vault
+./tv/trace-vault init
+./tv/trace-vault ingest --root ~/.claude --root ~/.codex --root ~/.pi
+./tv/trace-vault status
+./tv/trace-vault search "migration"
+./tv/trace-vault verify
 ```
 
-Requires **Rust 1.85+** (see `rust-toolchain.toml`). The default vault is
-`~/.trace-vault` (mode `0700`, DB `0600` on Unix).
-
-## Providers
-
-| Provider | Storage | Class |
-|----------|---------|-------|
-| Pi | JSONL | **GA** |
-| Claude Code | JSONL | **GA** |
-| Grok | events JSONL | **GA** (usage ticks provisional) |
-| OpenCode | SQLite | **GA** |
-| Codex | rollout JSONL | **Supported** (shallow session model) |
-| Hermes | SQLite | **Supported** (messages and sessions only) |
-| OpenClaw | SQLite + JSONL | **Supported** (no live store on 2026-10-20) |
-| Goose | SQLite | **Supported** |
-| Prime | JSONL | **Supported** |
-| Pi Durable | SQLite | **Supported** |
-| dsh | JSONL | **Supported** (highest generation, including checksummed `.jsonl.zstd`) |
-
-See the [support matrix](providers/SUPPORT_MATRIX.md) for the current provider set
-and [harness parity](providers/HARNESS_PARITY.md) for what a harness-relay handoff
-can refresh.
-
-## Architecture
-
-1. **Source** — discovery, snapshots, cursors, ingest runs
-2. **Raw** — immutable records + content-addressed blobs
-3. **Canonical** — sessions, events, tools, occurrences
-4. **Derived** — turns, branches, correlations, FTS5 (rebuildable)
-
-Start with [Layers](architecture/LAYERS.md), then the
-[data model](architecture/DATA_MODEL.md).
-
-## Cross-harness context
-
-trace-vault can emit a **Context Pack** — a versioned, content-addressed JSON
-document describing a logical session and its lineage — that a live gateway can
-use to continue work in a different harness. See
-[Context Packs](user/CONTEXT_PACK.md) and the
-[contract schema](https://github.com/joe-broadhead/trace-vault/blob/master/docs/contracts/context-pack.v1.schema.json).
-
-## Security
-
-- Private defaults; no network, no telemetry
-- Optional AES-256-GCM blob encryption (`trace-vault encrypt-key`)
-- Redacted FTS; support bundles exclude raw payloads
-- Provenance tombstones (`delete --raw-record-id`)
-
-Read the [threat model](security/THREAT_MODEL.md) and [security policy](security/SECURITY.md).
-
-## Where to go next
-
-<div class="grid cards" markdown>
-
-- :material-rocket-launch: **[Quickstart](user/QUICKSTART.md)** — first vault in minutes
-- :material-sitemap: **[Architecture](architecture/LAYERS.md)** — how the layers fit
-- :material-database: **[Data model](architecture/DATA_MODEL.md)** — tables and identities
-- :material-shield-lock: **[Security](security/THREAT_MODEL.md)** — threats and controls
-- :material-book-open-variant: **[Vision](VISION.md)** — the product contract
-- :material-account-group: **[Contributing](development/contributing.md)** — build and PR flow
-
-</div>
+Historical Rust `1.0.0` source is preserved on branch `rust-archive` (tag `rust-archive-9431342`).

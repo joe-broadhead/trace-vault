@@ -164,6 +164,22 @@ def verify_context_pack(raw_json: str) -> str:
     return cp["pack_id"]
 
 
+def ingest_counts(j: dict) -> tuple[int, int]:
+    """Extract (inserted, error_count) from either Blood flat or Rust 1.0.0 nested JSON."""
+    if "inserted" in j:
+        ins = int(j["inserted"])
+        errs = j.get("errors", 0)
+    elif isinstance(j.get("ingest"), dict):
+        ing = j["ingest"]
+        ins = int(ing.get("stats", {}).get("inserted", -1))
+        errs = ing.get("errors", -1)
+    else:
+        ins = int(j.get("stats", {}).get("inserted", -1))
+        errs = j.get("errors", -1)
+    err_cnt = len(errs) if isinstance(errs, list) else int(errs)
+    return ins, err_cnt
+
+
 def verify_backup_bundle(bak_path: Path) -> None:
     man_file = bak_path / "manifest.json"
     if man_file.exists():
@@ -173,13 +189,35 @@ def verify_backup_bundle(bak_path: Path) -> None:
         h = hashlib.sha256(db.read_bytes()).hexdigest()
         assert m.get("sqlite_sha256") == h, "backup sqlite_sha256 mismatch"
         assert isinstance(m.get("blobs"), list), "backup manifest missing blobs list"
+        if "blob_count" in m:
+            assert m["blob_count"] == len(m["blobs"]), "backup manifest blob_count mismatch"
         for b in m["blobs"]:
             bf = bak_path / "blobs" / b["rel_path"]
             assert bf.exists(), f"backup missing blob {b['rel_path']}"
             bh = hashlib.sha256(bf.read_bytes()).hexdigest()
             assert bh == b["disk_sha256"], f"backup blob hash mismatch {b['rel_path']}"
-    else:
+        return
+
+    # Rust 1.0.0 layout: vault-backup-<id>.manifest.json, vault-backup-<id>.sqlite3, blobs-<id>/
+    mans = sorted(bak_path.glob("vault-backup-*.manifest.json"))
+    if not mans:
         raise RuntimeError(f"backup missing manifest.json inside {bak_path}")
+    m = json.loads(mans[0].read_text())
+    bid = m["backup_id"]
+    db = bak_path / f"vault-backup-{bid}.sqlite3"
+    assert db.exists(), f"backup missing {db.name}"
+    h = hashlib.sha256(db.read_bytes()).hexdigest()
+    assert m.get("sqlite_sha256") == h, "backup sqlite_sha256 mismatch"
+    blob_files = m.get("blob_files")
+    assert isinstance(blob_files, list), "backup manifest missing blob_files list"
+    if "blob_file_count" in m:
+        assert m["blob_file_count"] == len(blob_files), "backup manifest blob_file_count mismatch"
+    bdir = bak_path / f"blobs-{bid}"
+    for b in blob_files:
+        bf = bdir / b["path"]
+        assert bf.exists(), f"backup missing blob {b['path']}"
+        bh = hashlib.sha256(bf.read_bytes()).hexdigest()
+        assert bh == b["sha256"], f"backup blob hash mismatch {b['path']}"
 
 
 def prepare_vault(name: str, bin_path: str, corpus: Path, work: Path) -> tuple[Path, dict, dict, str]:
@@ -195,7 +233,8 @@ def prepare_vault(name: str, bin_path: str, corpus: Path, work: Path) -> tuple[P
     w["init"] = [run_timed(bin_path, ["init"], env)]
     ing = run_timed(bin_path, ["--json", "ingest", "--root", str(corpus)], env, allow_codes=(0,))
     ing_j = json.loads(ing["stdout"])
-    assert ing_j.get("errors", 0) == 0, f"ingest had errors: {ing_j}"
+    ins, errs = ingest_counts(ing_j)
+    assert ins >= 0 and errs == 0, f"ingest had errors: {ing_j}"
     w["ingest_full"] = [ing]
 
     con = sqlite3.connect(f"file:{vault / 'vault.sqlite3'}?mode=ro", uri=True)
@@ -212,7 +251,8 @@ def run_single_workload(wname: str, name: str, bin_path: str, corpus: Path, vaul
     if wname == "ingest_noop":
         r = run_timed(bin_path, ["--json", "ingest", "--root", str(corpus)], env, allow_codes=(0,))
         j = json.loads(r["stdout"])
-        assert j["inserted"] == 0 and j["errors"] == 0, f"noop ingest unexpected: {j}"
+        ins, errs = ingest_counts(j)
+        assert ins == 0 and errs == 0, f"noop ingest unexpected: {j}"
         return r
     if wname == "rebuild":
         return run_timed(bin_path, ["--json", "rebuild"], env)
@@ -228,12 +268,14 @@ def run_single_workload(wname: str, name: str, bin_path: str, corpus: Path, vaul
         return r
     if wname == "lineage":
         r = run_timed(bin_path, ["--json", "lineage", pick_id], env)
-        assert "edges" in json.loads(r["stdout"])
+        lj = json.loads(r["stdout"])
+        assert ("edges" in lj) or ("events" in lj and "session_id" in lj), f"unexpected lineage shape: {list(lj.keys())}"
         return r
     if wname == "usage":
         r = run_timed(bin_path, ["--json", "usage"], env)
         j = json.loads(r["stdout"])
-        assert j.get("records", 0) > 0, "usage returned 0 records"
+        recs = j.get("records", j.get("totals", {}).get("records", -1))
+        assert recs > 0, f"usage returned {recs} records"
         return r
     if wname == "context_pack":
         r = run_timed(bin_path, ["context-pack", "--session", pick_id, "--format", "json"], env)
@@ -242,18 +284,36 @@ def run_single_workload(wname: str, name: str, bin_path: str, corpus: Path, vaul
     if wname == "verify":
         r = run_timed(bin_path, ["--json", "verify"], env, allow_codes=(0, 2))
         j = json.loads(r["stdout"])
-        assert j.get("inline_hash_mismatches", -1) == 0
+        assert j.get("inline_hash_mismatches", j.get("raw_hash_mismatches", -1)) == 0
         assert j.get("blob_hash_mismatches", -1) == 0
-        assert j.get("event_hash_mismatches", -1) == 0
+        assert j.get("event_hash_mismatches", j.get("event_raw_hash_mismatches", -1)) == 0
         return r
     if wname == "export":
         ep = work / f"export-{name}-{idx}.json"
-        if ep.exists():
+        if ep.is_dir():
+            shutil.rmtree(ep)
+        elif ep.exists():
             ep.unlink()
         r = run_timed(bin_path, ["export", "--include-raw", "--out", str(ep)], env)
-        ej = json.loads(ep.read_text())
-        assert "raw_records" in ej and len(ej["raw_records"]) > 0
-        assert "sk-proj-benchSecretKey" not in ep.read_text(), "unredacted secret in export!"
+        if ep.is_dir():
+            man = ep / "manifest.json"
+            assert man.exists(), f"export dir missing manifest.json: {ep}"
+            mj = json.loads(man.read_text())
+            for fentry in mj.get("files", []):
+                fp = ep / fentry["path"]
+                assert fp.exists(), f"export missing file {fentry['path']}"
+                assert hashlib.sha256(fp.read_bytes()).hexdigest() == fentry["sha256"], f"export hash mismatch {fentry['path']}"
+            raw_f = ep / "raw_records.json"
+            assert raw_f.exists(), "export dir missing raw_records.json"
+            assert len(json.loads(raw_f.read_text())) > 0, "export raw_records.json empty"
+            for f in ep.iterdir():
+                if f.is_file():
+                    assert "sk-proj-benchSecretKey" not in f.read_text(), f"unredacted secret in export/{f.name}!"
+        else:
+            raw_txt = ep.read_text()
+            ej = json.loads(raw_txt)
+            assert "raw_records" in ej and len(ej["raw_records"]) > 0
+            assert "sk-proj-benchSecretKey" not in raw_txt, "unredacted secret in export!"
         return r
     if wname == "backup":
         bp = work / f"backup-{name}-{idx}"

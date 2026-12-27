@@ -3,6 +3,24 @@ namespace tv.cli
 // Direct std.os.args() CLI parser — zero \n joining, zero argc=256 cap, zero (void) drops!
 // Strictly rejects unknown flags, missing flag values, invalid numbers, and wrong-subcommand flags (exit 2).
 
+pub const TV_BANNER: str =
+    "  _                           __     __          _ _   \n | |_ _ __ __ _  ___ ___      \\ \\   / /_ _ _   _| | |_ \n | __| '__/ _` |/ __/ _ \\ _____\\ \\ / / _` | | | | | __|\n | |_| | | (_| | (_|  __/|_____|\\ V / (_| | |_| | | |_ \n  \\__|_|  \\__,_|\\___\\___|        \\_/ \\__,_|\\__,_|_|\\__|\n"
+
+fn help_text() -> str {
+    "${TV_BANNER}\ntrace-vault ${tv.domain.TV_VERSION} — private, read-only agent trace warehouse (Blood 0.0.25)\n\nGlobal flags:\n  --vault <dir>    Vault directory (default: $$TRACE_VAULT_DIR or ~/.trace-vault)\n  --json           Emit machine-readable JSON\n  --ndjson         Emit newline-delimited JSON where supported\n  -V, --version    Print version and exit\n  -h, --help       Print this help and exit\n\nCommands:\n  Vault:     init  status  doctor  config  banner  completions\n  Ingest:    discover  ingest  sync  watch  adapters  conformance\n  Enroll:    enroll [--commit] [--print-service] [--install-service] [--reset-attempts]\n             [--service-platform macos|linux]  enrollment  unenroll\n  Query:     search  sessions  session  lineage  repositories  files  usage  context-pack\n  Maintain:  verify  rebuild  gc  retention  delete  tombstones  support-bundle\n  Backup:    export  backup  restore\n  Crypto:    encrypt-key [--migrate [--allow-plaintext-fts]]\n"
+}
+
+fn is_value_flag(a: str) -> bool {
+    a == "--vault" || a == "--root" || a == "--exclude-root" || a == "--provider" ||
+    a == "--batch-size" || a == "--get" || a == "--set" || a == "--value" ||
+    a == "--interval-secs" || a == "--provider-interval" || a == "--limit" ||
+    a == "--session" || a == "--native-session" || a == "--refresh-root" ||
+    a == "--logical-session" || a == "--budget-tokens" || a == "--max-pack-bytes" ||
+    a == "--redaction" || a == "--format" || a == "--out" || a == "--from" ||
+    a == "--to" || a == "--older-than-days" || a == "--raw-record-id" ||
+    a == "--source-id" || a == "--expires-in-days" || a == "--service-platform"
+}
+
 fn need_val(args: [str], i: u64, flag: str) -> str fails { tv.domain.TvError } {
     if i + 1 >= args.len() { fail tv.domain.TvError.Usage("missing value for ${flag}") }
     args[i + 1].clone()
@@ -25,17 +43,37 @@ pub fn run_args(raw_args: [str]) -> tv.domain.CmdResult needs { std.sys.Env, std
         let cmd: Option<str> = .None
         let rest = Vec.new<str>()
 
-        // Parse global flags anywhere before/after subcommand; stop after collecting command + args
+        // Parse global flags anywhere outside option values and before '--'.
+        let after_dd = false
+        let skip_val = false
         let i: u64 = 0
         while i < raw_args.len() {
             let a = raw_args[i]
+            if after_dd {
+                match cmd {
+                    .None => { cmd = .Some(a.clone()) },
+                    .Some(_) => rest.push(a.clone()),
+                }
+                i += 1
+                continue
+            }
+            if skip_val {
+                rest.push(a.clone())
+                skip_val = false
+                i += 1
+                continue
+            }
+            if a == "--" {
+                after_dd = true
+                if cmd.is_some() { rest.push(a.clone()) }
+                i += 1
+                continue
+            }
             if a == "--version" || a == "-V" {
                 return tv.domain.ok_out("trace-vault ${tv.domain.TV_VERSION}\n")
             }
             if a == "--help" || a == "-h" {
-                return tv.domain.ok_out(
-                    "trace-vault ${tv.domain.TV_VERSION} — private, read-only agent trace warehouse (Blood 0.0.25)\nCommands: init config status discover ingest sync watch enroll enrollment unenroll\n  verify doctor conformance adapters rebuild search sessions session lineage\n  repositories files usage context-pack export backup restore gc retention\n  completions support-bundle encrypt-key delete tombstones\n"
-                )
+                return tv.domain.ok_out(help_text())
             }
             if a == "--json" { as_json = true; i += 1; continue }
             if a == "--ndjson" { ndjson = true; i += 1; continue }
@@ -45,13 +83,21 @@ pub fn run_args(raw_args: [str]) -> tv.domain.CmdResult needs { std.sys.Env, std
                     if a.starts_with("-") { fail tv.domain.TvError.Usage("unknown global flag: ${a}") }
                     cmd = .Some(a.clone())
                 },
-                .Some(_) => rest.push(a.clone()),
+                .Some(_) => {
+                    if is_value_flag(a) { skip_val = true }
+                    rest.push(a.clone())
+                },
             }
             i += 1
         }
         let sub = match cmd { .Some(c) => c, .None => fail tv.domain.TvError.Usage("subcommand required (try --help)") }
         let vdir = tv.store.default_vault_dir(flag_vault)
         let r = rest.view_of()
+
+        if sub == "banner" {
+            reject_extra(r, sub)?
+            return tv.domain.ok_out("${TV_BANNER}trace-vault ${tv.domain.TV_VERSION}\n")
+        }
 
         if sub == "init" {
             reject_extra(r, sub)?
@@ -82,8 +128,15 @@ pub fn run_args(raw_args: [str]) -> tv.domain.CmdResult needs { std.sys.Env, std
             return tv.ops.cmd_usage(vdir, as_json)
         }
         if sub == "encrypt-key" {
-            reject_extra(r, sub)?
-            return tv.store.cmd_encrypt_key(vdir, as_json)
+            let migrate = false
+            let allow_fts = false
+            let j: u64 = 0
+            while j < r.len() {
+                if r[j] == "--migrate" { migrate = true; j += 1 }
+                else if r[j] == "--allow-plaintext-fts" { allow_fts = true; j += 1 }
+                else { fail tv.domain.TvError.Usage("unknown flag for encrypt-key: ${r[j]}") }
+            }
+            return tv.store.cmd_encrypt_key(vdir, migrate, allow_fts, as_json)
         }
         if sub == "config" {
             let get_k: Option<str> = .None
@@ -177,7 +230,14 @@ pub fn run_args(raw_args: [str]) -> tv.domain.CmdResult needs { std.sys.Env, std
                 else if r[j] == "--exclude-root" { excludes.push(need_val(r, j, "--exclude-root")?); j += 2 }
                 else if r[j] == "--provider" { providers.push(need_val(r, j, "--provider")?); j += 2 }
                 else if r[j] == "--interval-secs" { iv = parse_pos_i64(need_val(r, j, "--interval-secs")?, "--interval-secs")?; j += 2 }
-                else if r[j] == "--batch-size" { batch_size = parse_pos_i64(need_val(r, j, "--batch-size")?, "--batch-size")?.to_u64(); j += 2 }
+                else if r[j] == "--batch-size" {
+                    let n = parse_pos_i64(need_val(r, j, "--batch-size")?, "--batch-size")?
+                    if n < 1 || n > tv.domain.TV_MAX_BATCH_SIZE.to_i64() {
+                        fail tv.domain.TvError.Usage("--batch-size must be in 1..${tv.domain.TV_MAX_BATCH_SIZE}")
+                    }
+                    batch_size = n.to_u64()
+                    j += 2
+                }
                 else if r[j] == "--once" { once = true; j += 1 }
                 else { fail tv.domain.TvError.Usage("unknown flag for watch: ${r[j]}") }
             }
@@ -188,6 +248,10 @@ pub fn run_args(raw_args: [str]) -> tv.domain.CmdResult needs { std.sys.Env, std
             let dry_run = false
             let include_bots = false
             let no_supervisor = false
+            let print_service = false
+            let install_service = false
+            let reset_attempts = false
+            let svc_plat: Option<str> = .None
             let iv: i64 = 60
             let roots = Vec.new<str>()
             let excludes = Vec.new<str>()
@@ -199,6 +263,10 @@ pub fn run_args(raw_args: [str]) -> tv.domain.CmdResult needs { std.sys.Env, std
                 else if r[j] == "--dry-run" { dry_run = true; j += 1 }
                 else if r[j] == "--include-bots" { include_bots = true; j += 1 }
                 else if r[j] == "--no-supervisor" { no_supervisor = true; j += 1 }
+                else if r[j] == "--print-service" { print_service = true; j += 1 }
+                else if r[j] == "--install-service" { install_service = true; j += 1 }
+                else if r[j] == "--reset-attempts" { reset_attempts = true; j += 1 }
+                else if r[j] == "--service-platform" { svc_plat = .Some(need_val(r, j, "--service-platform")?); j += 2 }
                 else if r[j] == "--root" { roots.push(need_val(r, j, "--root")?); j += 2 }
                 else if r[j] == "--exclude-root" { excludes.push(need_val(r, j, "--exclude-root")?); j += 2 }
                 else if r[j] == "--provider" { providers.push(need_val(r, j, "--provider")?); j += 2 }
@@ -206,7 +274,7 @@ pub fn run_args(raw_args: [str]) -> tv.domain.CmdResult needs { std.sys.Env, std
                 else if r[j] == "--interval-secs" { iv = parse_pos_i64(need_val(r, j, "--interval-secs")?, "--interval-secs")?; j += 2 }
                 else { fail tv.domain.TvError.Usage("unknown flag for enroll: ${r[j]}") }
             }
-            return tv.ingest.cmd_enroll(vdir, commit, dry_run, include_bots, providers.view_of(), roots.view_of(), excludes.view_of(), iv, prov_ivs.view_of(), no_supervisor, as_json)
+            return tv.ingest.cmd_enroll(vdir, commit, dry_run, include_bots, providers.view_of(), roots.view_of(), excludes.view_of(), iv, prov_ivs.view_of(), no_supervisor, print_service, install_service, reset_attempts, svc_plat, as_json)
         }
         if sub == "verify" {
             let fast = false
@@ -245,10 +313,12 @@ pub fn run_args(raw_args: [str]) -> tv.domain.CmdResult needs { std.sys.Env, std
         if sub == "search" {
             let limit: i64 = 20
             let query: Option<str> = .None
+            let pos_only = false
             let j: u64 = 0
             while j < r.len() {
-                if r[j] == "--limit" { limit = parse_pos_i64(need_val(r, j, "--limit")?, "--limit")?; j += 2 }
-                else if r[j].starts_with("-") { fail tv.domain.TvError.Usage("unknown flag for search: ${r[j]}") }
+                if !pos_only && r[j] == "--" { pos_only = true; j += 1 }
+                else if !pos_only && r[j] == "--limit" { limit = parse_pos_i64(need_val(r, j, "--limit")?, "--limit")?; j += 2 }
+                else if !pos_only && r[j].starts_with("-") { fail tv.domain.TvError.Usage("unknown flag for search: ${r[j]}") }
                 else if query.is_none() { query = .Some(r[j].clone()); j += 1 }
                 else { fail tv.domain.TvError.Usage("unexpected argument for search: ${r[j]}") }
             }
@@ -425,7 +495,7 @@ pub fn run_args(raw_args: [str]) -> tv.domain.CmdResult needs { std.sys.Env, std
         }
         if sub == "completions" {
             let sh = if r.len() == 0 { "bash" } else if r.len() == 1 { r[0].clone() } else { fail tv.domain.TvError.Usage("too many arguments for completions") }
-            let cmds = "init config status discover ingest sync watch enroll enrollment unenroll verify doctor conformance adapters rebuild search sessions session lineage repositories files usage context-pack export backup restore gc retention completions support-bundle encrypt-key delete tombstones"
+            let cmds = "init config status discover ingest sync watch enroll enrollment unenroll verify doctor conformance adapters rebuild search sessions session lineage repositories files usage context-pack export backup restore gc retention completions support-bundle encrypt-key delete tombstones banner"
             if sh == "zsh" { return tv.domain.ok_out("#compdef trace-vault\nlocal -a cmds=(${cmds})\n_describe 'command' cmds\n") }
             if sh == "fish" { return tv.domain.ok_out("complete -c trace-vault -f -a '${cmds}'\n") }
             if sh == "bash" { return tv.domain.ok_out("complete -W '${cmds}' trace-vault\n") }

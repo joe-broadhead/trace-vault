@@ -178,6 +178,7 @@ struct SourceFp {
     dev: i64,
     ino: i64,
     head_sha: str,
+    full_sha: str,
 }
 
 fn compute_source_fp(path: str) -> SourceFp needs { tv.native.TvSys } fails { tv.domain.TvError } {
@@ -195,7 +196,7 @@ fn compute_source_fp(path: str) -> SourceFp needs { tv.native.TvSys } fails { tv
     let head_sha = tv.domain.sha256_hex(head.view_of()[0..hn.to_u64()])?
     let full_sha = tv.domain.sha256_file_hex(path)?
     let fp = "${meta.size}:${meta.mtime_ms}:${meta.dev}:${meta.ino}:${head_sha[0..16]}:${full_sha[0..32]}"
-    SourceFp { fp, size: meta.size, mtime_ms: meta.mtime_ms, dev: meta.dev, ino: meta.ino, head_sha }
+    SourceFp { fp, size: meta.size, mtime_ms: meta.mtime_ms, dev: meta.dev, ino: meta.ino, head_sha, full_sha }
 }
 
 fn hash_prefix_bytes(path: str, prefix_len: i64) -> str needs { tv.native.TvSys } fails { tv.domain.TvError } {
@@ -239,6 +240,9 @@ fn ingest_jsonl_file(
     observed_at: str,
     batch_size: u64,
     cur_fp: str,
+    file_size: i64,
+    pfx_key: str,
+    pfx_val: str,
 ) -> tv.store.BatchStats needs { tv.native.TvSys } fails { tv.domain.TvError } {
     let pb: [u8] = path
     let fd = tv.native.TvSys.px_open_ro_nofollow(pb)
@@ -258,6 +262,7 @@ fn ingest_jsonl_file(
     let line_start = start_off
     let dropping = false
     let batch_cursor_before = "${start_off}"
+    let pfx_written = false
 
     try {
         loop {
@@ -292,9 +297,15 @@ fn ingest_jsonl_file(
                     line_start = byte_pos + 1
                     if batch.len() >= batch_size {
                         let ca = "${line_start}"
-                        let bs = tv.store.commit_raw_batch(v, run_id, source_id, batch_cursor_before, ca, batch_idx, batch.view_of(), true, cur_gen, cur_fp)?
-                        let pi: u64 = 0
-                        while pi < pairs.len() { tv.adapters.pair_tool_result_db(v.db, mut tt, pairs[pi].call_id, pairs[pi].result_ev_id); pi += 1 }
+                        let is_final = pfx_key.len() > 0 && line_start >= file_size
+                        let tps = tv.adapters.resolve_tool_pairs(tt, pairs.view_of())
+                        let bs = tv.store.commit_raw_batch(
+                            v, run_id, source_id, batch_cursor_before, ca, batch_idx,
+                            batch.view_of(), true, cur_gen, cur_fp, tps.view_of(),
+                            if is_final { pfx_key } else { "" },
+                            if is_final { pfx_val } else { "" },
+                        )?
+                        if is_final { pfx_written = true }
                         pairs.clear()
                         tot_ins += bs.inserted; tot_q += bs.quarantined; tot_u += bs.unknown; tot_t += bs.tombstoned
                         batch_cursor_before = ca
@@ -315,10 +326,16 @@ fn ingest_jsonl_file(
         }
         if batch.len() > 0 {
             let ca = "${off}"
-            let bs = tv.store.commit_raw_batch(v, run_id, source_id, batch_cursor_before, ca, batch_idx, batch.view_of(), true, cur_gen, cur_fp)?
-            let pi: u64 = 0
-            while pi < pairs.len() { tv.adapters.pair_tool_result_db(v.db, mut tt, pairs[pi].call_id, pairs[pi].result_ev_id); pi += 1 }
+            let tps = tv.adapters.resolve_tool_pairs(tt, pairs.view_of())
+            let bs = tv.store.commit_raw_batch(
+                v, run_id, source_id, batch_cursor_before, ca, batch_idx,
+                batch.view_of(), true, cur_gen, cur_fp, tps.view_of(),
+                pfx_key, pfx_val,
+            )?
+            pfx_written = pfx_key.len() > 0
             tot_ins += bs.inserted; tot_q += bs.quarantined; tot_u += bs.unknown; tot_t += bs.tombstoned
+        } else if pfx_key.len() > 0 && !pfx_written && batch_idx > 0 {
+            tv.store.db_meta_set(v.db, "meta", pfx_key, pfx_val)?
         }
     } catch { e => {
         tv.native.TvSys.px_close_fd(fd)
@@ -511,10 +528,7 @@ pub fn cmd_ingest(
                                 start_off = 0
                             }
                         }
-                        let st = ingest_jsonl_file(v, s.provider, s.path, inst_id, src_id, cur_gen, start_off, run_id, now, bs, sfp.fp)?
-                        // Persist full-file prefix hash for future mid-file rewrite detection!
-                        let new_pfx = tv.domain.sha256_file_hex(s.path)?
-                        tv.store.db_meta_set(v.db, "meta", "pfx:${src_id}", new_pfx)?
+                        let st = ingest_jsonl_file(v, s.provider, s.path, inst_id, src_id, cur_gen, start_off, run_id, now, bs, sfp.fp, sfp.size, "pfx:${src_id}", sfp.full_sha)?
                         tot_ins += st.inserted; tot_quar += st.quarantined; tot_unk += st.unknown; tot_tomb += st.tombstoned
                     } else if s.kind == "zstd_jsonl" {
                         let snap = "${v.vault_dir}/snapshots/snap-${tv.domain.uuid_v4()?}.jsonl"
@@ -524,7 +538,7 @@ pub fn cmd_ingest(
                         if dec < 0 {
                             fail tv.domain.TvError.Io("corrupt, truncated, or oversized zstd frame: ${s.path}")
                         }
-                        let st = try { ingest_jsonl_file(v, s.provider, snap, inst_id, src_id, cur_gen, 0, run_id, now, bs, sfp.fp)? } catch { e => {
+                        let st = try { ingest_jsonl_file(v, s.provider, snap, inst_id, src_id, cur_gen, 0, run_id, now, bs, sfp.fp, 0, "", "")? } catch { e => {
                             let _ = tv.native.TvSys.px_unlink(db_p)
                             fail e
                         } }
@@ -599,6 +613,190 @@ pub fn cmd_ingest(
 fn enroll_policy_path(vault_dir: str) -> str { "${vault_dir}/enrollment.json" }
 fn enroll_attempts_path(vault_dir: str) -> str { "${vault_dir}/enrollment-attempts.json" }
 
+const ENROLL_MAX_FAILURES: u64 = 5
+const ENROLL_WINDOW_MS: i64 = 600000 // 10 minutes
+
+struct EnrollAttempts {
+    failed_ms: Vec<i64>,
+    attempts_ms: Vec<i64>,
+    consecutive_failures: i64,
+}
+
+fn parse_attempt_timestamps(doc: std.json.Value, key: str, cutoff: i64, now_ms: i64) -> Vec<i64> fails { tv.domain.TvError } {
+    let out = Vec.new<i64>()
+    match doc.get_view(key) {
+        .Some(arr) => {
+            if !arr.is_array() {
+                fail tv.domain.TvError.Runtime("enrollment-attempts.json is corrupt (${key} must be an array; pass --reset-attempts to clear)")
+            }
+            let i: u64 = 0
+            while i < arr.len() {
+                match arr.at_view(i) {
+                    .Some(v) => match v.as_i64() {
+                        .Some(t) => if t >= cutoff && t <= now_ms + 60000 { out.push(t) },
+                        .None => fail tv.domain.TvError.Runtime("enrollment-attempts.json is corrupt (non-integer timestamp in ${key}; pass --reset-attempts to clear)"),
+                    },
+                    .None => (),
+                }
+                i += 1
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+fn load_enroll_attempts(vault_dir: str, now_ms: i64) -> EnrollAttempts needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let p = enroll_attempts_path(vault_dir)
+    if !tv.store.px_exists(p) {
+        return EnrollAttempts { failed_ms: Vec.new<i64>(), attempts_ms: Vec.new<i64>(), consecutive_failures: 0 }
+    }
+    if !tv.store.px_is_reg(p) {
+        fail tv.domain.TvError.Runtime("enrollment-attempts.json is not a regular file (inspect or pass --reset-attempts)")
+    }
+    let b = try { tv.store.px_read_nofollow(p, 262144, true)? } catch { e => {
+        fail tv.domain.TvError.Runtime("enrollment-attempts.json is unreadable or has unsafe permissions/owner (pass --reset-attempts to clear): ${tv.domain.error_message(e)}")
+    } }
+    let doc = try { std.json.Value.parse_bytes(b.view_of())? } catch { _ => {
+        fail tv.domain.TvError.Runtime("enrollment-attempts.json is corrupt JSON (pass --reset-attempts to clear)")
+    } }
+    if !doc.is_object() {
+        fail tv.domain.TvError.Runtime("enrollment-attempts.json is corrupt (expected JSON object; pass --reset-attempts to clear)")
+    }
+    let cutoff = now_ms - ENROLL_WINDOW_MS
+    let failed = parse_attempt_timestamps(doc, "failed_attempts", cutoff, now_ms)?
+    let attempts = parse_attempt_timestamps(doc, "attempts", cutoff, now_ms)?
+    let consec: i64 = if failed.len() > 0 {
+        match doc.get_view("consecutive_failures") {
+            .Some(v) => v.as_i64() ?? fail tv.domain.TvError.Runtime("enrollment-attempts.json is corrupt (consecutive_failures must be an integer; pass --reset-attempts to clear)"),
+            .None => 0i64,
+        }
+    } else {
+        0i64
+    }
+    EnrollAttempts { failed_ms: failed, attempts_ms: attempts, consecutive_failures: consec }
+}
+
+fn acquire_enroll_lock(vault_dir: str) -> i32 needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    tv.store.px_mkdir_0700(vault_dir)?
+    let lp = "${vault_dir}/vault.lock"
+    let lb: [u8] = lp
+    let fd = tv.native.TvSys.px_flock_open(lb, 1)
+    if fd == -2 { fail tv.domain.TvError.Locked("vault lock is busy: ${vault_dir}") }
+    if fd < 0 { fail tv.domain.TvError.Io("cannot acquire vault.lock") }
+    fd
+}
+
+fn json_i64_array(items: [i64]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91)
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 { b.push_byte(44) }
+        b.push_i64(items[i])
+        i += 1
+    }
+    b.push_byte(93)
+    try { b.to_str()? } catch { _ => "[]" }
+}
+
+fn save_enroll_attempts(vault_dir: str, st: EnrollAttempts, now_ms: i64, status: str) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    tv.store.px_mkdir_0700(vault_dir)?
+    let body = "{\"attempts\":${json_i64_array(st.attempts_ms.view_of())},\"consecutive_failures\":${st.consecutive_failures},\"failed_attempts\":${json_i64_array(st.failed_ms.view_of())},\"last_attempt_ms\":${now_ms},\"last_status\":${tv.domain.json_quote(status)},\"max_failures\":${ENROLL_MAX_FAILURES},\"window_ms\":${ENROLL_WINDOW_MS}}\n"
+    let bb: [u8] = body
+    tv.store.px_write_atomic_0600(enroll_attempts_path(vault_dir), bb, false)?
+}
+
+fn xml_escape(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 38 { out.push_str("&amp;") }
+        else if c == 60 { out.push_str("&lt;") }
+        else if c == 62 { out.push_str("&gt;") }
+        else if c == 34 { out.push_str("&quot;") }
+        else if c == 39 { out.push_str("&apos;") }
+        else { out.push_byte(c) }
+        i += 1
+    }
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
+fn validate_service_arg(s: str, label: str) fails { tv.domain.TvError } {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 32 || c == 127 {
+            fail tv.domain.TvError.Usage("${label} contains disallowed control character")
+        }
+        i += 1
+    }
+}
+
+fn systemd_quote(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 2)
+    out.push_byte(34)
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 92 || c == 34 { out.push_byte(92); out.push_byte(c) }
+        else if c == 37 { out.push_str("%%") }
+        else if c == 36 { out.push_byte(36); out.push_byte(36) }
+        else { out.push_byte(c) }
+        i += 1
+    }
+    out.push_byte(34)
+    try { out.to_str()? } catch { _ => "\"\"" }
+}
+
+pub fn detect_service_platform(explicit: Option<str>) -> str needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    match explicit {
+        .Some(p) => {
+            if p == "macos" || p == "darwin" || p == "launchd" { "macos" }
+            else if p == "linux" || p == "systemd" { "linux" }
+            else { fail tv.domain.TvError.Usage("invalid --service-platform: ${p} (expected macos|linux)") }
+        },
+        .None => {
+            if tv.store.px_exists("/System/Library/CoreServices/SystemVersion.plist") { "macos" }
+            else { "linux" }
+        },
+    }
+}
+
+pub fn render_service_unit(platform: str, vault_dir: str, interval_secs: i64, exe_path: str) -> str fails { tv.domain.TvError } {
+    validate_service_arg(vault_dir, "vault path")?
+    validate_service_arg(exe_path, "TRACE_VAULT_BIN")?
+    let iv = if interval_secs < 15 { 60i64 } else { interval_secs }
+    if platform == "macos" {
+        let ex = xml_escape(exe_path)
+        let vx = xml_escape(vault_dir)
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>com.trace-vault.sync</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>${ex}</string>\n    <string>--vault</string>\n    <string>${vx}</string>\n    <string>sync</string>\n    <string>--enrolled</string>\n  </array>\n  <key>StartInterval</key><integer>${iv}</integer>\n  <key>RunAtLoad</key><true/>\n</dict>\n</plist>\n"
+    } else {
+        let ex = systemd_quote(exe_path)
+        let vx = systemd_quote(vault_dir)
+        "[Unit]\nDescription=trace-vault enrolled sync\nAfter=local-fs.target\n\n[Service]\nType=oneshot\nExecStart=${ex} --vault ${vx} sync --enrolled\n\n[Install]\nWantedBy=default.target\n"
+    }
+}
+
+fn service_unit_filename(platform: str) -> str {
+    if platform == "macos" { "com.trace-vault.sync.plist" } else { "trace-vault-sync.service" }
+}
+
+fn write_service_unit(vault_dir: str, platform: str, interval_secs: i64, exe_path: str) -> str needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let sdir = "${vault_dir}/service"
+    tv.store.px_mkdir_0700(vault_dir)?
+    tv.store.px_mkdir_0700(sdir)?
+    let spath = "${sdir}/${service_unit_filename(platform)}"
+    let unit = render_service_unit(platform, vault_dir, interval_secs, exe_path)?
+    let ub: [u8] = unit
+    tv.store.px_write_atomic_0600(spath, ub, false)?
+    spath
+}
+
 pub fn cmd_enroll(
     vault_dir: str,
     commit: bool,
@@ -610,11 +808,42 @@ pub fn cmd_enroll(
     interval_secs: i64,
     prov_intervals: [str],
     no_supervisor: bool,
+    print_service: bool,
+    install_service: bool,
+    reset_attempts: bool,
+    service_platform: Option<str>,
     as_json: bool,
 ) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
     try {
         let iv = if interval_secs < 15 { 60i64 } else { interval_secs }
         let do_commit = commit && !dry_run
+        let plat = detect_service_platform(service_platform)?
+        let exe = std.sys.Env.var("TRACE_VAULT_BIN") ?? "trace-vault"
+        validate_service_arg(vault_dir, "vault path")?
+        validate_service_arg(exe, "TRACE_VAULT_BIN")?
+
+        if reset_attempts && !do_commit {
+            if tv.store.px_is_dir(vault_dir) {
+                let lfd = acquire_enroll_lock(vault_dir)?
+                let ab: [u8] = enroll_attempts_path(vault_dir)
+                let _ = tv.native.TvSys.px_unlink(ab)
+                tv.native.TvSys.px_flock_close(lfd)
+            } else {
+                let ab: [u8] = enroll_attempts_path(vault_dir)
+                let _ = tv.native.TvSys.px_unlink(ab)
+            }
+            if !print_service && !install_service {
+                return if as_json { tv.domain.ok_out("{\"reset\":true}\n") } else { tv.domain.ok_out("enrollment attempts reset\n") }
+            }
+        }
+
+        if print_service {
+            let unit = render_service_unit(plat, vault_dir, iv, exe)?
+            if as_json {
+                return tv.domain.ok_out("{\"platform\":${tv.domain.json_quote(plat)},\"service_enabled\":false,\"service_unit\":${tv.domain.json_quote(unit)}}\n")
+            }
+            return tv.domain.ok_out(unit)
+        }
 
         // Validate --provider-interval provider=seconds (min 15)
         let pi_json = std.bytes.Bytes.new()
@@ -641,19 +870,84 @@ pub fn cmd_enroll(
         let bootstrap = if do_commit { "in_progress" } else { "preview" }
         let doc = "{\"bootstrap\":${tv.domain.json_quote(bootstrap)},\"exclude_roots\":${e_arr},\"include_bots\":${if include_bots { "true" } else { "false" }},\"interval_secs\":${iv},\"no_supervisor\":${if no_supervisor { "true" } else { "false" }},\"provider_intervals\":${pis},\"providers\":${p_arr},\"roots\":${r_arr},\"uid\":${uid}}\n"
 
+        if install_service && !do_commit && !dry_run {
+            let sp = write_service_unit(vault_dir, plat, iv, exe)?
+            return if as_json {
+                tv.domain.ok_out("{\"platform\":${tv.domain.json_quote(plat)},\"service_enabled\":false,\"service_file\":${tv.domain.json_quote(sp)}}\n")
+            } else {
+                tv.domain.ok_out("service unit written (not enabled): ${sp}\n")
+            }
+        }
+
         if do_commit {
-            tv.store.px_mkdir_0700(vault_dir)?
-            let db: [u8] = doc
-            tv.store.px_write_atomic_0600(enroll_policy_path(vault_dir), db, false)?
+            let now_ms = tv.native.TvSys.px_now_unix_ms()
+            let lfd = acquire_enroll_lock(vault_dir)?
+            let att = try {
+                if reset_attempts {
+                    let ab: [u8] = enroll_attempts_path(vault_dir)
+                    let _ = tv.native.TvSys.px_unlink(ab)
+                }
+                let a = load_enroll_attempts(vault_dir, now_ms)?
+                if a.failed_ms.len() >= ENROLL_MAX_FAILURES {
+                    fail tv.domain.TvError.Runtime("enrollment throttled: ${a.failed_ms.len()} failed attempts in the last 10m (retry later or pass --reset-attempts)")
+                }
+                a.attempts_ms.push(now_ms)
+                save_enroll_attempts(vault_dir, a, now_ms, "in_progress")?
+                let db: [u8] = doc
+                tv.store.px_write_atomic_0600(enroll_policy_path(vault_dir), db, false)?
+                a
+            } catch { e => { tv.native.TvSys.px_flock_close(lfd); fail e } }
+
             if roots.len() > 0 {
+                // Release vault.lock while cmd_ingest acquires it via vault_open, then re-acquire.
+                tv.native.TvSys.px_flock_close(lfd)
                 let ir = cmd_ingest(vault_dir, roots, excludes, providers, 64, false, false, true, false, as_json)
-                if ir.code != 0 {
-                    return ir
+                let lfd2 = acquire_enroll_lock(vault_dir)?
+                let done_opt: Option<str> = try {
+                    let att2 = load_enroll_attempts(vault_dir, now_ms)?
+                    if ir.code != 0 {
+                        att2.failed_ms.push(now_ms)
+                        att2.consecutive_failures += 1
+                        save_enroll_attempts(vault_dir, att2, now_ms, "failed")?
+                        .None
+                    } else {
+                        att2.consecutive_failures = 0
+                        save_enroll_attempts(vault_dir, att2, now_ms, "ok")?
+                        let svc_path: Option<str> = if install_service || !no_supervisor {
+                            .Some(write_service_unit(vault_dir, plat, iv, exe)?)
+                        } else { .None }
+                        let svc_part = match svc_path {
+                            .Some(sp) => ",\"service_enabled\":false,\"service_file\":${tv.domain.json_quote(sp)},\"service_platform\":${tv.domain.json_quote(plat)}",
+                            .None => "",
+                        }
+                        let done_doc = "{\"bootstrap\":\"complete\",\"exclude_roots\":${e_arr},\"include_bots\":${if include_bots { "true" } else { "false" }},\"interval_secs\":${iv},\"no_supervisor\":${if no_supervisor { "true" } else { "false" }},\"provider_intervals\":${pis},\"providers\":${p_arr},\"roots\":${r_arr}${svc_part},\"uid\":${uid}}\n"
+                        let ddb: [u8] = done_doc
+                        tv.store.px_write_atomic_0600(enroll_policy_path(vault_dir), ddb, false)?
+                        .Some(done_doc)
+                    }
+                } catch { e => { tv.native.TvSys.px_flock_close(lfd2); fail e } }
+                tv.native.TvSys.px_flock_close(lfd2)
+                match done_opt {
+                    .Some(done_doc) => return if as_json { tv.domain.ok_out(done_doc) } else { tv.domain.ok_out("enrolled: ${done_doc}") },
+                    .None => return ir,
                 }
             }
-            let done_doc = "{\"bootstrap\":\"complete\",\"exclude_roots\":${e_arr},\"include_bots\":${if include_bots { "true" } else { "false" }},\"interval_secs\":${iv},\"no_supervisor\":${if no_supervisor { "true" } else { "false" }},\"provider_intervals\":${pis},\"providers\":${p_arr},\"roots\":${r_arr},\"uid\":${uid}}\n"
-            let ddb: [u8] = done_doc
-            tv.store.px_write_atomic_0600(enroll_policy_path(vault_dir), ddb, false)?
+            let done_doc = try {
+                att.consecutive_failures = 0
+                save_enroll_attempts(vault_dir, att, now_ms, "ok")?
+                let svc_path: Option<str> = if install_service || !no_supervisor {
+                    .Some(write_service_unit(vault_dir, plat, iv, exe)?)
+                } else { .None }
+                let svc_part = match svc_path {
+                    .Some(sp) => ",\"service_enabled\":false,\"service_file\":${tv.domain.json_quote(sp)},\"service_platform\":${tv.domain.json_quote(plat)}",
+                    .None => "",
+                }
+                let dd = "{\"bootstrap\":\"complete\",\"exclude_roots\":${e_arr},\"include_bots\":${if include_bots { "true" } else { "false" }},\"interval_secs\":${iv},\"no_supervisor\":${if no_supervisor { "true" } else { "false" }},\"provider_intervals\":${pis},\"providers\":${p_arr},\"roots\":${r_arr}${svc_part},\"uid\":${uid}}\n"
+                let ddb: [u8] = dd
+                tv.store.px_write_atomic_0600(enroll_policy_path(vault_dir), ddb, false)?
+                dd
+            } catch { e => { tv.native.TvSys.px_flock_close(lfd); fail e } }
+            tv.native.TvSys.px_flock_close(lfd)
             return if as_json { tv.domain.ok_out(done_doc) } else { tv.domain.ok_out("enrolled: ${done_doc}") }
         }
         if as_json { tv.domain.ok_out(doc) } else { tv.domain.ok_out("enroll preview: ${doc}") }
@@ -710,6 +1004,10 @@ pub fn cmd_sync(
             }
             let eb = tv.store.px_read_nofollow(ep, 1048576, true)?
             let doc = try { std.json.Value.parse_bytes(eb.view_of())? } catch { _ => fail tv.domain.TvError.Runtime("malformed enrollment.json") }
+            let bs = doc.get_view("bootstrap").map({ move x => x.as_str() ?? "" }) ?? ""
+            if bs != "complete" {
+                fail tv.domain.TvError.Runtime("enrollment is not complete (bootstrap=${bs}); re-run enroll --commit")
+            }
             let er = read_str_arr(doc, "roots")
             let ee = read_str_arr(doc, "exclude_roots")
             let ep_list = read_str_arr(doc, "providers")

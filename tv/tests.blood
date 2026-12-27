@@ -347,8 +347,9 @@ test "tv02 failed batch does not advance cursor" {
             raw_bytes: Vec.filled<u8>(2, 123u8), native_json: .None, ems: Vec.new<tv.store.Emission>(),
         }
         let arr = [bad_rec]
+        let no_tps = Vec.new<tv.store.ToolPairUpdate>()
         let failed = try {
-            let _ = tv.store.commit_raw_batch(v, "r1", "s1", "0", "999", 0, arr, true, 0, "fp_new")?
+            let _ = tv.store.commit_raw_batch(v, "r1", "s1", "0", "999", 0, arr, true, 0, "fp_new", no_tps.view_of(), "", "")?
             false
         } catch { _ => true }
         assert failed
@@ -677,6 +678,12 @@ test "tv08 residual redaction bypasses closed in redact_text and export" {
             ("rk_test_0123456789abcdef", "rk_test_0123456789abcdef"),
             ("rk_live_fedcba9876543210", "rk_live_fedcba9876543210"),
             ("https://opaquetoken44@example.com/path", "opaquetoken44"),
+            ("Error: {\"password\":\"inlinejsonpw33\"}", "inlinejsonpw33"),
+            ("{\"api_key\":\"trailingjsonkey33\"} trailing", "trailingjsonkey33"),
+            ("\\\"password\\\":9876543210", "9876543210"),
+            ("\"password\":9876543210", "9876543210"),
+            ("app_encryption_key=enckeysecret33 aws_credentials=awscredsecret33", "enckeysecret33"),
+            ("log: \"x-api-key\": \"logxapikeysecret33\"", "logxapikeysecret33"),
         ]
         let i: u64 = 0
         while i < cases.len() {
@@ -699,6 +706,8 @@ test "tv08 residual redaction bypasses closed in redact_text and export" {
         assert !f_out.contains("foldedsecret1") && f_out.contains("next: safe")
         let esc_out = tv.redact.redact_text(cases[8].0, false, 0)
         assert !esc_out.contains("foo")
+        let kv_both = tv.redact.redact_text("app_encryption_key=enckeysecret33 aws_credentials=awscredsecret33", false, 0)
+        assert !kv_both.contains("enckeysecret33") && !kv_both.contains("awscredsecret33")
 
         // Verify export --include-raw also redacts all bypasses
         let td = mk_tmp("tv08exp")?
@@ -728,6 +737,407 @@ test "tv08 residual redaction bypasses closed in redact_text and export" {
         assert !bytes_contains(eb.view_of(), "AKIA1234567890ABCDEF")
         assert !bytes_contains(eb.view_of(), "yamlsecretline1")
         assert !bytes_contains(eb.view_of(), "foldedsecret1")
+        assert !bytes_contains(eb.view_of(), "awscredsecret33")
+        cleanup_tree(td)
+    }
+}
+
+// In-place encrypt-key --migrate (including >64KiB pre-existing plaintext blob) + non-migrate refusal + --allow-plaintext-fts
+test "encrypt-key migrate encrypts existing vault and refuses without flag" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("encmig")?
+        let vdir = "${td}/v"
+        let vdir_fts = "${td}/vfts"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let big = ""
+        let k: u64 = 0
+        while k < 700 { big.push("MIGRATEPAD0123456789MIGRATEPAD0123456789MIGRATEPAD0123456789MIGRATEPAD0123456789MIGRATEPAD0123456789"); k += 1 }
+        let line1 = "{\"type\":\"session\",\"id\":\"mig-s1\",\"timestamp\":\"2026-10-01T00:00:00.000Z\"}\n"
+        let line2 = "{\"type\":\"message\",\"id\":\"mig-m1\",\"role\":\"user\",\"content\":\"MIGRATE_SECRET_PHRASE_909 ${big}\"}\n"
+        let line3 = "{\"type\":\"message\",\"id\":\"mig-m2\",\"role\":\"assistant\",\"content\":\"reply acknowledging MIGRATE_SECRET_PHRASE_909\"}\n"
+        let content = "${line1}${line2}${line3}"
+        let cb: [u8] = content
+        tv.store.px_write_atomic_0600("${src}/mig.jsonl", cb, true)?
+
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "--json", "ingest", "--root", src.clone()]).code == 0
+
+        // Non-migrate MUST refuse on non-empty unencrypted vault
+        assert run_cli(["--vault", vdir.clone(), "encrypt-key"]).code != 0
+        // --allow-plaintext-fts without --migrate MUST fail with exit 2
+        assert run_cli(["--vault", vdir.clone(), "encrypt-key", "--allow-plaintext-fts"]).code == 2
+
+        // Migrate in-place (default: clears plaintext FTS/search_docs/turns.summary)
+        let mr = run_cli(["--vault", vdir.clone(), "--json", "encrypt-key", "--migrate"])
+        assert mr.code == 0
+        assert mr.output.contains("\"migrated\":true")
+        assert mr.output.contains("\"verify_ok\":true")
+
+        // Check SQLite invariants directly
+        let v = tv.store.vault_open(vdir.clone(), true)?
+        assert v.encrypted
+        assert tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM raw_records WHERE native_json IS NOT NULL OR payload_kind != 'blob_ref';")? == 0
+        assert tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM events WHERE payload_json NOT LIKE '{\"alg\":\"aes-256-gcm-v2\",\"blob_ref\":%';")? == 0
+        assert tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM search_docs;")? == 0
+        assert tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM search_fts;")? == 0
+        assert tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM turns WHERE summary IS NOT NULL;")? == 0
+        assert tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM blobs WHERE compression IS NULL OR compression != 'aes-256-gcm-v2';")? == 0
+        tv.store.vault_close(mut v)
+
+        // verify passes with zero encryption leaks
+        let vr = run_cli(["--vault", vdir.clone(), "--json", "verify"])
+        assert vr.code == 0
+        assert vr.output.contains("\"encryption_leaks\":0")
+        assert vr.output.contains("\"ok\":true")
+
+        // Secret absent from sqlite, wal, shm, AND encrypted blobs on disk!
+        let db_raw = tv.store.px_read_nofollow("${vdir}/vault.sqlite3", 67108864, true)?
+        assert !bytes_contains(db_raw.view_of(), "MIGRATE_SECRET_PHRASE_909")
+        if tv.store.px_exists("${vdir}/vault.sqlite3-wal") {
+            let wal_raw = tv.store.px_read_nofollow("${vdir}/vault.sqlite3-wal", 67108864, false)?
+            assert !bytes_contains(wal_raw.view_of(), "MIGRATE_SECRET_PHRASE_909")
+        }
+        if tv.store.px_exists("${vdir}/vault.sqlite3-shm") {
+            let shm_raw = tv.store.px_read_nofollow("${vdir}/vault.sqlite3-shm", 67108864, false)?
+            assert !bytes_contains(shm_raw.view_of(), "MIGRATE_SECRET_PHRASE_909")
+        }
+
+        // Recall still works via decrypted search & context-pack!
+        let sr = run_cli(["--vault", vdir.clone(), "--json", "search", "MIGRATE_SECRET_PHRASE_909"])
+        assert sr.code == 0
+        assert sr.output.contains("MIGRATE_SECRET_PHRASE_909")
+        let cp = run_cli(["--vault", vdir.clone(), "context-pack", "--native-session", "pi:latest", "--format", "json"])
+        assert cp.code == 0
+        assert cp.output.contains("MIGRATE_SECRET_PHRASE_909")
+
+        // Variant with --allow-plaintext-fts keeps search_docs populated and verifies cleanly
+        assert run_cli(["--vault", vdir_fts.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir_fts.clone(), "--json", "ingest", "--root", src]).code == 0
+        let mr2 = run_cli(["--vault", vdir_fts.clone(), "--json", "encrypt-key", "--migrate", "--allow-plaintext-fts"])
+        assert mr2.code == 0
+        let vf = tv.store.vault_open(vdir_fts.clone(), true)?
+        assert tv.store.sql_scalar_i64(vf.db, "SELECT COUNT(*) FROM search_docs;")? > 0
+        tv.store.vault_close(mut vf)
+        let vr2 = run_cli(["--vault", vdir_fts.clone(), "--json", "verify"])
+        assert vr2.code == 0
+        assert vr2.output.contains("\"ok\":true")
+        cleanup_tree(td)
+    }
+}
+
+// verify detects per-generation JSONL byte-range gaps and overlaps in ingest_batches
+test "verify detects jsonl batch byte range gap and overlap" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("bgap")?
+        let vdir = "${td}/v"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let data: [u8] = "{\"type\":\"session\",\"id\":\"bg-s1\"}\n{\"type\":\"message\",\"id\":\"m1\",\"role\":\"user\",\"content\":\"batch gap test\"}\n"
+        tv.store.px_write_atomic_0600("${src}/bg.jsonl", data, true)?
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+
+        let vr0 = run_cli(["--vault", vdir.clone(), "--json", "verify"])
+        assert vr0.code == 0
+        assert vr0.output.contains("\"batch_range_gaps\":0")
+
+        // Inject a byte-range gap AND an overlap into ingest_batches
+        let v = tv.store.vault_open(vdir.clone(), false)?
+        let sid = tv.store.sql_scalar_str(v.db, "SELECT source_id FROM ingest_batches LIMIT 1;")? ?? ""
+        let rid = tv.store.sql_scalar_str(v.db, "SELECT run_id FROM ingest_batches LIMIT 1;")? ?? ""
+        let prev_ca = tv.store.sql_scalar_str(v.db, "SELECT cursor_after FROM ingest_batches ORDER BY rowid DESC LIMIT 1;")? ?? "0"
+        let pa = std.num.parse_i64(prev_ca)?
+        let st_ins = tv.store.sql_prepare(v.db, "INSERT INTO ingest_batches(id,run_id,source_id,batch_index,cursor_before,cursor_after,stats_json,committed_at) VALUES(?1,?2,?3,?4,?5,?6,'{}','2099-01-01T00:00:00.000Z')")?
+        tv.store.sql_bind_text(st_ins, 1, "batch_gap_test")?
+        tv.store.sql_bind_text(st_ins, 2, rid)?
+        tv.store.sql_bind_text(st_ins, 3, sid)?
+        tv.store.sql_bind_i64(st_ins, 4, 99)?
+        tv.store.sql_bind_text(st_ins, 5, "${pa + 50}")?
+        tv.store.sql_bind_text(st_ins, 6, "${pa + 100}")?
+        tv.store.sql_step_done(v.db, st_ins)?
+        tv.store.sql_fin(st_ins)
+        tv.store.vault_close(mut v)
+
+        let vr1 = run_cli(["--vault", vdir.clone(), "--json", "verify"])
+        assert vr1.code == 3
+        assert vr1.output.contains("\"batch_range_gaps\":1")
+
+        // Inject an overlap right after
+        let v2 = tv.store.vault_open(vdir.clone(), false)?
+        let st_ov = tv.store.sql_prepare(v2.db, "INSERT INTO ingest_batches(id,run_id,source_id,batch_index,cursor_before,cursor_after,stats_json,committed_at) VALUES('batch_ov_test',?1,?2,100,'10','20','{}','2099-01-02T00:00:00.000Z')")?
+        tv.store.sql_bind_text(st_ov, 1, rid)?
+        tv.store.sql_bind_text(st_ov, 2, sid)?
+        tv.store.sql_step_done(v2.db, st_ov)?
+        tv.store.sql_fin(st_ov)
+        tv.store.vault_close(mut v2)
+
+        let vr2 = run_cli(["--vault", vdir.clone(), "--json", "verify"])
+        assert vr2.code == 3
+        assert vr2.output.contains("\"batch_range_gaps\":2")
+        cleanup_tree(td)
+    }
+}
+
+// enroll throttling (enrollment-attempts.json 0600) + --reset-attempts + --print-service / --install-service
+test "enroll throttling and service unit generation" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("enrthr")?
+        let vdir = "${td}/v"
+        let missing_root = "${td}/does-not-exist"
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+
+        // 5 failing commit attempts populate enrollment-attempts.json (0600)
+        let i: u64 = 0
+        while i < 5 {
+            let r = run_cli(["--vault", vdir.clone(), "enroll", "--commit", "--no-supervisor", "--root", missing_root.clone()])
+            assert r.code != 0
+            i += 1
+        }
+        let att_path = "${vdir}/enrollment-attempts.json"
+        assert tv.store.px_is_reg(att_path)
+        let att_meta = tv.store.px_lstat(att_path)
+        match att_meta {
+            .Some(m) => assert (m.mode & 63) == 0,
+            .None => assert false,
+        }
+
+        // 6th attempt is throttled!
+        let r6 = run_cli(["--vault", vdir.clone(), "enroll", "--commit", "--no-supervisor", "--root", missing_root.clone()])
+        assert r6.code != 0
+        assert r6.err_output.contains("throttled")
+
+        // --reset-attempts clears throttle; valid commit + --install-service writes owner-only unit inside vault/service/
+        assert run_cli(["--vault", vdir.clone(), "enroll", "--reset-attempts"]).code == 0
+        let ok_root = "${td}/pi"
+        tv.store.px_mkdir_0700(ok_root)?
+        let l: [u8] = "{\"type\":\"message\",\"id\":\"e1\",\"role\":\"user\",\"content\":\"enrolled ok\"}\n"
+        tv.store.px_write_atomic_0600("${ok_root}/ok.jsonl", l, true)?
+        let r_ok = run_cli(["--vault", vdir.clone(), "--json", "enroll", "--commit", "--install-service", "--service-platform", "macos", "--root", ok_root])
+        assert r_ok.code == 0
+        assert r_ok.output.contains("\"service_enabled\":false")
+        assert r_ok.output.contains("\"service_file\":")
+        let plist_path = "${vdir}/service/com.trace-vault.sync.plist"
+        assert tv.store.px_is_reg(plist_path)
+        match tv.store.px_lstat(plist_path) {
+            .Some(m) => assert (m.mode & 63) == 0,
+            .None => assert false,
+        }
+
+        // --print-service for macos launchd AND linux systemd
+        let pm = run_cli(["--vault", vdir.clone(), "enroll", "--print-service", "--service-platform", "macos", "--interval-secs", "120"])
+        assert pm.code == 0
+        assert pm.output.contains("<plist") && pm.output.contains("com.trace-vault.sync") && pm.output.contains("<integer>120</integer>")
+        let pl = run_cli(["--vault", vdir.clone(), "enroll", "--print-service", "--service-platform", "linux"])
+        assert pl.code == 0
+        assert pl.output.contains("[Unit]") && pl.output.contains("[Service]") && pl.output.contains("ExecStart=")
+        cleanup_tree(td)
+    }
+}
+
+// backup trailing slash, restore staging cleanup on failure, and manifest.blob_count mismatch rejection
+test "backup trailing slash and restore staging cleanup and blob_count check" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("bakres")?
+        let vdir = "${td}/v"
+        let bak = "${td}/bak"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let pad = ""
+        let k: u64 = 0
+        while k < 700 { pad.push("BACKUPBLOBPAD0123456789BACKUPBLOBPAD0123456789BACKUPBLOBPAD0123456789BACKUPBLOBPAD0123456789BACKUP"); k += 1 }
+        let s: [u8] = "{\"type\":\"session\",\"id\":\"b-s1\"}\n{\"type\":\"message\",\"id\":\"b-m1\",\"role\":\"user\",\"content\":\"${pad}\"}\n"
+        tv.store.px_write_atomic_0600("${src}/b.jsonl", s, true)?
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+
+        // Trailing slash stripped on backup --out
+        let br = run_cli(["--vault", vdir.clone(), "--json", "backup", "--out", "${bak}/"])
+        assert br.code == 0
+        assert tv.store.px_is_reg("${bak}/manifest.json")
+        assert tv.store.px_is_reg("${bak}/vault.sqlite3")
+
+        // Corrupt blob_count in manifest -> restore fails AND leaves zero .staging.* dirs!
+        let mb_orig = tv.store.px_read_nofollow("${bak}/manifest.json", 1048576, true)?
+        let ms_orig = std.text.from_utf8_slice(mb_orig.view_of())?
+        let ms_bad_cnt = ms_orig.replace("\"blob_count\":1", "\"blob_count\":99")
+        assert ms_bad_cnt != ms_orig
+        let mb_bad: [u8] = ms_bad_cnt
+        tv.store.px_write_atomic_0600("${bak}/manifest.json", mb_bad, false)?
+        let r_cnt = run_cli(["restore", "--from", "${bak}/", "--to", "${td}/r1/"])
+        assert r_cnt.code != 0
+        assert r_cnt.err_output.contains("blob_count")
+        let ents1 = tv.store.px_listdir(td)?
+        let e1: u64 = 0
+        while e1 < ents1.len() { assert !ents1[e1].contains(".staging."); e1 += 1 }
+
+        // Restore valid manifest, corrupt blob bytes -> restore fails AND leaves zero .staging.* dirs!
+        tv.store.px_write_atomic_0600("${bak}/manifest.json", mb_orig.view_of(), false)?
+        let shards = tv.store.px_listdir("${bak}/blobs")?
+        assert shards.len() > 0
+        let bfiles = tv.store.px_listdir("${bak}/blobs/${shards[0]}")?
+        assert bfiles.len() > 0
+        let bad_b: [u8] = "CORRUPT_BLOB_BYTES"
+        tv.store.px_write_atomic_0600("${bak}/blobs/${shards[0]}/${bfiles[0]}", bad_b, false)?
+        let r_blob = run_cli(["restore", "--from", bak.clone(), "--to", "${td}/r2"])
+        assert r_blob.code != 0
+        let ents2 = tv.store.px_listdir(td)?
+        let e2: u64 = 0
+        while e2 < ents2.len() { assert !ents2[e2].contains(".staging."); e2 += 1 }
+        cleanup_tree(td)
+    }
+}
+
+// Global flag loop must NOT intercept --version / --json when passed as option values or after '--', plus banner
+test "cli flag values not intercepted as global flags and banner" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("cliflag")?
+        let vdir = "${td}/v"
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+
+        // --version / --json as --session value on context-pack (must NOT print version!)
+        let c1 = run_cli(["--vault", vdir.clone(), "context-pack", "--session", "--version"])
+        assert c1.code == 5
+        assert !c1.output.contains("trace-vault 1.0.0")
+        let c2 = run_cli(["--vault", vdir.clone(), "context-pack", "--session", "--json"])
+        assert c2.code == 5
+
+        // --version / --json as --value on config --set
+        assert run_cli(["--vault", vdir.clone(), "config", "--set", "kv", "--value", "--version"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "config", "--get", "kv"]).output.trim() == "--version"
+        assert run_cli(["--vault", vdir.clone(), "config", "--set", "kj", "--value", "--json"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "config", "--get", "kj"]).output.trim() == "--json"
+
+        // --version as --root on ingest
+        let ing = run_cli(["--vault", vdir.clone(), "ingest", "--root", "--version"])
+        assert ing.code != 0
+        assert !ing.output.contains("trace-vault 1.0.0")
+
+        // search -- --version and search -- --json pass literals as positional query
+        let s1 = run_cli(["--vault", vdir.clone(), "search", "--", "--version"])
+        assert s1.code == 0 || !s1.output.contains("trace-vault 1.0.0")
+        assert !s1.output.contains("trace-vault 1.0.0")
+        let s2 = run_cli(["--vault", vdir.clone(), "search", "--", "--json"])
+        assert !s2.output.contains("trace-vault 1.0.0")
+
+        // banner subcommand and --help wordmark + --migrate listing
+        let b = run_cli(["banner"])
+        assert b.code == 0
+        assert b.output.contains("|_____|")
+        assert b.output.contains("trace-vault 1.0.0")
+        let h = run_cli(["--help"])
+        assert h.code == 0
+        assert h.output.contains("|_____|")
+        assert h.output.contains("banner")
+        assert h.output.contains("--migrate")
+        // --version remains compact & machine-safe
+        assert run_cli(["--version"]).output == "trace-vault 1.0.0\n"
+        // '--' before subcommand stops global flag parsing so --json is rejected by search
+        assert run_cli(["--vault", vdir.clone(), "--", "search", "--json"]).code == 2
+        cleanup_tree(td)
+    }
+}
+
+test "audit regression enroll control chars systemd dollar corrupt attempts sync bootstrap restore and watch" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("audreg")?
+        let vdir = "${td}/v"
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+
+        // 1. enroll rejects control chars / newlines in --vault and exe_path
+        let bad_v1 = run_cli(["--vault", "${td}/bad\nv", "enroll", "--print-service", "--service-platform", "linux"])
+        assert bad_v1.code == 2
+        let bad_v2 = run_cli(["--vault", "${td}/bad\rv", "enroll", "--print-service", "--service-platform", "macos"])
+        assert bad_v2.code == 2
+        let del_ch = std.text.from_utf8_slice([127u8])?
+        let bad_v3 = run_cli(["--vault", "${td}/bad${del_ch}v", "enroll", "--print-service", "--service-platform", "linux"])
+        assert bad_v3.code == 2
+        let nul_ch = std.text.from_utf8_slice([0u8])?
+        let r_exe_bad = try {
+            let _ = tv.ingest.render_service_unit("linux", vdir.clone(), 60, "/bin/tv\nExecStart=/bin/sh")?
+            false
+        } catch { tv.domain.TvError.Usage(_) => true, _ => false }
+        assert r_exe_bad
+        let r_exe_nul = try {
+            let _ = tv.ingest.render_service_unit("macos", vdir.clone(), 60, "/bin/tv${nul_ch}x")?
+            false
+        } catch { tv.domain.TvError.Usage(_) => true, _ => false }
+        assert r_exe_nul
+
+        // 2. systemd_quote escapes '$' as '$$'
+        let dollar = std.text.from_utf8_slice([36u8])?
+        let unit = tv.ingest.render_service_unit("linux", "${td}/v${dollar}dir", 60, "/bin/tv${dollar}BIN")?
+        let dd = "${dollar}${dollar}"
+        assert unit.contains("/bin/tv${dd}BIN")
+        assert unit.contains("${td}/v${dd}dir")
+
+        // 3. corrupt enrollment-attempts.json fails closed until --reset-attempts
+        let att_path = "${vdir}/enrollment-attempts.json"
+        let corrupt: [u8] = "{not-valid-json"
+        tv.store.px_write_atomic_0600(att_path, corrupt, false)?
+        let r_corrupt = run_cli(["--vault", vdir.clone(), "enroll", "--commit", "--no-supervisor"])
+        assert r_corrupt.code != 0
+        assert r_corrupt.err_output.contains("reset-attempts")
+        assert run_cli(["--vault", vdir.clone(), "enroll", "--reset-attempts"]).code == 0
+
+        // 4. sync --enrolled rejects bootstrap != "complete"
+        let inprog: [u8] = "{\"bootstrap\":\"in_progress\",\"exclude_roots\":[],\"providers\":[],\"roots\":[]}\n"
+        tv.store.px_write_atomic_0600("${vdir}/enrollment.json", inprog, false)?
+        let r_inprog = run_cli(["--vault", vdir.clone(), "sync", "--enrolled"])
+        assert r_inprog.code != 0
+        assert r_inprog.err_output.contains("not complete")
+
+        // 5. restore rejects missing blob_count on v2 manifest and duplicate rel_path
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let pad = ""
+        let k: u64 = 0
+        while k < 700 { pad.push("DUPBLOBPAD0123456789DUPBLOBPAD0123456789DUPBLOBPAD0123456789DUPBLOBPAD0123456789DUPBLOBPAD0123456789"); k += 1 }
+        let s: [u8] = "{\"type\":\"session\",\"id\":\"r-s1\"}\n{\"type\":\"message\",\"id\":\"r-m1\",\"role\":\"user\",\"content\":\"${pad}\"}\n"
+        tv.store.px_write_atomic_0600("${src}/r.jsonl", s, true)?
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+        let bak = "${td}/bak"
+        assert run_cli(["--vault", vdir.clone(), "--json", "backup", "--out", bak.clone()]).code == 0
+        let mb_orig = tv.store.px_read_nofollow("${bak}/manifest.json", 1048576, true)?
+        let ms_orig = std.text.from_utf8_slice(mb_orig.view_of())?
+
+        let ms_no_bc = ms_orig.replace("\"blob_count\":1,", "")
+        assert ms_no_bc != ms_orig
+        let mb_no_bc: [u8] = ms_no_bc
+        tv.store.px_write_atomic_0600("${bak}/manifest.json", mb_no_bc, false)?
+        let r_no_bc = run_cli(["restore", "--from", bak.clone(), "--to", "${td}/r_nobc"])
+        assert r_no_bc.code != 0
+        assert r_no_bc.err_output.contains("blob_count")
+
+        // Duplicate rel_path entry in blobs[]
+        let doc = std.json.Value.parse_bytes(mb_orig.view_of())?
+        match doc.get_view("blobs") {
+            .Some(arr) => match arr.at_view(0) {
+                .Some(bo) => {
+                    let h0 = bo.get_view("hash_hex").map({ move x => x.as_str() ?? "" }) ?? ""
+                    let rel0 = bo.get_view("rel_path").map({ move x => x.as_str() ?? "" }) ?? ""
+                    let ds0 = bo.get_view("disk_sha256").map({ move x => x.as_str() ?? "" }) ?? ""
+                    let dz0 = bo.get_view("disk_size_bytes").map({ move x => x.as_i64() ?? 0 }) ?? 0
+                    let dup_entry = "{\"disk_sha256\":${tv.domain.json_quote(ds0)},\"disk_size_bytes\":${dz0},\"hash_hex\":${tv.domain.json_quote(h0)},\"rel_path\":${tv.domain.json_quote(rel0)}}"
+                    let ms_dup = ms_orig.replace("\"blob_count\":1", "\"blob_count\":2").replace("\"blobs\":[", "\"blobs\":[${dup_entry},")
+                    let mb_dup: [u8] = ms_dup
+                    tv.store.px_write_atomic_0600("${bak}/manifest.json", mb_dup, false)?
+                    let r_dup = run_cli(["restore", "--from", bak.clone(), "--to", "${td}/r_dup"])
+                    assert r_dup.code != 0
+                    assert r_dup.err_output.contains("duplicate")
+                },
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+
+        // 6. watch --batch-size 0 and 4097 exit 2
+        assert run_cli(["--vault", vdir.clone(), "watch", "--once", "--batch-size", "0"]).code == 2
+        assert run_cli(["--vault", vdir.clone(), "watch", "--once", "--batch-size", "4097"]).code == 2
+
+        let ents = tv.store.px_listdir(td)?
+        let ei: u64 = 0
+        while ei < ents.len() { assert !ents[ei].contains(".staging."); ei += 1 }
         cleanup_tree(td)
     }
 }

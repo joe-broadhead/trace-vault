@@ -22,7 +22,7 @@ All playbooks assume **native sources are never modified**. Collect redacted sup
 1. `trace-vault verify --json` capture report.
 2. `backup --out ~/Backups/tv-$(date +%Y%m%d)`.
 3. Attempt `rebuild`; if still failing, restore backup to new path and compare.
-4. If blob missing after restore, ensure backup included `blobs-<id>/` sibling.
+4. If blob missing after restore, ensure the backup bundle directory contains `manifest.json`, `vault.sqlite3`, and `blobs/`.
 
 ## IR-4 — Stuck vault.lock
 
@@ -32,15 +32,15 @@ All playbooks assume **native sources are never modified**. Collect redacted sup
 
 ## IR-5 — Encryption key loss
 
-1. Unencrypted inline rows remain readable.
-2. Encrypted blobs are unrecoverable without key backup.
-3. Document key escrow outside the vault (password manager). No key recovery backdoor.
+1. For vaults encrypted with `TV02` (`encryption_scope = "full"`), raw payloads, event bodies, and redacted FTS (unless `--allow-plaintext-fts` was enabled) are unrecoverable without the master key. Operational metadata (`cwd`, `file_effects.path`, repo/source paths, hostname, username, tool names, model names, timestamps) remains plaintext in SQLite.
+2. Document key escrow outside the vault (password manager). No key recovery backdoor.
+3. For unencrypted legacy vaults migrating to encryption, use `trace-vault encrypt-key --migrate` only after taking a verified backup and escrowing the new key.
 
 ## IR-6 — Compromised dependency / release artifact
 
-1. `cargo deny check` / re-run CI.
+1. Run `make ci` (C shim LOC `< 1,000`, strict `-Werror`, `blood check --all-errors`, native + `ASan + UBSan` tests, `--strip-blame` release build, `make seal` zero-network check) and `./scripts/check_action_pins.sh`.
 2. Re-verify archive `.sha256` and `.sig` from `scripts/sign-release.sh`.
-3. Rebuild from known-good tag; revoke prior artifact hashes in release notes.
+3. Rebuild from a known-good tag (Blood `0.0.25`, zero third-party Blood deps; system libraries documented in `THIRD_PARTY_NOTICES.md`) and revoke prior artifact hashes in release notes.
 
 ## IR-7 — Retention / GC mistake
 
@@ -52,6 +52,6 @@ All playbooks assume **native sources are never modified**. Collect redacted sup
 
 | Sev | Example | Response |
 |-----|---------|----------|
-| P0 | Widespread data loss, source mutation | Stop ingest, backup, escalate to Joseph |
+| P0 | Widespread data loss, source mutation | Stop ingest, backup, escalate to repository maintainer |
 | P1 | Verify fail, key compromise | Same-day fix + regression fixture |
 | P2 | Single-provider parse bug | Adapter patch + fixture |
