@@ -1,37 +1,23 @@
 #!/usr/bin/env bash
-# Ensure VERSION, the workspace Cargo.toml, every crate manifest, and CHANGELOG agree.
+# Ensure VERSION, tv/package.blood, and tv/domain.blood TV_VERSION agree.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-version="$(tr -d '[:space:]' < VERSION)"
-if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "VERSION must be semver x.y.z (got: ${version})"
-  exit 1
-fi
-
-ws_version="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
-if [ "${ws_version}" != "${version}" ]; then
-  echo "Cargo.toml workspace version (${ws_version}) != VERSION (${version})"
-  exit 1
-fi
+ver="$(tr -d ' \t\r\n' < VERSION)"
+pkg_ver="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' tv/package.blood | head -n1)"
+dom_ver="$(sed -n 's/^pub const TV_VERSION: str = "\([^"]*\)".*/\1/p' tv/domain.blood | head -n1)"
 
 fail=0
-while IFS= read -r manifest; do
-  if grep -q '^version\.workspace = true' "${manifest}"; then
-    continue
-  fi
-  crate_version="$(awk -F'"' '/^version = "/ { print $2; exit }' "${manifest}")"
-  if [ -n "${crate_version}" ] && [ "${crate_version}" != "${version}" ]; then
-    echo "${manifest} version (${crate_version}) != VERSION (${version})"
-    fail=1
-  fi
-done < <(find crates -maxdepth 2 -name Cargo.toml | sort)
-[ "${fail}" -eq 0 ] || exit 1
-
-if ! grep -qE "^## \[${version}\]" CHANGELOG.md; then
-  echo "CHANGELOG.md missing ## [${version}] entry"
+if [[ "${pkg_ver}" != "${ver}" ]]; then
+  echo "tv/package.blood version (${pkg_ver}) != VERSION (${ver})"
+  fail=1
+fi
+if [[ "${dom_ver}" != "${ver}" ]]; then
+  echo "tv/domain.blood TV_VERSION (${dom_ver}) != VERSION (${ver})"
+  fail=1
+fi
+if [[ "${fail}" -ne 0 ]]; then
   exit 1
 fi
-
-echo "Version ${version} is consistent."
+echo "Version check OK (${ver})."
