@@ -2,15 +2,22 @@
 
 ## Full vault recovery
 
+`backup` writes a self-contained Blood bundle directory containing `manifest.json`, `vault.sqlite3`, and `blobs/`. The `--out` destination directory must not already exist.
+
 ```sh
-# 1. Backup (online)
-trace-vault --vault ~/.trace-vault backup --out ~/Backups/trace-vault
+# 1. Backup (online; creates a new bundle directory)
+trace-vault --vault ~/.trace-vault backup --out ~/Backups/tv-$(date +%Y%m%d)
 
-# 2. Note backup id from output; sibling blobs-<id>/ is required
+# 2. Bundle layout:
+#    ~/Backups/tv-YYYYMMDD/
+#      manifest.json
+#      vault.sqlite3
+#      blobs/<hh>/<sha256>
+#    (master.key is excluded unless --include-key-dangerously is passed.)
 
-# 3. Restore to new location
+# 3. Restore to a new or empty location (set TRACE_VAULT_KEY_FILE for encrypted backups)
 trace-vault --vault ~/.trace-vault restore \
-  --from ~/Backups/trace-vault/vault-backup-<id>.sqlite3 \
+  --from ~/Backups/tv-YYYYMMDD \
   --to /tmp/tv-restored
 
 # 4. Verify
@@ -22,7 +29,7 @@ trace-vault --vault /tmp/tv-restored rebuild
 
 1. Stop writers.
 2. Copy vault directory cold.
-3. Attempt open + migrate; if fail, restore last good backup.
+3. Attempt open + migrate; if fail, restore last good backup bundle.
 4. Re-ingest from native sources (idempotent) into clean vault if needed.
 
 ## Disk full
@@ -33,4 +40,4 @@ trace-vault --vault /tmp/tv-restored rebuild
 
 ## Schema upgrade failure
 
-Newer binary required if `user_version` ahead of build. Never force-downgrade `user_version`.
+Newer binary required if `schema_version` (`user_version`) is ahead of build. Never force-downgrade `user_version`.

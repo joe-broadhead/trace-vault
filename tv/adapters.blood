@@ -151,21 +151,20 @@ pub fn record_tool_call(mut tt: ToolTracker, mut r: tv.store.RawRec, sess_id: st
     }
 }
 
-pub fn pair_tool_result_db(db: u64, mut tt: ToolTracker, call_id: str, result_ev_id: str) needs { tv.native.TvSys } {
-    if call_id.len() == 0 { return }
-    let tid_opt = tt.pending_tid.get_view(call_id).map({ move x => x.clone() })
-    match tid_opt {
-        .Some(tid) => {
-            let st = try { tv.store.sql_prepare(db, "UPDATE tool_executions SET result_event_id=?1, status='completed' WHERE id=?2")? } catch { _ => return }
-            let _ = try {
-                tv.store.sql_bind_text(st, 1, result_ev_id)?
-                tv.store.sql_bind_text(st, 2, tid)?
-                tv.store.sql_step_done(db, st)?
-            } catch { _ => () }
-            tv.store.sql_fin(st)
-        },
-        .None => (),
+pub fn resolve_tool_pairs(tt: ToolTracker, pairs: [PairUpdate]) -> Vec<tv.store.ToolPairUpdate> {
+    let out = Vec.with_capacity<tv.store.ToolPairUpdate>(pairs.len())
+    let i: u64 = 0
+    while i < pairs.len() {
+        let cid = pairs[i].call_id
+        if cid.len() > 0 {
+            match tt.pending_tid.get_view(cid) {
+                .Some(tid) => out.push(tv.store.ToolPairUpdate { tid: tid.to_owned(), result_ev_id: pairs[i].result_ev_id.clone() }),
+                .None => (),
+            }
+        }
+        i += 1
     }
+    out
 }
 
 pub fn mk_quarantine_raw(install_id: str, source_id: str, coord: str, reason: str, observed_at: str, raw: [u8]) -> tv.store.RawRec needs { tv.native.TvSys } fails { tv.domain.TvError } {
@@ -579,12 +578,8 @@ fn flush_sq_batch(
     if batch.len() == 0 { return }
     let bi: u64 = 0
     while bi < batch.len() { tot_em += batch[bi].ems.len().to_i64(); bi += 1 }
-    let st = tv.store.commit_raw_batch(v, run_id, source_id, cursor_before, cursor_after, batch_idx, batch.view_of(), false, 0, "")?
-    let pi: u64 = 0
-    while pi < pairs.len() {
-        pair_tool_result_db(v.db, mut tt, pairs[pi].call_id, pairs[pi].result_ev_id)
-        pi += 1
-    }
+    let tps = resolve_tool_pairs(tt, pairs.view_of())
+    let st = tv.store.commit_raw_batch(v, run_id, source_id, cursor_before, cursor_after, batch_idx, batch.view_of(), false, 0, "", tps.view_of(), "", "")?
     pairs.clear()
     tot_ins += st.inserted
     tot_q += st.quarantined
@@ -1157,7 +1152,6 @@ pub fn check_jsonl_conformance(provider: str, content: [u8]) -> Result<i64, str>
     }
     if failed > 0 { return .Err("${provider}: ${failed} failed/quarantined lines") }
     if ok_lines == 0 || emitted == 0 { return .Err("${provider}: zero emitted items (unknown=${unknown})") }
-    if unknown > 0 && ok_lines == 0 { return .Err("${provider}: 100% unknown lines") }
     .Ok(emitted)
 }
 

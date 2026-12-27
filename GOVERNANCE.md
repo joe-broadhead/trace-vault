@@ -9,7 +9,7 @@ Architecture decisions live in `docs/adr/`.
 
 ## Release process
 1. CI green on `master`
-2. `./scripts/release-candidate.sh` produces `dist/`
+2. `make ci` builds `./tv/trace-vault` (`--release --opt z --lto full --strip-blame`) and runs all gates
 3. Evidence filled in `docs/release/RC_GATE.md`
 4. Joseph accepts or rejects the candidate
 5. Only Joseph may set repository public and publish packages

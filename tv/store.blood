@@ -77,10 +77,6 @@ pub fn sql_bind_text_nonempty(st: u64, idx: i32, s: str) needs { tv.native.TvSys
     if s.len() > 0 { sql_bind_text(st, idx, s)? } else { sql_bind_null(st, idx)? }
 }
 
-pub fn sql_bind_bytes(st: u64, idx: i32, b: [u8]) needs { tv.native.TvSys } fails { tv.domain.TvError } {
-    if tv.native.TvSys.sql_bind_text(st, idx, b) != 0 { fail tv.domain.TvError.Db("bind bytes failed") }
-}
-
 pub fn sql_step_done(db: u64, st: u64) needs { tv.native.TvSys } fails { tv.domain.TvError } {
     let rc = tv.native.TvSys.sql_step(st)
     if rc != tv.domain.SQL_DONE {
@@ -109,17 +105,6 @@ pub fn sql_col_str(st: u64, col: i32) -> str needs { tv.native.TvSys } {
 pub fn sql_col_opt_str(st: u64, col: i32) -> Option<str> needs { tv.native.TvSys } {
     if tv.native.TvSys.sql_col_type(st, col) == tv.domain.SQL_NULL { .None }
     else { .Some(sql_col_str(st, col)) }
-}
-
-pub fn sql_col_bytes_vec(st: u64, col: i32) -> Vec<u8> needs { tv.native.TvSys } {
-    if tv.native.TvSys.sql_col_type(st, col) == tv.domain.SQL_NULL { return Vec.new<u8>() }
-    let nb = tv.native.TvSys.sql_col_bytes(st, col)
-    if nb <= 0 { return Vec.new<u8>() }
-    let n = nb.to_u64()
-    let buf = Vec.filled<u8>(n, 0u8)
-    let got = tv.native.TvSys.sql_col_copy(st, col, mut buf.items.slice_mut(0, n))
-    if got <= 0 { return Vec.new<u8>() }
-    buf
 }
 
 pub fn sql_scalar_i64(db: u64, sql: str) -> i64 needs { tv.native.TvSys } fails { tv.domain.TvError } {
@@ -182,6 +167,24 @@ pub fn px_fstat(fd: i32) -> Option<FileMeta> needs { tv.native.TvSys } {
     let m = Vec.filled<i64>(6, 0i64)
     if tv.native.TvSys.px_fstat_fd(fd, mut m.items.slice_mut(0, 6)) != 0 { return .None }
     .Some(FileMeta { mode: m[0], size: m[1], mtime_ms: m[2], dev: m[3], ino: m[4], nlink: m[5] })
+}
+
+pub fn cleanup_tree(dir: str) needs { tv.native.TvSys } {
+    if !px_exists(dir) { return }
+    let meta = match px_lstat(dir) { .Some(m) => m, .None => return }
+    if (meta.mode & tv.domain.S_IFMT) == tv.domain.S_IFDIR {
+        let ents = try { px_listdir(dir)? } catch { _ => Vec.new<str>() }
+        let i: u64 = 0
+        while i < ents.len() {
+            cleanup_tree("${dir}/${ents[i]}")
+            i += 1
+        }
+        let db: [u8] = dir
+        let _ = tv.native.TvSys.px_rmdir(db)
+    } else {
+        let pb: [u8] = dir
+        let _ = tv.native.TvSys.px_unlink(pb)
+    }
 }
 
 pub fn px_exists(path: str) -> bool needs { tv.native.TvSys } {
@@ -536,8 +539,8 @@ pub fn vault_open(vault_dir: str, read_only: bool) -> Vault needs { std.sys.Env,
         if !px_is_reg(db_path) {
             fail tv.domain.TvError.Io("vault not initialized at ${vault_dir}")
         }
-        // NO immutable=1 — prevents TOCTOU corruption against concurrent writers!
-        db = sql_open_checked(db_path, true, 4096, 67108864, 5000)?
+        // Lean read-only cache/mmap to keep batch & query RSS tight
+        db = sql_open_checked(db_path, true, 4096, 0, 5000)?
         let ver = try { sql_scalar_i64(db, "PRAGMA user_version;")? } catch { e => { let _ = tv.native.TvSys.sql_close(db); fail e } }
         if ver > tv.domain.TV_SCHEMA_VERSION {
             let _ = tv.native.TvSys.sql_close(db)
@@ -553,7 +556,7 @@ pub fn vault_open(vault_dir: str, read_only: bool) -> Vault needs { std.sys.Env,
         lock_fd = tv.native.TvSys.px_flock_open(lb, 1)
         if lock_fd == -2 { fail tv.domain.TvError.Locked("vault lock is busy: ${vault_dir}") }
         if lock_fd < 0 { fail tv.domain.TvError.Io("cannot acquire vault.lock") }
-        db = try { sql_open_checked(db_path, false, 32768, 268435456, 10000)? } catch { e => { tv.native.TvSys.px_flock_close(lock_fd); fail e } }
+        db = try { sql_open_checked(db_path, false, 4096, 0, 10000)? } catch { e => { tv.native.TvSys.px_flock_close(lock_fd); fail e } }
         try { migrate_db(db)? } catch { e => { let _ = tv.native.TvSys.sql_close(db); tv.native.TvSys.px_flock_close(lock_fd); fail e } }
     }
 
@@ -782,6 +785,11 @@ pub struct RawRec {
     pub ems: Vec<Emission>,
 }
 
+pub struct ToolPairUpdate {
+    pub tid: str,
+    pub result_ev_id: str,
+}
+
 pub struct BatchStats {
     pub inserted: i64,
     pub quarantined: i64,
@@ -858,6 +866,9 @@ pub fn commit_raw_batch(
     update_cursor: bool,
     cur_gen: i64,
     cur_fp: str,
+    tool_pairs: [ToolPairUpdate],
+    pfx_key: str,
+    pfx_val: str,
 ) -> BatchStats needs { tv.native.TvSys } fails { tv.domain.TvError } {
     let now = tv.domain.now_rfc3339_ms()
     let ins: i64 = 0
@@ -1067,6 +1078,25 @@ pub fn commit_raw_batch(
             sql_fin(cs)
         }
 
+        if tool_pairs.len() > 0 {
+            let tp = sql_prepare(v.db, "UPDATE tool_executions SET result_event_id=?1, status='completed' WHERE id=?2")?
+            try {
+                let pi: u64 = 0
+                while pi < tool_pairs.len() {
+                    sql_reset(tp)?
+                    sql_bind_text(tp, 1, tool_pairs[pi].result_ev_id)?
+                    sql_bind_text(tp, 2, tool_pairs[pi].tid)?
+                    sql_step_done(v.db, tp)?
+                    pi += 1
+                }
+            } catch { e => { sql_fin(tp); fail e } }
+            sql_fin(tp)
+        }
+
+        if pfx_key.len() > 0 {
+            db_meta_set(v.db, "meta", pfx_key, pfx_val)?
+        }
+
         sql_exec(v.db, "COMMIT;")?
     } catch { e => {
         sql_fin(st_raw); sql_fin(st_sess); sql_fin(st_ev); sql_fin(st_edge)
@@ -1083,10 +1113,6 @@ pub fn commit_raw_batch(
 
 pub fn cmd_init(vault_dir: str, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
     try {
-        px_mkdir_0700(vault_dir)?
-        px_mkdir_0700("${vault_dir}/blobs")?
-        px_mkdir_0700("${vault_dir}/snapshots")?
-        px_mkdir_0700("${vault_dir}/keys")?
         let v = vault_open(vault_dir, false)?
         try {
             let now = tv.domain.now_rfc3339_ms()
@@ -1183,56 +1209,419 @@ pub fn cmd_status(vault_dir: str, as_json: bool) -> tv.domain.CmdResult needs { 
     } catch { e => tv.domain.err_out(e) }
 }
 
-pub fn cmd_encrypt_key(vault_dir: str, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+struct MigRaw {
+    id: str,
+    hhex: str,
+    pkind: str,
+    pjson: str,
+}
+
+struct MigEv {
+    id: str,
+    hhex: str,
+    pjson: str,
+}
+
+struct MigBlobMeta {
+    rel: str,
+    comp: Option<str>,
+}
+
+struct MigBlobWrite {
+    hhex: str,
+    rel: str,
+    plain_len: i64,
+}
+
+struct MigSwap {
+    staged_rel: str,
+    target_rel: str,
+    existed: bool,
+}
+
+struct EncKeySummary {
+    migrated: bool,
+    blobs_written: u64,
+    events_migrated: u64,
+    raw_migrated: u64,
+    fp: str,
+    kp: str,
+}
+
+fn hex_encode_bytes(data: [u8]) -> Vec<u8> {
+    let digits: [u8] = "0123456789abcdef"
+    let out = Vec.with_capacity<u8>(data.len() * 2)
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        out.push(digits[(b >> 4).to_u64()])
+        out.push(digits[(b & 15).to_u64()])
+        i += 1
+    }
+    out
+}
+
+fn unlink_staged_mig_files(blobs_dir: str, staged_rels: [str]) needs { tv.native.TvSys } {
+    let db_b: [u8] = blobs_dir
+    let i: u64 = 0
+    while i < staged_rels.len() {
+        let rb: [u8] = staged_rels[i]
+        let _ = tv.native.TvSys.px_openat_unlink(db_b, rb)
+        i += 1
+    }
+}
+
+fn write_pending_swaps_manifest(mig_bak: str, swaps: [MigSwap]) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(91)
+    let i: u64 = 0
+    while i < swaps.len() {
+        if i > 0 { buf.push_byte(44) }
+        let sw = swaps[i]
+        buf.push_str("{\"existed\":${if sw.existed { "true" } else { "false" }},\"staged_rel\":${tv.domain.json_quote(sw.staged_rel)},\"target_rel\":${tv.domain.json_quote(sw.target_rel)}}")
+        i += 1
+    }
+    buf.push_byte(93)
+    buf.push_byte(10)
+    px_write_atomic_0600("${mig_bak}/pending-swaps.json", buf.view_of(), false)?
+}
+
+pub fn cmd_encrypt_key(vault_dir: str, migrate: bool, allow_plaintext_fts: bool, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
     try {
+        if allow_plaintext_fts && !migrate {
+            fail tv.domain.TvError.Usage("--allow-plaintext-fts requires --migrate on encrypt-key")
+        }
         // Lock vault FIRST (fixes TV-13 TOCTOU & orphan key!)
         let v = vault_open(vault_dir, false)?
-        let res = try {
+        let summary = try {
             if v.encrypted { fail tv.domain.TvError.Crypto("vault is already encrypted (${v.enc_alg})") }
             let raw_cnt = sql_scalar_i64(v.db, "SELECT COUNT(*) FROM raw_records;")?
-            if raw_cnt > 0 {
-                fail tv.domain.TvError.Crypto("refusing to enable encryption on non-empty unencrypted vault (init a fresh encrypted vault and re-ingest)")
+            let ev_cnt = sql_scalar_i64(v.db, "SELECT COUNT(*) FROM events;")?
+            if !migrate && raw_cnt > 0 {
+                fail tv.domain.TvError.Crypto("refusing to enable encryption on non-empty unencrypted vault (pass --migrate for in-place encryption, or init a fresh encrypted vault and re-ingest)")
             }
+
             let kp = key_file_path(vault_dir)
             let key_bytes = Vec.filled<u8>(32, 0u8)
             let created = false
             if px_exists(kp) {
                 let raw = px_read_nofollow(kp, 4096, true)?
-                key_bytes = parse_master_key_bytes(raw.view_of())?
+                let parsed_res: std.Result<Vec<u8>, tv.domain.TvError> = try {
+                    .Ok(parse_master_key_bytes(raw.view_of())?)
+                } catch { e => .Err(e) }
                 tv.native.TvSys.crypto_cleanse(mut raw.items.slice_mut(0, raw.len()))
+                key_bytes = match parsed_res {
+                    .Ok(k) => k,
+                    .Err(e) => fail e,
+                }
             } else {
                 if tv.native.TvSys.crypto_random(mut key_bytes.items.slice_mut(0, 32)) != 0 {
+                    tv.native.TvSys.crypto_cleanse(mut key_bytes.items.slice_mut(0, key_bytes.len()))
                     fail tv.domain.TvError.Crypto("csprng failed")
                 }
-                let hx = tv.domain.hex_encode(key_bytes.view_of())
-                let hxb: [u8] = hx
+                let hx = hex_encode_bytes(key_bytes.view_of())
                 // Create exclusively with 0600, O_NOFOLLOW, fsync!
-                px_write_atomic_0600(kp, hxb, true)?
+                let w_res: std.Result<(), tv.domain.TvError> = try {
+                    px_write_atomic_0600(kp, hx.view_of(), true)?
+                    std.Result.Ok(())
+                } catch { e => .Err(e) }
+                tv.native.TvSys.crypto_cleanse(mut hx.items.slice_mut(0, hx.len()))
+                match w_res {
+                    .Ok(()) => (),
+                    .Err(e) => {
+                        tv.native.TvSys.crypto_cleanse(mut key_bytes.items.slice_mut(0, key_bytes.len()))
+                        fail e
+                    },
+                }
                 created = true
             }
-            let fp = key_fingerprint(key_bytes.view_of())?
-            tv.native.TvSys.crypto_cleanse(mut key_bytes.items.slice_mut(0, key_bytes.len()))
-            try {
-                sql_exec(v.db, "BEGIN IMMEDIATE;")?
-                db_meta_set(v.db, "encryption_meta", "algorithm", tv.domain.TV_ENC_ALG_V2)?
-                db_meta_set(v.db, "encryption_meta", "key_fingerprint", fp)?
-                db_meta_set(v.db, "encryption_meta", "encryption_scope", "full")?
-                db_meta_set(v.db, "encryption_meta", "allow_plaintext_fts", "0")?
-                db_audit(v.db, "encrypt_key", "{\"algorithm\":\"aes-256-gcm-v2\",\"key_fingerprint\":\"${fp}\"}")?
-                sql_exec(v.db, "COMMIT;")?
-            } catch { e => {
-                let _ = try { sql_exec(v.db, "ROLLBACK;")? } catch { _ => () }
+            let fp = try { key_fingerprint(key_bytes.view_of())? } catch { e => {
+                tv.native.TvSys.crypto_cleanse(mut key_bytes.items.slice_mut(0, key_bytes.len()))
                 if created { let kb: [u8] = kp; let _ = tv.native.TvSys.px_unlink(kb) }
                 fail e
             } }
-            if as_json {
-                "{\"algorithm\":\"aes-256-gcm-v2\",\"encryption_scope\":\"full\",\"key_fingerprint\":${tv.domain.json_quote(fp)},\"key_path\":${tv.domain.json_quote(kp)}}\n"
+
+            if !migrate {
+                tv.native.TvSys.crypto_cleanse(mut key_bytes.items.slice_mut(0, key_bytes.len()))
+                try {
+                    sql_exec(v.db, "BEGIN IMMEDIATE;")?
+                    db_meta_set(v.db, "encryption_meta", "algorithm", tv.domain.TV_ENC_ALG_V2)?
+                    db_meta_set(v.db, "encryption_meta", "key_fingerprint", fp)?
+                    db_meta_set(v.db, "encryption_meta", "encryption_scope", "full")?
+                    db_meta_set(v.db, "encryption_meta", "allow_plaintext_fts", "0")?
+                    db_audit(v.db, "encrypt_key", "{\"algorithm\":\"aes-256-gcm-v2\",\"key_fingerprint\":\"${fp}\"}")?
+                    sql_exec(v.db, "COMMIT;")?
+                } catch { e => {
+                    let _ = try { sql_exec(v.db, "ROLLBACK;")? } catch { _ => () }
+                    if created { let kb: [u8] = kp; let _ = tv.native.TvSys.px_unlink(kb) }
+                    fail e
+                } }
+                EncKeySummary { migrated: false, blobs_written: 0, events_migrated: 0, raw_migrated: 0, fp, kp }
             } else {
-                "encryption enabled (aes-256-gcm-v2, scope=full, key_fingerprint=${fp}); key at ${kp}\n"
+                let blobs_dir = "${v.vault_dir}/blobs"
+                let mig_bak = "${v.vault_dir}/snapshots/enc-mig-${tv.domain.uuid_v4()?}"
+                let staged_rels = Vec.new<str>()
+                let swaps = Vec.new<MigSwap>()
+                let wrote_blobs = Vec.new<MigBlobWrite>()
+                let done_hashes = std.Set.new<str>()
+                let raw_updates = Vec.new<MigRaw>()
+                let ev_updates = Vec.new<MigEv>()
+                let mig_bak_made = false
+                let now = tv.domain.now_rfc3339_ms()
+                let _ = raw_cnt
+                let _ = ev_cnt
+
+                let mig_ok: std.Result<(), tv.domain.TvError> = try {
+                    // Snapshot existing blobs metadata for decoding existing blob_ref records
+                    let blob_meta = std.Map.new<str, MigBlobMeta>()
+                    let sb = sql_prepare(v.db, "SELECT hash_hex, path, compression FROM blobs")?
+                    try {
+                        while sql_step(v.db, sb)? {
+                            let bh = sql_col_str(sb, 0)
+                            blob_meta.insert(bh, MigBlobMeta { rel: sql_col_str(sb, 1), comp: sql_col_opt_str(sb, 2) })
+                        }
+                    } catch { e => { sql_fin(sb); fail e } }
+                    sql_fin(sb)
+
+                    // 1. Validate & stage encrypted raw_records blobs to .tv02.mig sidecars (live blobs untouched!)
+                    let raws = Vec.new<MigRaw>()
+                    let sr = sql_prepare(v.db, "SELECT id, content_hash_hex, payload_kind, payload_json FROM raw_records ORDER BY id")?
+                    try {
+                        while sql_step(v.db, sr)? {
+                            raws.push(MigRaw { id: sql_col_str(sr, 0), hhex: sql_col_str(sr, 1), pkind: sql_col_str(sr, 2), pjson: sql_col_str(sr, 3) })
+                        }
+                    } catch { e => { sql_fin(sr); fail e } }
+                    sql_fin(sr)
+
+                    let ri: u64 = 0
+                    while ri < raws.len() {
+                        let rr = raws[ri]
+                        let pt = if rr.pkind == "inline" {
+                            let c = std.json.Cursor.new(rr.pjson)
+                            let enc = try { c.opt_str("encoding")? } catch { _ => .None }
+                            let b64 = try { c.opt_str("bytes_b64")? } catch { _ => .None }
+                            let is_hx = match enc { .Some(e) => e == "hex", .None => false }
+                            match b64 {
+                                .Some(s) => {
+                                    if !is_hx { fail tv.domain.TvError.VerifyFail("unsupported inline encoding during migrate for raw_record ${rr.id}") }
+                                    let sb_bytes: [u8] = s
+                                    tv.domain.hex_decode(sb_bytes)?
+                                },
+                                .None => fail tv.domain.TvError.VerifyFail("missing bytes_b64 during migrate for raw_record ${rr.id}"),
+                            }
+                        } else if rr.pkind == "blob_ref" {
+                            let rel_use = match blob_meta.get_view(rr.hhex) {
+                                .Some(bm) => bm.rel.clone(),
+                                .None => tv.domain.rel_blob_path(rr.hhex)?,
+                            }
+                            let comp_use: Option<str> = match blob_meta.get_view(rr.hhex) {
+                                .Some(bm) => bm.comp.clone(),
+                                .None => .None,
+                            }
+                            read_blob_plain(v, rr.hhex, rel_use, comp_use, rr.hhex)?
+                        } else {
+                            fail tv.domain.TvError.VerifyFail("unsupported payload_kind during migrate: ${rr.pkind}")
+                        }
+                        let got_sha = tv.domain.sha256_hex(pt.view_of())?
+                        if got_sha != rr.hhex {
+                            fail tv.domain.TvError.VerifyFail("raw_record hash mismatch during migrate: ${rr.id}")
+                        }
+                        let rel = tv.domain.rel_blob_path(rr.hhex)?
+                        if done_hashes.insert(rr.hhex.clone()) {
+                            let aad = make_aad(v.vault_id, rr.hhex, rr.hhex, tv.domain.TV_ENC_ALG_V2)
+                            let ct = aead_encrypt(key_bytes.view_of(), aad, pt.view_of())?
+                            let staged_rel = "${rel}.tv02.mig"
+                            staged_rels.push(staged_rel.clone())
+                            let _ = px_openat_write_0600(blobs_dir, staged_rel, ct.view_of(), false)?
+                            let existed = px_exists("${blobs_dir}/${rel}")
+                            if existed {
+                                if !mig_bak_made { px_mkdir_0700(mig_bak)?; mig_bak_made = true }
+                                let old_disk = px_openat_read(blobs_dir, rel, tv.domain.TV_MAX_BLOB_READ_BYTES)?
+                                let _ = px_openat_write_0600(mig_bak, rel, old_disk.view_of(), true)?
+                            }
+                            swaps.push(MigSwap { staged_rel, target_rel: rel.clone(), existed })
+                            wrote_blobs.push(MigBlobWrite { hhex: rr.hhex.clone(), rel: rel.clone(), plain_len: pt.len().to_i64() })
+                        }
+                        let new_pj = "{\"alg\":\"aes-256-gcm-v2\",\"blob\":${tv.domain.json_quote(rel)},\"hash_algo\":\"sha256\",\"hash_hex\":${tv.domain.json_quote(rr.hhex)},\"size_bytes\":${pt.len()}}"
+                        raw_updates.push(MigRaw { id: rr.id.clone(), hhex: rr.hhex.clone(), pkind: "blob_ref", pjson: new_pj })
+                        ri += 1
+                    }
+
+                    // 2. Validate & stage encrypted events blobs to .tv02.mig sidecars
+                    let evs = Vec.new<MigEv>()
+                    let se = sql_prepare(v.db, "SELECT id, content_hash_hex, payload_json FROM events ORDER BY id")?
+                    try {
+                        while sql_step(v.db, se)? {
+                            evs.push(MigEv { id: sql_col_str(se, 0), hhex: sql_col_str(se, 1), pjson: sql_col_str(se, 2) })
+                        }
+                    } catch { e => { sql_fin(se); fail e } }
+                    sql_fin(se)
+
+                    let ei: u64 = 0
+                    while ei < evs.len() {
+                        let ev = evs[ei]
+                        if ev.pjson.starts_with("{\"alg\":\"aes-256-gcm-v2\",\"blob_ref\":") {
+                            fail tv.domain.TvError.VerifyFail("event already encrypted in unencrypted vault: ${ev.id}")
+                        }
+                        let pb: [u8] = ev.pjson
+                        let got_sha = tv.domain.sha256_hex(pb)?
+                        if got_sha != ev.hhex {
+                            fail tv.domain.TvError.VerifyFail("event hash mismatch during migrate: ${ev.id}")
+                        }
+                        let rel = tv.domain.rel_blob_path(ev.hhex)?
+                        if done_hashes.insert(ev.hhex.clone()) {
+                            let aad = make_aad(v.vault_id, ev.hhex, ev.hhex, tv.domain.TV_ENC_ALG_V2)
+                            let ct = aead_encrypt(key_bytes.view_of(), aad, pb)?
+                            let staged_rel = "${rel}.tv02.mig"
+                            staged_rels.push(staged_rel.clone())
+                            let _ = px_openat_write_0600(blobs_dir, staged_rel, ct.view_of(), false)?
+                            let existed = px_exists("${blobs_dir}/${rel}")
+                            if existed {
+                                if !mig_bak_made { px_mkdir_0700(mig_bak)?; mig_bak_made = true }
+                                let old_disk = px_openat_read(blobs_dir, rel, tv.domain.TV_MAX_BLOB_READ_BYTES)?
+                                let _ = px_openat_write_0600(mig_bak, rel, old_disk.view_of(), true)?
+                            }
+                            swaps.push(MigSwap { staged_rel, target_rel: rel.clone(), existed })
+                            wrote_blobs.push(MigBlobWrite { hhex: ev.hhex.clone(), rel: rel.clone(), plain_len: pb.len().to_i64() })
+                        }
+                        let new_pj = "{\"alg\":\"aes-256-gcm-v2\",\"blob_ref\":${tv.domain.json_quote(rel)},\"bytes\":${pb.len()},\"hash_hex\":${tv.domain.json_quote(ev.hhex)}}"
+                        ev_updates.push(MigEv { id: ev.id.clone(), hhex: ev.hhex.clone(), pjson: new_pj })
+                        ei += 1
+                    }
+
+                    // Record pending swaps manifest before DB COMMIT
+                    if !mig_bak_made { px_mkdir_0700(mig_bak)?; mig_bak_made = true }
+                    write_pending_swaps_manifest(mig_bak, swaps.view_of())?
+
+                    // 3. Commit all DB changes atomically (live blobs are still untouched!)
+                    sql_exec(v.db, "BEGIN IMMEDIATE;")?
+                    try {
+                        let st_b = sql_prepare(v.db, "INSERT OR REPLACE INTO blobs(hash_algo,hash_hex,size_bytes,compression,path,created_at) VALUES('sha256',?1,?2,'aes-256-gcm-v2',?3,?4)")?
+                        try {
+                            let bi: u64 = 0
+                            while bi < wrote_blobs.len() {
+                                let wb = wrote_blobs[bi]
+                                sql_reset(st_b)?
+                                sql_bind_text(st_b, 1, wb.hhex)?
+                                sql_bind_i64(st_b, 2, wb.plain_len)?
+                                sql_bind_text(st_b, 3, wb.rel)?
+                                sql_bind_text(st_b, 4, now)?
+                                sql_step_done(v.db, st_b)?
+                                bi += 1
+                            }
+                        } catch { e => { sql_fin(st_b); fail e } }
+                        sql_fin(st_b)
+
+                        let st_ur = sql_prepare(v.db, "UPDATE raw_records SET payload_kind='blob_ref', native_json=NULL, payload_json=?1 WHERE id=?2")?
+                        try {
+                            let ui: u64 = 0
+                            while ui < raw_updates.len() {
+                                sql_reset(st_ur)?
+                                sql_bind_text(st_ur, 1, raw_updates[ui].pjson)?
+                                sql_bind_text(st_ur, 2, raw_updates[ui].id)?
+                                sql_step_done(v.db, st_ur)?
+                                ui += 1
+                            }
+                        } catch { e => { sql_fin(st_ur); fail e } }
+                        sql_fin(st_ur)
+
+                        let st_ue = sql_prepare(v.db, "UPDATE events SET payload_json=?1 WHERE id=?2")?
+                        try {
+                            let ui: u64 = 0
+                            while ui < ev_updates.len() {
+                                sql_reset(st_ue)?
+                                sql_bind_text(st_ue, 1, ev_updates[ui].pjson)?
+                                sql_bind_text(st_ue, 2, ev_updates[ui].id)?
+                                sql_step_done(v.db, st_ue)?
+                                ui += 1
+                            }
+                        } catch { e => { sql_fin(st_ue); fail e } }
+                        sql_fin(st_ue)
+
+                        if !allow_plaintext_fts {
+                            sql_exec(v.db, "DELETE FROM search_fts;DELETE FROM search_docs;UPDATE turns SET summary=NULL;")?
+                        }
+
+                        // Ensure no leftover unencrypted blob rows exist before committing
+                        let unenc_blobs = sql_scalar_i64(v.db, "SELECT COUNT(*) FROM blobs WHERE compression IS NULL OR compression != 'aes-256-gcm-v2';")?
+                        if unenc_blobs > 0 {
+                            fail tv.domain.TvError.Crypto("found ${unenc_blobs} unencrypted blob rows (run gc first before --migrate)")
+                        }
+
+                        let fts_flag = if allow_plaintext_fts { "1" } else { "0" }
+                        db_meta_set(v.db, "encryption_meta", "algorithm", tv.domain.TV_ENC_ALG_V2)?
+                        db_meta_set(v.db, "encryption_meta", "key_fingerprint", fp)?
+                        db_meta_set(v.db, "encryption_meta", "encryption_scope", "full")?
+                        db_meta_set(v.db, "encryption_meta", "allow_plaintext_fts", fts_flag)?
+                        db_audit(v.db, "encrypt_key_migrate", "{\"algorithm\":\"aes-256-gcm-v2\",\"allow_plaintext_fts\":${if allow_plaintext_fts { "true" } else { "false" }},\"blobs_written\":${wrote_blobs.len()},\"events_migrated\":${ev_updates.len()},\"key_fingerprint\":\"${fp}\",\"raw_migrated\":${raw_updates.len()}}")?
+                        sql_exec(v.db, "COMMIT;")?
+                    } catch { e => {
+                        let _ = try { sql_exec(v.db, "ROLLBACK;")? } catch { _ => () }
+                        fail e
+                    } }
+                    std.Result.Ok(())
+                } catch { e => .Err(e) }
+
+                tv.native.TvSys.crypto_cleanse(mut key_bytes.items.slice_mut(0, key_bytes.len()))
+                match mig_ok {
+                    .Err(e) => {
+                        // Failure before COMMIT: remove only staged .tv02.mig files; live blobs were never modified!
+                        unlink_staged_mig_files(blobs_dir, staged_rels.view_of())
+                        cleanup_tree(mig_bak)
+                        if created { let kb: [u8] = kp; let _ = tv.native.TvSys.px_unlink(kb) }
+                        fail e
+                    },
+                    .Ok(()) => (),
+                }
+
+                // 4. Atomically rename each staged .tv02.mig blob into place; delete backup ONLY after all renames succeed!
+                let si: u64 = 0
+                while si < swaps.len() {
+                    let sw = swaps[si]
+                    let src_b: [u8] = "${blobs_dir}/${sw.staged_rel}"
+                    let dst_b: [u8] = "${blobs_dir}/${sw.target_rel}"
+                    if tv.native.TvSys.px_rename(src_b, dst_b) != 0 {
+                        // Keep mig_bak (with pending-swaps.json & backups) and remaining .tv02.mig files intact!
+                        fail tv.domain.TvError.Io("post-commit blob rename failed for ${sw.target_rel}; backup and pending-swaps.json preserved at ${mig_bak}")
+                    }
+                    si += 1
+                }
+
+                // Clean backup staging, VACUUM to scrub freed plaintext pages, and truncate WAL!
+                cleanup_tree(mig_bak)
+                sql_exec(v.db, "VACUUM;")?
+                if tv.native.TvSys.sql_wal_checkpoint_truncate(v.db) != 0 {
+                    fail tv.domain.TvError.Db("WAL checkpoint truncate failed after encrypt-key --migrate")
+                }
+                EncKeySummary {
+                    migrated: true,
+                    blobs_written: wrote_blobs.len(),
+                    events_migrated: ev_updates.len(),
+                    raw_migrated: raw_updates.len(),
+                    fp,
+                    kp,
+                }
             }
         } catch { e => { vault_close(mut v); fail e } }
         vault_close(mut v)
-        tv.domain.ok_out(res)
+        if summary.migrated {
+            let vr = tv.ops.cmd_verify(vault_dir, false, false, true)
+            if vr.code != 0 && vr.code != 2 {
+                fail tv.domain.TvError.VerifyFail("post-migration verify failed (code=${vr.code}): ${vr.output}")
+            }
+            let verify_ok = vr.output.contains("\"ok\":true")
+            if as_json {
+                tv.domain.ok_out("{\"algorithm\":\"aes-256-gcm-v2\",\"allow_plaintext_fts\":${if allow_plaintext_fts { "true" } else { "false" }},\"blobs_written\":${summary.blobs_written},\"encryption_scope\":\"full\",\"events_migrated\":${summary.events_migrated},\"key_fingerprint\":${tv.domain.json_quote(summary.fp)},\"key_path\":${tv.domain.json_quote(summary.kp)},\"migrated\":true,\"raw_migrated\":${summary.raw_migrated},\"verify_ok\":${if verify_ok { "true" } else { "false" }}}\n")
+            } else {
+                tv.domain.ok_out("migrated vault to aes-256-gcm-v2 (raw=${summary.raw_migrated} events=${summary.events_migrated} blobs=${summary.blobs_written} key_fingerprint=${summary.fp} allow_plaintext_fts=${if allow_plaintext_fts { "true" } else { "false" }} verify_ok=${if verify_ok { "true" } else { "false" }}); key at ${summary.kp}\n")
+            }
+        } else {
+            if as_json {
+                tv.domain.ok_out("{\"algorithm\":\"aes-256-gcm-v2\",\"encryption_scope\":\"full\",\"key_fingerprint\":${tv.domain.json_quote(summary.fp)},\"key_path\":${tv.domain.json_quote(summary.kp)}}\n")
+            } else {
+                tv.domain.ok_out("encryption enabled (aes-256-gcm-v2, scope=full, key_fingerprint=${summary.fp}); key at ${summary.kp}\n")
+            }
+        }
     } catch { e => tv.domain.err_out(e) }
 }
 

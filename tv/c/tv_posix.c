@@ -109,7 +109,7 @@ static int split_parent_file(const char *full, char *dir, size_t dcap, const cha
 static int64_t read_fd_b(int fd, size_t max_b, int32_t owner_only, uint8_t *out, size_t cap) {
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
-    if (owner_only && (st.st_mode & 0077) != 0) return -3;
+    if (owner_only && ((st.st_mode & 0077) != 0 || st.st_uid != getuid())) return -3;
     if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)max_b) return -2;
     size_t sz = (size_t)st.st_size;
     if (cap < sz) return (int64_t)sz;
@@ -126,6 +126,7 @@ static int64_t read_fd_b(int fd, size_t max_b, int32_t owner_only, uint8_t *out,
 int32_t tv_px_mkdir_0700(const uint8_t *p, size_t n) {
     char b[4096]; struct stat st;
     if (dup_p(p, n, b, sizeof b) != 0) return -1;
+    while (n > 1 && b[n - 1] == '/') b[--n] = '\0';
     for (size_t i = 1; i < n; i++) if (b[i] == '/' && b[i - 1] != '/') {
         b[i] = '\0';
         if (stat(b, &st) != 0) { if (mkdir(b, (mode_t)0700) != 0 && errno != EEXIST) return -1; }

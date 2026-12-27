@@ -2,8 +2,6 @@ namespace tv.domain
 
 pub const TV_VERSION: str = "1.0.0"
 pub const TV_SCHEMA_VERSION: i64 = 5
-pub const TV_ADAPTER_API_VERSION: str = "0.1.0"
-pub const TV_DERIVATION_VERSION: str = "1"
 pub const TV_INLINE_THRESHOLD: u64 = 65536
 pub const TV_MAX_RECORD_BYTES: u64 = 16777216
 pub const TV_MAX_ZSTD_OUT_BYTES: u64 = 67108864
@@ -14,10 +12,6 @@ pub const TV_ENC_ALG_V2: str = "aes-256-gcm-v2"
 
 pub const SQL_ROW: i32 = 100
 pub const SQL_DONE: i32 = 101
-pub const SQL_INTEGER: i32 = 1
-pub const SQL_FLOAT: i32 = 2
-pub const SQL_TEXT: i32 = 3
-pub const SQL_BLOB: i32 = 4
 pub const SQL_NULL: i32 = 5
 
 pub const S_IFMT: i64 = 61440
@@ -191,25 +185,30 @@ pub fn uuid_v4() -> str needs { tv.native.TvSys } fails { TvError } {
 pub fn json_push_escaped(mut out: std.bytes.Bytes, s: [u8]) {
     let digits: [u8] = "0123456789abcdef"
     out.push_byte(34) // '"'
+    let run: u64 = 0
     let i: u64 = 0
-    while i < s.len() {
+    let n = s.len()
+    while i < n {
         let c = s[i]
-        if c == 34 { out.push_str("\\\"") }
-        else if c == 92 { out.push_str("\\\\") }
-        else if c == 8 { out.push_str("\\b") }
-        else if c == 12 { out.push_str("\\f") }
-        else if c == 10 { out.push_str("\\n") }
-        else if c == 13 { out.push_str("\\r") }
-        else if c == 9 { out.push_str("\\t") }
-        else if c < 32 {
-            out.push_str("\\u00")
-            out.push_byte(digits[((c.to_u64()) >> 4) & 15])
-            out.push_byte(digits[(c.to_u64()) & 15])
-        } else {
-            out.push_byte(c)
+        if c == 34 || c == 92 || c < 32 {
+            if i > run { out.push_bytes(s[run..i]) }
+            if c == 34 { out.push_str("\\\"") }
+            else if c == 92 { out.push_str("\\\\") }
+            else if c == 8 { out.push_str("\\b") }
+            else if c == 12 { out.push_str("\\f") }
+            else if c == 10 { out.push_str("\\n") }
+            else if c == 13 { out.push_str("\\r") }
+            else if c == 9 { out.push_str("\\t") }
+            else {
+                out.push_str("\\u00")
+                out.push_byte(digits[((c.to_u64()) >> 4) & 15])
+                out.push_byte(digits[(c.to_u64()) & 15])
+            }
+            run = i + 1
         }
         i += 1
     }
+    if n > run { out.push_bytes(s[run..n]) }
     out.push_byte(34) // '"'
 }
 
@@ -272,10 +271,6 @@ pub fn id_from_parts(kind: str, parts: [str]) -> str needs { tv.native.TvSys } f
 }
 
 // ---- RFC 3339 timestamps (civil calendar algorithm, zero libc tz races) ----
-
-fn is_leap(y: i64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
-}
 
 fn push_pad2(mut out: std.bytes.Bytes, v: i64) {
     let u = if v < 0 { 0i64 } else { v }
@@ -562,17 +557,6 @@ pub fn parse_handoff_marker(text: str) -> Option<HandoffMarker> {
 
 // ---- Path helpers ----
 
-pub fn path_is_safe_segment(s: str) -> bool {
-    let b: [u8] = s
-    if b.len() == 0 || s == "." || s == ".." { return false }
-    let i: u64 = 0
-    while i < b.len() {
-        if b[i] == 0 || b[i] == 47 { return false }
-        i += 1
-    }
-    true
-}
-
 pub fn has_dotdot_segment(path: str) -> bool {
     let parts = path.split("/")
     let i: u64 = 0
@@ -590,6 +574,12 @@ pub fn portable_path(path: str, home: str) -> str {
         if rest.starts_with("/") { return "~${rest}" }
     }
     path.clone()
+}
+
+pub fn strip_trailing_slash(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == 47 { end -= 1 }
+    if end == p.len() { p.clone() } else { p[0..end].clone() }
 }
 
 pub fn path_under_dir(path: str, root: str) -> bool {

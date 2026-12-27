@@ -2,44 +2,46 @@
 
 CI is defined in [`.github/workflows/ci.yml`](https://github.com/joe-broadhead/trace-vault/blob/master/.github/workflows/ci.yml).
 It runs on every push to `master` and every pull request. All third-party
-actions are pinned to a full commit SHA (`scripts/check_action_pins.sh` enforces
-this), and the workflow requests only `contents: read`.
+actions are pinned to a full commit SHA, and remote toolchain installers are
+SHA-256 verified (`scripts/check_action_pins.sh` enforces both). The workflow
+requests only `contents: read`.
 
 ## Jobs
 
 | Job | Runner | What it proves |
 |-----|--------|----------------|
-| `test` | ubuntu | The full Linux gate set — fmt/clippy, version/pin/dep checks, tests, CLI smoke, SBOM, `cargo deny`, soak, dogfood, fixture accounting, kill harness, and RC/backup drills (see the workflow) |
-| `docs` | ubuntu | `mkdocs build --strict` (the site correctness gate) |
-| `msrv` | ubuntu | `cargo check` on the declared MSRV (`rust-version`) |
-| `dual-build` | ubuntu | byte-identical release builds across two build invocations |
-| `macos` | macos | test + release build + package/clean-install smoke |
-| `windows` | windows | experimental test + release build (`continue-on-error`) |
+| `blood (ubuntu-latest)` | ubuntu | Pinned Blood `0.0.25` install (SHA-256 verified), `tv/c/` LOC `< 1,000` gate, strict `clang -Werror`, `blood check --all-errors`, native tests, `ASan + UBSan`, `--release --opt z --lto full --strip-blame` build, zero-network symbol seal (`nm -u`), `--version`, conformance, and CLI smoke |
+| `blood (macos-latest)` | macos | Same full Blood `0.0.25` gate suite on macOS (`aarch64-apple-darwin`) |
+| `docs & hygiene` | ubuntu | `scripts/check_action_pins.sh`, `scripts/version_check.sh`, and `mkdocs build --strict` |
+
+Required branch-protection checks on `master` are `blood (ubuntu-latest)` and
+`blood (macos-latest)` (see [`BRANCH_PROTECTION.md`](../release/BRANCH_PROTECTION.md)).
 
 The documentation is **also** deployed by
 [`.github/workflows/docs.yml`](https://github.com/joe-broadhead/trace-vault/blob/master/.github/workflows/docs.yml)
-to GitHub Pages on every push to `master`. A later public visibility change
-deploys once more. Private dogfood counts and the ship-track status page
-are excluded from that site. The `docs` job above is the required
-correctness check, and the workflow is the deployment.
+to GitHub Pages on every push to `master`.
 
 ## Local equivalents
 
-`make ci` runs the core gate set (see the `ci` target in the `Makefile`),
-and `make smoke` runs the CLI end-to-end path. The exact command list is the
-[high-signal commands](agents.md) block on the Agents page.
+`make ci` runs the core gate set (`check`, `test`, `sanitize`, `seal`,
+`conformance`, `smoke`), and `make smoke` runs the CLI end-to-end path against
+`fixtures/providers`. See [AGENTS.md](agents.md) for the full command list.
 
-## Reproducing the expensive gates
+## Reproducing the extended drills
 
 ```sh
-SOAK_CYCLES=20 TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/soak.sh
-TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/dogfood-qualify.sh /tmp/dogfood.json
-TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/rc-drills.sh /tmp/rc-drills.json
-./scripts/dual-build-compare.sh /tmp/dual-build.json
+make build
+SOAK_CYCLES=20 TRACE_VAULT_BIN=./tv/trace-vault ./scripts/soak.sh
+TRACE_VAULT_BIN=./tv/trace-vault ./scripts/dogfood-qualify.sh /tmp/dogfood.json
+TRACE_VAULT_BIN=./tv/trace-vault ./scripts/rc-drills.sh /tmp/rc-drills.json
+TRACE_VAULT_BIN=./tv/trace-vault ./scripts/encrypted-backup-drill.sh
 ```
 
 ## Toolchain
 
-The pinned dev toolchain is in `rust-toolchain.toml`; the declared minimum is the
-workspace `rust-version`. Keep the `msrv` job's toolchain in `ci.yml` in sync with
-that value.
+The Blood toolchain is pinned to **`0.0.25`** in `workspace.blood` and
+`.github/workflows/ci.yml` (installer commit and SHA-256 verified in CI).
+System build dependencies are `clang`, `libsqlite3` (+ FTS5), OpenSSL
+`libcrypto`, and `libzstd`. Zero third-party Blood package dependencies are used
+(no `deps` field in `tv/package.blood`). Historical Rust `1.0.0` CI and source are
+preserved on branch `rust-archive` (tag `rust-archive-9431342`).

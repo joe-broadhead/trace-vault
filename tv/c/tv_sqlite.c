@@ -52,7 +52,7 @@ static int exec_c(sqlite3 *db, const char *sql) {
 static int configure_db(sqlite3 *db, int32_t ro, int32_t cache_kib, int64_t mmap_b, int32_t busy_ms) {
     (void)sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, (int *)NULL);
     char prag[256];
-    int ck = cache_kib > 0 ? (int)cache_kib : 32768;
+    int ck = cache_kib > 0 ? (int)cache_kib : 4096;
     int bm = busy_ms > 0 ? (int)busy_ms : 5000;
     long long mm = mmap_b >= 0 ? (long long)mmap_b : 0;
     if (exec_c(db, "PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;PRAGMA temp_store=MEMORY;") != SQLITE_OK) return -1;
@@ -70,14 +70,16 @@ int32_t tv_sql_open(const uint8_t *p, size_t n, int32_t ro, int32_t cache_kib, i
     sqlite3 *db = NULL;
     int rc = -1;
     if (ro) {
-        if (build_ro_uri(cp, &uri) == 0) {
-            size_t cl = strlen(cp);
-            char *wal = malloc(cl + 5), *shm = malloc(cl + 5);
+        char *rp = realpath(cp, NULL);
+        if (rp && build_ro_uri(rp, &uri) == 0) {
+            size_t rl = strlen(rp);
+            char *wal = malloc(rl + 5), *shm = malloc(rl + 5);
             struct stat ws, ss;
             if (wal && shm) {
-                snprintf(wal, cl + 5, "%s-wal", cp);
-                snprintf(shm, cl + 5, "%s-shm", cp);
-                if (stat(wal, &ws) != 0 && stat(shm, &ss) != 0) {
+                snprintf(wal, rl + 5, "%s-wal", rp);
+                snprintf(shm, rl + 5, "%s-shm", rp);
+                if (lstat(wal, &ws) != 0 && errno == ENOENT &&
+                    lstat(shm, &ss) != 0 && errno == ENOENT) {
                     size_t ul = strlen(uri);
                     char *u2 = realloc(uri, ul + 13);
                     if (u2) { uri = u2; memcpy(uri + ul, "&immutable=1", 13); }
@@ -87,6 +89,7 @@ int32_t tv_sql_open(const uint8_t *p, size_t n, int32_t ro, int32_t cache_kib, i
             rc = sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
             free(uri);
         }
+        free(rp);
     } else {
         int fd = open(cp, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, (mode_t)0600);
         struct stat st;
@@ -188,19 +191,30 @@ int32_t tv_sql_wal_checkpoint_truncate(uint64_t db) {
     return (rc == SQLITE_OK && (log_f < 0 || chk_f >= log_f)) ? 0 : -1;
 }
 
+static void unlink_aux(const char *dst_path) {
+    size_t dl = strlen(dst_path);
+    char *aux = malloc(dl + 5);
+    if (!aux) return;
+    memcpy(aux, dst_path, dl);
+    memcpy(aux + dl, "-wal", 5); (void)unlink(aux);
+    memcpy(aux + dl, "-shm", 5); (void)unlink(aux);
+    free(aux);
+}
+
 static int backup_to_file(sqlite3 *src, const char *dst_path) {
     int fd = open(dst_path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)0600);
     if (fd < 0) return -1;
     sqlite3 *dst = NULL;
     if (fchmod(fd, (mode_t)0600) != 0 || sqlite3_open_v2(dst_path, &dst, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK || !dst) {
         if (dst) sqlite3_close(dst);
-        close(fd); unlink(dst_path); return -1;
+        close(fd); unlink(dst_path); unlink_aux(dst_path); return -1;
     }
     sqlite3_backup *bk = sqlite3_backup_init(dst, "main", src, "main");
     int ok = bk && sqlite3_backup_step(bk, -1) == SQLITE_DONE;
     if (bk && sqlite3_backup_finish(bk) != SQLITE_OK) ok = 0;
     if (ok && exec_c(dst, "PRAGMA journal_mode=DELETE;") != SQLITE_OK) ok = 0;
     if (sqlite3_close(dst) != SQLITE_OK) ok = 0;
+    unlink_aux(dst_path);
     if (fsync(fd) != 0) ok = 0;
     if (close(fd) != 0) ok = 0;
     if (!ok) { unlink(dst_path); return -1; }

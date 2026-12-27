@@ -16,9 +16,11 @@ trace-vault support-bundle --out /tmp/tv-support
 
 ## Encryption
 ```sh
-trace-vault encrypt-key
+trace-vault encrypt-key             # fresh vault (encryption_scope = "full")
+trace-vault encrypt-key --migrate   # existing unencrypted vault
 export TRACE_VAULT_KEY_FILE=~/.trace-vault/keys/master.key
 ```
+`TV02` (`encryption_scope = "full"`) encrypts raw and event payloads and leaves FTS/summary tables empty unless `--allow-plaintext-fts` is passed; operational metadata remains plaintext in SQLite.
 
 ## Delete one observation
 ```sh
@@ -28,8 +30,10 @@ trace-vault delete --raw-record-id <id>
 
 ## Backup / restore
 ```sh
-trace-vault backup --out ~/Backups/trace-vault
-trace-vault restore --from ~/Backups/trace-vault/vault-backup-....sqlite3 --to /tmp/tv-restored
+# Creates a bundle directory containing manifest.json, vault.sqlite3, and blobs/
+# (--out must not already exist; master.key is excluded unless --include-key-dangerously)
+trace-vault backup --out ~/Backups/tv-$(date +%Y%m%d)
+trace-vault restore --from ~/Backups/tv-YYYYMMDD --to /tmp/tv-restored
 ```
 
 ## Crash / lock
@@ -39,8 +43,8 @@ trace-vault restore --from ~/Backups/trace-vault/vault-backup-....sqlite3 --to /
 - Qualification: `./scripts/fault-kill-harness.sh`
 
 ## Restore
-- `restore` stages into a temp dir, runs `verify`, then renames into place
-- Corrupt backups fail without adopting the destination
+- `restore` validates `manifest.json`, `vault.sqlite3`, every blob's size and SHA-256, and key fingerprint (when encrypted), stages into a temp dir, runs `verify`, then atomically renames into place
+- Corrupt or incomplete backups fail without adopting the destination
 
 ## Soak (manual)
 Run ingest on a timer for multi-day; watch `status` for raw/session growth and verify weekly.

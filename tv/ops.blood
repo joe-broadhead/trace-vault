@@ -790,14 +790,15 @@ fn verify_open_vault(v: tv.store.Vault, fast: bool, strict: bool, as_json: bool)
     // Handoff cycle detection (DFS with 3-color states: 0=unseen, 1=visiting, 2=done)
     let handoff_cycles = detect_handoff_cycles(v.db)?
 
-    // 8. Cursor vs last ingest batch + JSONL byte-range continuity check
+    // 8. Cursor vs last ingest batch + per-generation JSONL byte-range continuity check
     let cursor_mismatch = tv.store.sql_scalar_i64(v.db,
-        "SELECT COUNT(*) FROM source_cursors c WHERE EXISTS (SELECT 1 FROM ingest_batches b WHERE b.source_id=c.source_id) AND c.position != (SELECT b.cursor_after FROM ingest_batches b WHERE b.source_id=c.source_id ORDER BY b.committed_at DESC, b.batch_index DESC LIMIT 1)")?
+        "SELECT COUNT(*) FROM source_cursors c WHERE EXISTS (SELECT 1 FROM ingest_batches b WHERE b.source_id=c.source_id) AND c.position != (SELECT b.cursor_after FROM ingest_batches b WHERE b.source_id=c.source_id ORDER BY b.rowid DESC LIMIT 1)")?
+    let batch_range_gaps = detect_jsonl_batch_range_gaps(v.db)?
 
     let hard_fail = !sqlite_ok || fk_errs > 0 || failed > 0 || inline_bad > 0 || event_bad > 0 ||
                     blob_missing > 0 || blob_bad > 0 || blob_ref_missing > 0 || enc_leaks > 0 ||
                     fts_drift > 0 || tomb_leaks > 0 || tool_ref_orphans > 0 || edge_orphans > 0 ||
-                    handoff_cycles > 0 || cursor_mismatch > 0
+                    handoff_cycles > 0 || cursor_mismatch > 0 || batch_range_gaps > 0
     let warn = quar > 0 || unk > 0 || outbox_fail > 0 || blob_orphans > 0 || blob_row_orphans > 0 ||
                tool_half_orphans > 0 || handoff_origin_orphans > 0
 
@@ -805,11 +806,62 @@ fn verify_open_vault(v: tv.store.Vault, fast: bool, strict: bool, as_json: bool)
     let rc: u8 = if fail_now { 3 } else if warn { 2 } else { 0 }
     let ok = !fail_now
     let body = if as_json {
-        "{\"blob_hash_mismatches\":${blob_bad},\"blob_missing\":${blob_missing},\"blob_orphans\":${blob_orphans},\"blob_ref_missing\":${blob_ref_missing},\"blob_row_orphans\":${blob_row_orphans},\"cursor_mismatch\":${cursor_mismatch},\"edge_orphans\":${edge_orphans},\"encryption_leaks\":${enc_leaks},\"event_count\":${events_cnt},\"event_hash_mismatches\":${event_bad},\"failed\":${failed},\"foreign_key_errors\":${fk_errs},\"fts_drift\":${fts_drift},\"handoff_cycles\":${handoff_cycles},\"handoff_origin_orphans\":${handoff_origin_orphans},\"inline_hash_mismatches\":${inline_bad},\"occurrence_count\":${occs_cnt},\"ok\":${if ok { "true" } else { "false" }},\"outbox_failed\":${outbox_fail},\"quarantine_count\":${quar},\"quarantined\":${quar},\"quick_check_only\":${if fast { "true" } else { "false" }},\"raw_records\":${raw_cnt},\"source_objects\":${sources},\"sqlite_ok\":${if sqlite_ok { "true" } else { "false" }},\"tombstone_leaks\":${tomb_leaks},\"tool_half_orphans\":${tool_half_orphans},\"tool_ref_orphans\":${tool_ref_orphans},\"unknown\":${unk}}\n"
+        "{\"batch_range_gaps\":${batch_range_gaps},\"blob_hash_mismatches\":${blob_bad},\"blob_missing\":${blob_missing},\"blob_orphans\":${blob_orphans},\"blob_ref_missing\":${blob_ref_missing},\"blob_row_orphans\":${blob_row_orphans},\"cursor_mismatch\":${cursor_mismatch},\"edge_orphans\":${edge_orphans},\"encryption_leaks\":${enc_leaks},\"event_count\":${events_cnt},\"event_hash_mismatches\":${event_bad},\"failed\":${failed},\"foreign_key_errors\":${fk_errs},\"fts_drift\":${fts_drift},\"handoff_cycles\":${handoff_cycles},\"handoff_origin_orphans\":${handoff_origin_orphans},\"inline_hash_mismatches\":${inline_bad},\"occurrence_count\":${occs_cnt},\"ok\":${if ok { "true" } else { "false" }},\"outbox_failed\":${outbox_fail},\"quarantine_count\":${quar},\"quarantined\":${quar},\"quick_check_only\":${if fast { "true" } else { "false" }},\"raw_records\":${raw_cnt},\"source_objects\":${sources},\"sqlite_ok\":${if sqlite_ok { "true" } else { "false" }},\"tombstone_leaks\":${tomb_leaks},\"tool_half_orphans\":${tool_half_orphans},\"tool_ref_orphans\":${tool_ref_orphans},\"unknown\":${unk}}\n"
     } else {
-        "verify: ${if fail_now { "FAIL" } else if warn { "WARN" } else { "OK" }} raw=${raw_cnt} events=${events_cnt} quarantined=${quar} unknown=${unk} failed=${failed} blob_bad=${blob_missing + blob_bad} inline_bad=${inline_bad} event_bad=${event_bad} enc_leaks=${enc_leaks} fts_drift=${fts_drift} tomb_leaks=${tomb_leaks} cycles=${handoff_cycles}\n"
+        "verify: ${if fail_now { "FAIL" } else if warn { "WARN" } else { "OK" }} raw=${raw_cnt} events=${events_cnt} quarantined=${quar} unknown=${unk} failed=${failed} blob_bad=${blob_missing + blob_bad} inline_bad=${inline_bad} event_bad=${event_bad} enc_leaks=${enc_leaks} fts_drift=${fts_drift} tomb_leaks=${tomb_leaks} cycles=${handoff_cycles} batch_gaps=${batch_range_gaps}\n"
     }
     tv.domain.code_out(rc, body)
+}
+
+// Per-source / per-generation byte-range continuity check for JSONL & zstd_jsonl ingest_batches.
+// A batch with cursor_before == 0 begins a new generation (rewrite / force_rescan / zstd snapshot);
+// within a generation, each batch must satisfy cb == prev_after and ca >= cb.
+fn detect_jsonl_batch_range_gaps(db: u64) -> i64 needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let gaps: i64 = 0
+    let st = tv.store.sql_prepare(db,
+        "SELECT b.source_id, b.run_id, b.cursor_before, b.cursor_after FROM ingest_batches b JOIN source_objects s ON s.id=b.source_id WHERE s.kind='jsonl' OR s.kind='zstd_jsonl' ORDER BY b.source_id, b.rowid, b.batch_index")?
+    let cur_src = ""
+    let cur_run = ""
+    let has_prev = false
+    let prev_after: i64 = 0
+    try {
+        while tv.store.sql_step(db, st)? {
+            let sid = tv.store.sql_col_str(st, 0)
+            let rid = tv.store.sql_col_str(st, 1)
+            let cb_s = tv.store.sql_col_str(st, 2)
+            let ca_s = tv.store.sql_col_str(st, 3)
+            let cb_opt: Option<i64> = try { .Some(std.num.parse_i64(cb_s)?) } catch { _ => .None }
+            let ca_opt: Option<i64> = try { .Some(std.num.parse_i64(ca_s)?) } catch { _ => .None }
+            if sid != cur_src {
+                cur_src = sid
+                cur_run = rid.clone()
+                has_prev = false
+                prev_after = 0
+            }
+            let same_run = rid == cur_run
+            cur_run = rid
+            match (cb_opt, ca_opt) {
+                (.Some(cb), .Some(ca)) => {
+                    if cb < 0 || ca < cb {
+                        gaps += 1
+                    } else if !has_prev {
+                        if cb != 0 { gaps += 1 }
+                    } else if cb == 0 && !same_run {
+                        // New generation (rewrite / force_rescan / full zstd re-ingest)
+                    } else if cb != prev_after {
+                        gaps += 1
+                    }
+                    has_prev = true
+                    prev_after = ca
+                },
+                _ => {
+                    gaps += 1
+                },
+            }
+        }
+    } catch { e => { tv.store.sql_fin(st); fail e } }
+    tv.store.sql_fin(st)
+    gaps
 }
 
 fn detect_handoff_cycles(db: u64) -> i64 needs { tv.native.TvSys } fails { tv.domain.TvError } {
@@ -1241,8 +1293,9 @@ fn exec_del_p1(db: u64, sql: str, p1: str) needs { tv.native.TvSys } fails { tv.
 
 // ---- Manifest-verified bundle backup & restore (DB + relative blobs/ — fixes TV-03 & TV-22!) ----
 
-pub fn cmd_backup(vault_dir: str, out_dir: str, include_key_dangerously: bool, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+pub fn cmd_backup(vault_dir: str, out_dir_raw: str, include_key_dangerously: bool, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
     try {
+        let out_dir = tv.domain.strip_trailing_slash(out_dir_raw)
         // Acquire exclusive lock FIRST (never bypass lock failure or WAL checkpoint!)
         let v = tv.store.vault_open(vault_dir, false)?
         let res = try {
@@ -1251,77 +1304,93 @@ pub fn cmd_backup(vault_dir: str, out_dir: str, include_key_dangerously: bool, a
             }
             let staging = "${out_dir}.staging.${tv.domain.uuid_v4()?}"
             tv.store.px_mkdir_0700(staging)?
-            tv.store.px_mkdir_0700("${staging}/blobs")?
-            let staged_db = "${staging}/vault.sqlite3"
-            let sdb_b: [u8] = staged_db
-            if tv.native.TvSys.sql_backup_file(v.db, sdb_b) != 0 {
-                fail tv.domain.TvError.Db("sqlite online backup failed")
-            }
-            let db_sha = tv.domain.sha256_file_hex(staged_db)?
-            let db_meta = tv.store.px_lstat(staged_db)
-            let db_bytes = match db_meta { .Some(m) => m.size, .None => 0i64 }
-
-            // Copy EVERY live blob referenced in blobs table via openat+O_NOFOLLOW!
-            let blobs_json = std.bytes.Bytes.new()
-            blobs_json.push_byte(91)
-            let blob_count: i64 = 0
-            let st_b = tv.store.sql_prepare(v.db, "SELECT hash_hex, path, size_bytes, compression FROM blobs ORDER BY hash_hex")?
-            try {
-                while tv.store.sql_step(v.db, st_b)? {
-                    let hhex = tv.store.sql_col_str(st_b, 0)
-                    let rel = tv.store.sql_col_str(st_b, 1)
-                    let orig_sz = tv.native.TvSys.sql_col_i64(st_b, 2)
-                    let comp = tv.store.sql_col_opt_str(st_b, 3)
-                    if !tv.domain.validate_rel_blob_path(hhex, rel) {
-                        fail tv.domain.TvError.VerifyFail("invalid blob path in DB during backup: ${rel}")
-                    }
-                    let raw_disk = tv.store.px_openat_read("${v.vault_dir}/blobs", rel, tv.domain.TV_MAX_BLOB_READ_BYTES)?
-                    let disk_sha = tv.domain.sha256_hex(raw_disk.view_of())?
-                    let _ = tv.store.px_openat_write_0600("${staging}/blobs", rel, raw_disk.view_of(), true)?
-                    if blob_count > 0 { blobs_json.push_byte(44) }
-                    blobs_json.push_str("{\"compression\":${tv.domain.json_quote_opt(comp)},\"disk_sha256\":${tv.domain.json_quote(disk_sha)},\"disk_size_bytes\":${raw_disk.len()},\"hash_hex\":${tv.domain.json_quote(hhex)},\"rel_path\":${tv.domain.json_quote(rel)},\"size_bytes\":${orig_sz}}")
-                    blob_count += 1
+            let inner = try {
+                tv.store.px_mkdir_0700("${staging}/blobs")?
+                let staged_db = "${staging}/vault.sqlite3"
+                let sdb_b: [u8] = staged_db
+                if tv.native.TvSys.sql_backup_file(v.db, sdb_b) != 0 {
+                    fail tv.domain.TvError.Db("sqlite online backup failed")
                 }
-            } catch { e => { tv.store.sql_fin(st_b); fail e } }
-            tv.store.sql_fin(st_b)
-            blobs_json.push_byte(93)
+                let db_sha = tv.domain.sha256_file_hex(staged_db)?
+                let db_meta = tv.store.px_lstat(staged_db)
+                let db_bytes = match db_meta { .Some(m) => m.size, .None => 0i64 }
 
-            let kfp = if v.encrypted { tv.store.key_fingerprint(v.key.view_of())? } else { "" }
-            if include_key_dangerously && v.encrypted {
-                let kp = tv.store.key_file_path(vault_dir)
-                let kb = tv.store.px_read_nofollow(kp, 4096, true)?
-                tv.store.px_mkdir_0700("${staging}/keys")?
-                tv.store.px_write_atomic_0600("${staging}/keys/master.key", kb.view_of(), true)?
-            }
+                // Copy EVERY live blob referenced in blobs table via openat+O_NOFOLLOW!
+                let blobs_json = std.bytes.Bytes.new()
+                blobs_json.push_byte(91)
+                let blob_count: i64 = 0
+                let st_b = tv.store.sql_prepare(v.db, "SELECT hash_hex, path, size_bytes, compression FROM blobs ORDER BY hash_hex")?
+                try {
+                    while tv.store.sql_step(v.db, st_b)? {
+                        let hhex = tv.store.sql_col_str(st_b, 0)
+                        let rel = tv.store.sql_col_str(st_b, 1)
+                        let orig_sz = tv.native.TvSys.sql_col_i64(st_b, 2)
+                        let comp = tv.store.sql_col_opt_str(st_b, 3)
+                        if !tv.domain.validate_rel_blob_path(hhex, rel) {
+                            fail tv.domain.TvError.VerifyFail("invalid blob path in DB during backup: ${rel}")
+                        }
+                        let raw_disk = tv.store.px_openat_read("${v.vault_dir}/blobs", rel, tv.domain.TV_MAX_BLOB_READ_BYTES)?
+                        let disk_sha = tv.domain.sha256_hex(raw_disk.view_of())?
+                        let _ = tv.store.px_openat_write_0600("${staging}/blobs", rel, raw_disk.view_of(), true)?
+                        if blob_count > 0 { blobs_json.push_byte(44) }
+                        blobs_json.push_str("{\"compression\":${tv.domain.json_quote_opt(comp)},\"disk_sha256\":${tv.domain.json_quote(disk_sha)},\"disk_size_bytes\":${raw_disk.len()},\"hash_hex\":${tv.domain.json_quote(hhex)},\"rel_path\":${tv.domain.json_quote(rel)},\"size_bytes\":${orig_sz}}")
+                        blob_count += 1
+                    }
+                } catch { e => { tv.store.sql_fin(st_b); fail e } }
+                tv.store.sql_fin(st_b)
+                blobs_json.push_byte(93)
 
-            let now = tv.domain.now_rfc3339_ms()
-            let bl_str = try { blobs_json.to_str()? } catch { _ => "[]" }
-            let man = "{\"algorithm\":${if v.encrypted { tv.domain.json_quote(v.enc_alg) } else { "null" }},\"blob_count\":${blob_count},\"blobs\":${bl_str},\"created_at\":${tv.domain.json_quote(now)},\"encryption_enabled\":${if v.encrypted { "true" } else { "false" }},\"format_version\":2,\"key_fingerprint\":${if kfp.len() > 0 { tv.domain.json_quote(kfp) } else { "null" }},\"schema_version\":5,\"sqlite_bytes\":${db_bytes},\"sqlite_sha256\":${tv.domain.json_quote(db_sha)},\"vault_id\":${tv.domain.json_quote(v.vault_id)}}\n"
-            let mb: [u8] = man
-            tv.store.px_write_atomic_0600("${staging}/manifest.json", mb, true)?
+                let kfp = if v.encrypted { tv.store.key_fingerprint(v.key.view_of())? } else { "" }
+                if include_key_dangerously && v.encrypted {
+                    let kp = tv.store.key_file_path(vault_dir)
+                    let kb = tv.store.px_read_nofollow(kp, 4096, true)?
+                    let k_res: std.Result<(), tv.domain.TvError> = try {
+                        tv.store.px_mkdir_0700("${staging}/keys")?
+                        tv.store.px_write_atomic_0600("${staging}/keys/master.key", kb.view_of(), true)?
+                        std.Result.Ok(())
+                    } catch { e => .Err(e) }
+                    tv.native.TvSys.crypto_cleanse(mut kb.items.slice_mut(0, kb.len()))
+                    match k_res {
+                        .Ok(()) => (),
+                        .Err(e) => fail e,
+                    }
+                }
 
-            // Do not delete an existing backup dir before staging succeeds!
-            if tv.store.px_exists(out_dir) {
-                fail tv.domain.TvError.Io("backup destination already exists: ${out_dir} (remove or pick a new path)")
-            }
-            let sb: [u8] = staging
-            let ob: [u8] = out_dir
-            if tv.native.TvSys.px_rename(sb, ob) != 0 {
-                fail tv.domain.TvError.Io("failed to publish backup bundle to ${out_dir}")
-            }
-            if as_json {
-                "{\"blob_count\":${blob_count},\"encrypted\":${if v.encrypted { "true" } else { "false" }},\"encryption_enabled\":${if v.encrypted { "true" } else { "false" }},\"key_fingerprint\":${if kfp.len() > 0 { tv.domain.json_quote(kfp) } else { "null" }},\"manifest\":${tv.domain.json_quote("${out_dir}/manifest.json")},\"out\":${tv.domain.json_quote(out_dir)},\"path\":${tv.domain.json_quote(out_dir)},\"sha256\":${tv.domain.json_quote(db_sha)},\"size_bytes\":${db_bytes},\"sqlite_sha256\":${tv.domain.json_quote(db_sha)}}\n"
-            } else {
-                "backed up to ${out_dir} (blobs=${blob_count} sha256=${db_sha})\n"
-            }
+                let now = tv.domain.now_rfc3339_ms()
+                let bl_str = try { blobs_json.to_str()? } catch { _ => "[]" }
+                let man = "{\"algorithm\":${if v.encrypted { tv.domain.json_quote(v.enc_alg) } else { "null" }},\"blob_count\":${blob_count},\"blobs\":${bl_str},\"created_at\":${tv.domain.json_quote(now)},\"encryption_enabled\":${if v.encrypted { "true" } else { "false" }},\"format_version\":2,\"key_fingerprint\":${if kfp.len() > 0 { tv.domain.json_quote(kfp) } else { "null" }},\"schema_version\":5,\"sqlite_bytes\":${db_bytes},\"sqlite_sha256\":${tv.domain.json_quote(db_sha)},\"vault_id\":${tv.domain.json_quote(v.vault_id)}}\n"
+                let mb: [u8] = man
+                tv.store.px_write_atomic_0600("${staging}/manifest.json", mb, true)?
+
+                // Do not delete an existing backup dir before staging succeeds!
+                if tv.store.px_exists(out_dir) {
+                    fail tv.domain.TvError.Io("backup destination already exists: ${out_dir} (remove or pick a new path)")
+                }
+                let sb: [u8] = staging
+                let ob: [u8] = out_dir
+                if tv.native.TvSys.px_rename(sb, ob) != 0 {
+                    fail tv.domain.TvError.Io("failed to publish backup bundle to ${out_dir}")
+                }
+                if as_json {
+                    "{\"blob_count\":${blob_count},\"encrypted\":${if v.encrypted { "true" } else { "false" }},\"encryption_enabled\":${if v.encrypted { "true" } else { "false" }},\"key_fingerprint\":${if kfp.len() > 0 { tv.domain.json_quote(kfp) } else { "null" }},\"manifest\":${tv.domain.json_quote("${out_dir}/manifest.json")},\"out\":${tv.domain.json_quote(out_dir)},\"path\":${tv.domain.json_quote(out_dir)},\"sha256\":${tv.domain.json_quote(db_sha)},\"size_bytes\":${db_bytes},\"sqlite_sha256\":${tv.domain.json_quote(db_sha)}}\n"
+                } else {
+                    "backed up to ${out_dir} (blobs=${blob_count} sha256=${db_sha})\n"
+                }
+            } catch { e => {
+                tv.store.cleanup_tree(staging)
+                fail e
+            } }
+            inner
         } catch { e => { tv.store.vault_close(mut v); fail e } }
         tv.store.vault_close(mut v)
         tv.domain.ok_out(res)
     } catch { e => tv.domain.err_out(e) }
 }
 
-pub fn cmd_restore(from_dir: str, to_dir: str, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+pub fn cmd_restore(from_dir_raw: str, to_dir_raw: str, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
     try {
+        let from_dir = tv.domain.strip_trailing_slash(from_dir_raw)
+        let to_dir = tv.domain.strip_trailing_slash(to_dir_raw)
         // Refuse non-empty --to directory (prevents stale WAL/SHM replay & clobber!)
         if tv.store.px_exists(to_dir) {
             if !tv.store.px_is_dir(to_dir) {
@@ -1342,108 +1411,152 @@ pub fn cmd_restore(from_dir: str, to_dir: str, as_json: bool) -> tv.domain.CmdRe
         let man = try { std.json.Value.parse_bytes(man_bytes.view_of())? } catch { _ => fail tv.domain.TvError.VerifyFail("malformed manifest.json") }
         let want_sha = man.get_view("sqlite_sha256").map({ move x => x.as_str() ?? "" }) ?? ""
         let want_bytes = man.get_view("sqlite_bytes").map({ move x => x.as_i64() ?? -1 }) ?? -1
+        let fmt_ver = man.get_view("format_version").map({ move x => x.as_i64() ?? 0i64 }) ?? 0i64
         let enc_enabled = man.get_view("encryption_enabled").map({ move x => x.as_bool() ?? false }) ?? false
         let want_kfp = man.get_view("key_fingerprint").map({ move x => x.as_str() ?? "" }) ?? ""
         let blobs_arr = man.get_view("blobs")
         if want_sha.len() != 64 || want_bytes <= 0 || blobs_arr.is_none() {
             fail tv.domain.TvError.VerifyFail("manifest.json missing required fields (sqlite_sha256, sqlite_bytes, blobs)")
         }
+        if fmt_ver >= 2 && man.get_view("blob_count").is_none() {
+            fail tv.domain.TvError.VerifyFail("manifest.json format_version ${fmt_ver} missing required field blob_count")
+        }
 
-        // Stage into sibling temp directory
+        // Stage into sibling temp directory — always clean up recursively on ANY error!
         let staging = "${to_dir}.staging.${tv.domain.uuid_v4()?}"
         tv.store.px_mkdir_0700(staging)?
-        tv.store.px_mkdir_0700("${staging}/blobs")?
-        tv.store.px_mkdir_0700("${staging}/snapshots")?
-        tv.store.px_mkdir_0700("${staging}/keys")?
+        let res = try {
+            tv.store.px_mkdir_0700("${staging}/blobs")?
+            tv.store.px_mkdir_0700("${staging}/snapshots")?
+            tv.store.px_mkdir_0700("${staging}/keys")?
 
-        let src_db = "${from_dir}/vault.sqlite3"
-        let dst_db = "${staging}/vault.sqlite3"
-        let db_bytes = tv.store.px_read_nofollow(src_db, 1073741824, false)?
-        if db_bytes.len().to_i64() != want_bytes {
-            fail tv.domain.TvError.VerifyFail("backup sqlite_bytes mismatch")
-        }
-        let got_sha = tv.domain.sha256_hex(db_bytes.view_of())?
-        if got_sha != want_sha {
-            fail tv.domain.TvError.VerifyFail("backup sqlite_sha256 mismatch")
-        }
-        tv.store.px_write_atomic_0600(dst_db, db_bytes.view_of(), true)?
-
-        // Copy & verify every single blob from manifest.json
-        let copied: i64 = 0
-        match blobs_arr {
-            .Some(bv) => {
-                if !bv.is_array() { fail tv.domain.TvError.VerifyFail("manifest blobs is not an array") }
-                let i: u64 = 0
-                while i < bv.len() {
-                    let item = bv.at_view(i)
-                    match item {
-                        .Some(bo) => {
-                            let hhex = bo.get_view("hash_hex").map({ move x => x.as_str() ?? "" }) ?? ""
-                            let rel = bo.get_view("rel_path").map({ move x => x.as_str() ?? "" }) ?? ""
-                            let dsha = bo.get_view("disk_sha256").map({ move x => x.as_str() ?? "" }) ?? ""
-                            let dsz = bo.get_view("disk_size_bytes").map({ move x => x.as_i64() ?? -1 }) ?? -1
-                            if !tv.domain.validate_rel_blob_path(hhex, rel) || dsha.len() != 64 || dsz < 0 {
-                                fail tv.domain.TvError.VerifyFail("invalid blob entry in manifest")
-                            }
-                            let raw_b = tv.store.px_openat_read("${from_dir}/blobs", rel, tv.domain.TV_MAX_BLOB_READ_BYTES)?
-                            if raw_b.len().to_i64() != dsz {
-                                fail tv.domain.TvError.VerifyFail("blob size mismatch: ${rel}")
-                            }
-                            let got_bsha = tv.domain.sha256_hex(raw_b.view_of())?
-                            if got_bsha != dsha {
-                                fail tv.domain.TvError.VerifyFail("blob sha256 mismatch: ${rel}")
-                            }
-                            let _ = tv.store.px_openat_write_0600("${staging}/blobs", rel, raw_b.view_of(), true)?
-                            copied += 1
-                        },
-                        .None => (),
-                    }
-                    i += 1
-                }
-            },
-            .None => (),
-        }
-
-        // If encrypted, verify key availability & key_fingerprint match!
-        if enc_enabled {
-            let bundled_key = "${from_dir}/keys/master.key"
-            if tv.store.px_is_reg(bundled_key) {
-                let kb = tv.store.px_read_nofollow(bundled_key, 4096, true)?
-                tv.store.px_write_atomic_0600("${staging}/keys/master.key", kb.view_of(), true)?
+            let src_db = "${from_dir}/vault.sqlite3"
+            let dst_db = "${staging}/vault.sqlite3"
+            let db_bytes = tv.store.px_read_nofollow(src_db, 1073741824, false)?
+            if db_bytes.len().to_i64() != want_bytes {
+                fail tv.domain.TvError.VerifyFail("backup sqlite_bytes mismatch")
             }
-            let ko = tv.store.load_master_key_opt(staging)?
-            match ko {
-                .Some(k) => {
-                    let got_fp = tv.store.key_fingerprint(k.view_of())?
-                    if want_kfp.len() > 0 && got_fp != want_kfp {
-                        fail tv.domain.TvError.Crypto("master key fingerprint mismatch for backup")
+            let got_sha = tv.domain.sha256_hex(db_bytes.view_of())?
+            if got_sha != want_sha {
+                fail tv.domain.TvError.VerifyFail("backup sqlite_sha256 mismatch")
+            }
+            tv.store.px_write_atomic_0600(dst_db, db_bytes.view_of(), true)?
+
+            // Copy & verify every single blob from manifest.json
+            let copied: i64 = 0
+            let seen_rels = std.Set.new<str>()
+            match blobs_arr {
+                .Some(bv) => {
+                    if !bv.is_array() { fail tv.domain.TvError.VerifyFail("manifest blobs is not an array") }
+                    let i: u64 = 0
+                    while i < bv.len() {
+                        let item = bv.at_view(i)
+                        match item {
+                            .Some(bo) => {
+                                let hhex = bo.get_view("hash_hex").map({ move x => x.as_str() ?? "" }) ?? ""
+                                let rel = bo.get_view("rel_path").map({ move x => x.as_str() ?? "" }) ?? ""
+                                let dsha = bo.get_view("disk_sha256").map({ move x => x.as_str() ?? "" }) ?? ""
+                                let dsz = bo.get_view("disk_size_bytes").map({ move x => x.as_i64() ?? -1 }) ?? -1
+                                if !tv.domain.validate_rel_blob_path(hhex, rel) || dsha.len() != 64 || dsz < 0 {
+                                    fail tv.domain.TvError.VerifyFail("invalid blob entry in manifest")
+                                }
+                                if !seen_rels.insert(rel.clone()) {
+                                    fail tv.domain.TvError.VerifyFail("duplicate blob rel_path in manifest: ${rel}")
+                                }
+                                let raw_b = tv.store.px_openat_read("${from_dir}/blobs", rel, tv.domain.TV_MAX_BLOB_READ_BYTES)?
+                                if raw_b.len().to_i64() != dsz {
+                                    fail tv.domain.TvError.VerifyFail("blob size mismatch: ${rel}")
+                                }
+                                let got_bsha = tv.domain.sha256_hex(raw_b.view_of())?
+                                if got_bsha != dsha {
+                                    fail tv.domain.TvError.VerifyFail("blob sha256 mismatch: ${rel}")
+                                }
+                                let _ = tv.store.px_openat_write_0600("${staging}/blobs", rel, raw_b.view_of(), true)?
+                                copied += 1
+                            },
+                            .None => (),
+                        }
+                        i += 1
                     }
                 },
-                .None => fail tv.domain.TvError.Crypto("encrypted backup requires valid master key (TRACE_VAULT_KEY_FILE)"),
+                .None => (),
             }
-        }
 
-        // Run full verify on staged restore BEFORE adopting!
-        let vr = cmd_verify(staging, false, false, true)
-        if vr.code == 3 {
-            fail tv.domain.TvError.VerifyFail("restored vault failed verify: ${vr.output}")
-        }
+            // Enforce manifest.blob_count when present (and required on format_version >= 2)
+            match man.get_view("blob_count") {
+                .Some(bcv) => {
+                    let want_bc = bcv.as_i64() ?? -1
+                    if want_bc < 0 || copied != want_bc {
+                        fail tv.domain.TvError.VerifyFail("manifest blob_count mismatch: expected ${want_bc}, restored ${copied}")
+                    }
+                },
+                .None => {
+                    if fmt_ver >= 2 {
+                        fail tv.domain.TvError.VerifyFail("manifest.json format_version ${fmt_ver} missing required field blob_count")
+                    }
+                },
+            }
 
-        // Remove empty pre-created target dir if present, then atomic rename
-        if tv.store.px_exists(to_dir) {
-            let tb: [u8] = to_dir
-            let _ = tv.native.TvSys.px_rmdir(tb)
-        }
-        let sb: [u8] = staging
-        let tb2: [u8] = to_dir
-        if tv.native.TvSys.px_rename(sb, tb2) != 0 {
-            fail tv.domain.TvError.Io("failed to adopt restored vault at ${to_dir}")
-        }
-        if as_json {
-            tv.domain.ok_out("{\"blobs_restored\":${copied},\"from\":${tv.domain.json_quote(from_dir)},\"sha256\":${tv.domain.json_quote(got_sha)},\"to\":${tv.domain.json_quote(to_dir)},\"verify_ok\":true}\n")
-        } else {
-            tv.domain.ok_out("restored to ${to_dir} (blobs=${copied} sha256=${got_sha})\n")
-        }
+            // If encrypted, verify key availability & key_fingerprint match!
+            if enc_enabled {
+                let bundled_key = "${from_dir}/keys/master.key"
+                if tv.store.px_is_reg(bundled_key) {
+                    let kb = tv.store.px_read_nofollow(bundled_key, 4096, true)?
+                    let k_res: std.Result<(), tv.domain.TvError> = try {
+                        tv.store.px_write_atomic_0600("${staging}/keys/master.key", kb.view_of(), true)?
+                        std.Result.Ok(())
+                    } catch { e => .Err(e) }
+                    tv.native.TvSys.crypto_cleanse(mut kb.items.slice_mut(0, kb.len()))
+                    match k_res {
+                        .Ok(()) => (),
+                        .Err(e) => fail e,
+                    }
+                }
+                let ko = tv.store.load_master_key_opt(staging)?
+                match ko {
+                    .Some(k) => {
+                        let fp_res: std.Result<str, tv.domain.TvError> = try {
+                            .Ok(tv.store.key_fingerprint(k.view_of())?)
+                        } catch { e => .Err(e) }
+                        tv.native.TvSys.crypto_cleanse(mut k.items.slice_mut(0, k.len()))
+                        let got_fp = match fp_res {
+                            .Ok(s) => s,
+                            .Err(e) => fail e,
+                        }
+                        if want_kfp.len() > 0 && got_fp != want_kfp {
+                            fail tv.domain.TvError.Crypto("master key fingerprint mismatch for backup")
+                        }
+                    },
+                    .None => fail tv.domain.TvError.Crypto("encrypted backup requires valid master key (TRACE_VAULT_KEY_FILE)"),
+                }
+            }
+
+            // Run full verify on staged restore BEFORE adopting!
+            let vr = cmd_verify(staging, false, false, true)
+            if vr.code == 3 {
+                fail tv.domain.TvError.VerifyFail("restored vault failed verify: ${vr.output}")
+            }
+
+            // Remove empty pre-created target dir if present, then atomic rename
+            if tv.store.px_exists(to_dir) {
+                let tb: [u8] = to_dir
+                let _ = tv.native.TvSys.px_rmdir(tb)
+            }
+            let sb: [u8] = staging
+            let tb2: [u8] = to_dir
+            if tv.native.TvSys.px_rename(sb, tb2) != 0 {
+                fail tv.domain.TvError.Io("failed to adopt restored vault at ${to_dir}")
+            }
+            if as_json {
+                "{\"blobs_restored\":${copied},\"from\":${tv.domain.json_quote(from_dir)},\"sha256\":${tv.domain.json_quote(got_sha)},\"to\":${tv.domain.json_quote(to_dir)},\"verify_ok\":true}\n"
+            } else {
+                "restored to ${to_dir} (blobs=${copied} sha256=${got_sha})\n"
+            }
+        } catch { e => {
+            tv.store.cleanup_tree(staging)
+            fail e
+        } }
+        tv.domain.ok_out(res)
     } catch { e => tv.domain.err_out(e) }
 }
 
@@ -2039,7 +2152,9 @@ pub fn cmd_export(vault_dir: str, out_path: str, include_raw: bool, ndjson_event
         let v = tv.store.vault_open(vault_dir, true)?
         let count: i64 = 0
         try {
-            let buf = std.bytes.Bytes.new()
+            let ev_cnt = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM events;")?
+            let est_cap: u64 = 4096 + (if ev_cnt > 0 { ev_cnt.to_u64() } else { 16u64 }) * (if include_raw { 1024u64 } else { 512u64 })
+            let buf = std.bytes.Bytes.with_capacity(if est_cap > 33554432u64 { 33554432u64 } else { est_cap })
             if ndjson_events {
                 let st = tv.store.sql_prepare(v.db, "SELECT id, session_id, event_type, occurred_at, content_hash_hex, payload_json FROM events ORDER BY session_id, sequence, id")?
                 try {
@@ -2051,7 +2166,21 @@ pub fn cmd_export(vault_dir: str, out_path: str, include_raw: bool, ndjson_event
                         let ch = tv.store.sql_col_str(st, 4)
                         let pj = tv.store.decode_event_payload(v, tv.store.sql_col_str(st, 5), ch)?
                         let red = tv.redact.redact_text(pj, false, 0)
-                        buf.push_str("{\"event_type\":${tv.domain.json_quote(et)},\"id\":${tv.domain.json_quote(id)},\"occurred_at\":${tv.domain.json_quote_opt(at)},\"payload\":${tv.domain.json_quote(red)},\"session_id\":${tv.domain.json_quote(sid)}}\n")
+                        buf.push_str("{\"event_type\":")
+                        let etb: [u8] = et
+                        tv.domain.json_push_escaped(mut buf, etb)
+                        buf.push_str(",\"id\":")
+                        let idb: [u8] = id
+                        tv.domain.json_push_escaped(mut buf, idb)
+                        buf.push_str(",\"occurred_at\":")
+                        tv.domain.json_push_str_opt(mut buf, at)
+                        buf.push_str(",\"payload\":")
+                        let rb: [u8] = red
+                        tv.domain.json_push_escaped(mut buf, rb)
+                        buf.push_str(",\"session_id\":")
+                        let sidb: [u8] = sid
+                        tv.domain.json_push_escaped(mut buf, sidb)
+                        buf.push_str("}\n")
                         count += 1
                     }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
@@ -2059,15 +2188,46 @@ pub fn cmd_export(vault_dir: str, out_path: str, include_raw: bool, ndjson_event
             } else {
                 buf.push_str("{\"events\":[")
                 let first = true
+                let red_cache = std.Map.new<str, str>()
                 let se = tv.store.sql_prepare(v.db, "SELECT id, session_id, event_type, occurred_at, content_hash_hex, payload_json FROM events ORDER BY session_id, sequence, id")?
                 try {
                     while tv.store.sql_step(v.db, se)? {
                         if !first { buf.push_byte(44) }
                         first = false
                         let ch = tv.store.sql_col_str(se, 4)
-                        let pj = tv.store.decode_event_payload(v, tv.store.sql_col_str(se, 5), ch)?
-                        let red = tv.redact.redact_text(pj, false, 0)
-                        buf.push_str("{\"event_type\":${tv.domain.json_quote(tv.store.sql_col_str(se, 2))},\"id\":${tv.domain.json_quote(tv.store.sql_col_str(se, 0))},\"occurred_at\":${tv.domain.json_quote_opt(tv.store.sql_col_opt_str(se, 3))},\"payload\":${tv.domain.json_quote(red)},\"session_id\":${tv.domain.json_quote(tv.store.sql_col_str(se, 1))}}")
+                        let red = match red_cache.get_view(ch) {
+                            .Some(cached) => cached.to_owned(),
+                            .None => {
+                                let pj = tv.store.decode_event_payload(v, tv.store.sql_col_str(se, 5), ch)?
+                                let pjb: [u8] = pj
+                                if tv.domain.sha256_hex(pjb)? != ch {
+                                    fail tv.domain.TvError.VerifyFail("event content hash mismatch during export: ${ch}")
+                                }
+                                let r_s = tv.redact.redact_text(pj, false, 0)
+                                if include_raw && red_cache.len() < 16384 && r_s.len() <= 8192 {
+                                    red_cache.insert(ch.clone(), r_s.clone())
+                                }
+                                r_s
+                            },
+                        }
+                        buf.push_str("{\"event_type\":")
+                        let et = tv.store.sql_col_str(se, 2)
+                        let etb: [u8] = et
+                        tv.domain.json_push_escaped(mut buf, etb)
+                        buf.push_str(",\"id\":")
+                        let id = tv.store.sql_col_str(se, 0)
+                        let idb: [u8] = id
+                        tv.domain.json_push_escaped(mut buf, idb)
+                        buf.push_str(",\"occurred_at\":")
+                        tv.domain.json_push_str_opt(mut buf, tv.store.sql_col_opt_str(se, 3))
+                        buf.push_str(",\"payload\":")
+                        let rb: [u8] = red
+                        tv.domain.json_push_escaped(mut buf, rb)
+                        buf.push_str(",\"session_id\":")
+                        let sid = tv.store.sql_col_str(se, 1)
+                        let sidb: [u8] = sid
+                        tv.domain.json_push_escaped(mut buf, sidb)
+                        buf.push_byte(125)
                         count += 1
                     }
                 } catch { e => { tv.store.sql_fin(se); fail e } }
@@ -2079,36 +2239,115 @@ pub fn cmd_export(vault_dir: str, out_path: str, include_raw: bool, ndjson_event
                     while tv.store.sql_step(v.db, ss)? {
                         if !first { buf.push_byte(44) }
                         first = false
-                        buf.push_str("{\"id\":${tv.domain.json_quote(tv.store.sql_col_str(ss, 0))},\"native_session_id\":${tv.domain.json_quote_opt(tv.store.sql_col_opt_str(ss, 2))},\"provider\":${tv.domain.json_quote(tv.store.sql_col_str(ss, 1))},\"started_at\":${tv.domain.json_quote_opt(tv.store.sql_col_opt_str(ss, 3))}}")
+                        buf.push_str("{\"id\":")
+                        let id = tv.store.sql_col_str(ss, 0)
+                        let idb: [u8] = id
+                        tv.domain.json_push_escaped(mut buf, idb)
+                        buf.push_str(",\"native_session_id\":")
+                        tv.domain.json_push_str_opt(mut buf, tv.store.sql_col_opt_str(ss, 2))
+                        buf.push_str(",\"provider\":")
+                        let pv = tv.store.sql_col_str(ss, 1)
+                        let pvb: [u8] = pv
+                        tv.domain.json_push_escaped(mut buf, pvb)
+                        buf.push_str(",\"started_at\":")
+                        tv.domain.json_push_str_opt(mut buf, tv.store.sql_col_opt_str(ss, 3))
+                        buf.push_byte(125)
                     }
                 } catch { e => { tv.store.sql_fin(ss); fail e } }
                 tv.store.sql_fin(ss)
                 if include_raw {
                     buf.push_str("],\"raw_records\":[")
                     first = true
-                    let sr = tv.store.sql_prepare(v.db, "SELECT id, source_id, coordinate, content_hash_hex, parse_state, payload_kind, payload_json FROM raw_records ORDER BY id")?
+                    let sr = tv.store.sql_prepare(v.db, "SELECT r.id, r.source_id, r.coordinate, r.content_hash_hex, r.parse_state, r.payload_kind, r.payload_json, b.compression FROM raw_records r LEFT JOIN blobs b ON b.hash_hex = r.content_hash_hex ORDER BY r.id")?
                     try {
                         while tv.store.sql_step(v.db, sr)? {
                             if !first { buf.push_byte(44) }
                             first = false
                             let ch = tv.store.sql_col_str(sr, 3)
-                            let pk = tv.store.sql_col_str(sr, 5)
-                            let pj = tv.store.sql_col_str(sr, 6)
-                            let raw_text = if pk == "blob_ref" {
-                                let c = std.json.Cursor.new(pj)
-                                let rel = try { c.opt_str("blob")? } catch { _ => .None }
-                                let rel_use = rel ?? (try { tv.domain.rel_blob_path(ch)? } catch { _ => "" })
-                                let comp: Option<str> = if v.encrypted { .Some(tv.domain.TV_ENC_ALG_V2) } else { .None }
-                                let pt = tv.store.read_blob_plain(v, ch, rel_use, comp, ch)?
-                                let s = try { std.text.from_utf8_slice(pt.view_of())? } catch { _ => tv.domain.hex_encode(pt.view_of()) }
-                                tv.redact.redact_text(s, false, 0)
-                            } else {
-                                let hx = try { std.json.Cursor.new(pj).opt_str("bytes_b64")? } catch { _ => .None }
-                                let rb = try { tv.domain.hex_decode(hx ?? "")? } catch { _ => Vec.new<u8>() }
-                                let s = try { std.text.from_utf8_slice(rb.view_of())? } catch { _ => "" }
-                                tv.redact.redact_text(s, false, 0)
+                            let raw_text = match red_cache.get_view(ch) {
+                                .Some(cached) => cached.to_owned(),
+                                .None => {
+                                    let pk = tv.store.sql_col_str(sr, 5)
+                                    let pj = tv.store.sql_col_str(sr, 6)
+                                    if pk == "blob_ref" {
+                                        let c = std.json.Cursor.new(pj)
+                                        let rel = try { c.opt_str("blob")? } catch { _ => .None }
+                                        let rel_use = rel ?? (try { tv.domain.rel_blob_path(ch)? } catch { _ => "" })
+                                        let comp_db = tv.store.sql_col_opt_str(sr, 7)
+                                        let comp: Option<str> = if v.encrypted {
+                                            match comp_db {
+                                                .Some(cs) => {
+                                                    if cs != tv.domain.TV_ENC_ALG_V2 {
+                                                        fail tv.domain.TvError.VerifyFail("unexpected blob compression in encrypted vault for ${ch}: ${cs}")
+                                                    }
+                                                    .Some(cs)
+                                                },
+                                                .None => fail tv.domain.TvError.VerifyFail("missing blob compression metadata in encrypted vault for ${ch}"),
+                                            }
+                                        } else {
+                                            comp_db
+                                        }
+                                        let pt = tv.store.read_blob_plain(v, ch, rel_use, comp, ch)?
+                                        if tv.domain.sha256_hex(pt.view_of())? != ch {
+                                            fail tv.domain.TvError.VerifyFail("raw_record blob hash mismatch during export: ${ch}")
+                                        }
+                                        let s = try { std.text.from_utf8_slice(pt.view_of())? } catch { _ => tv.domain.hex_encode(pt.view_of()) }
+                                        let r_s = tv.redact.redact_text(s, false, 0)
+                                        if red_cache.len() < 16384 && r_s.len() <= 8192 {
+                                            red_cache.insert(ch.clone(), r_s.clone())
+                                        }
+                                        r_s
+                                    } else if pj.starts_with("{\"bytes_b64\":\"") && pj.ends_with("\",\"encoding\":\"hex\"}") && pj.len() >= 33 {
+                                        let hx_s = pj[14..pj.len() - 19]
+                                        let hxb: [u8] = hx_s
+                                        let rb = try { tv.domain.hex_decode(hxb)? } catch { _ => fail tv.domain.TvError.VerifyFail("invalid inline hex during export: ${ch}") }
+                                        if tv.domain.sha256_hex(rb.view_of())? != ch {
+                                            fail tv.domain.TvError.VerifyFail("raw_record inline hash mismatch during export: ${ch}")
+                                        }
+                                        let s = try { std.text.from_utf8_slice(rb.view_of())? } catch { _ => "" }
+                                        let r_s = tv.redact.redact_text(s, false, 0)
+                                        if red_cache.len() < 16384 && r_s.len() <= 8192 {
+                                            red_cache.insert(ch.clone(), r_s.clone())
+                                        }
+                                        r_s
+                                    } else {
+                                        let hx = try { std.json.Cursor.new(pj).opt_str("bytes_b64")? } catch { _ => .None }
+                                        let rb = try { tv.domain.hex_decode(hx ?? "")? } catch { _ => fail tv.domain.TvError.VerifyFail("invalid inline hex during export: ${ch}") }
+                                        if tv.domain.sha256_hex(rb.view_of())? != ch {
+                                            fail tv.domain.TvError.VerifyFail("raw_record inline hash mismatch during export: ${ch}")
+                                        }
+                                        let s = try { std.text.from_utf8_slice(rb.view_of())? } catch { _ => "" }
+                                        let r_s = tv.redact.redact_text(s, false, 0)
+                                        if red_cache.len() < 16384 && r_s.len() <= 8192 {
+                                            red_cache.insert(ch.clone(), r_s.clone())
+                                        }
+                                        r_s
+                                    }
+                                },
                             }
-                            buf.push_str("{\"content_hash_hex\":${tv.domain.json_quote(ch)},\"coordinate\":${tv.domain.json_quote(tv.store.sql_col_str(sr, 2))},\"id\":${tv.domain.json_quote(tv.store.sql_col_str(sr, 0))},\"parse_state\":${tv.domain.json_quote(tv.store.sql_col_str(sr, 4))},\"payload\":${tv.domain.json_quote(raw_text)},\"source_id\":${tv.domain.json_quote(tv.store.sql_col_str(sr, 1))}}")
+                            buf.push_str("{\"content_hash_hex\":")
+                            let chb: [u8] = ch
+                            tv.domain.json_push_escaped(mut buf, chb)
+                            buf.push_str(",\"coordinate\":")
+                            let cr = tv.store.sql_col_str(sr, 2)
+                            let crb: [u8] = cr
+                            tv.domain.json_push_escaped(mut buf, crb)
+                            buf.push_str(",\"id\":")
+                            let id = tv.store.sql_col_str(sr, 0)
+                            let idb: [u8] = id
+                            tv.domain.json_push_escaped(mut buf, idb)
+                            buf.push_str(",\"parse_state\":")
+                            let ps = tv.store.sql_col_str(sr, 4)
+                            let psb: [u8] = ps
+                            tv.domain.json_push_escaped(mut buf, psb)
+                            buf.push_str(",\"payload\":")
+                            let rtb: [u8] = raw_text
+                            tv.domain.json_push_escaped(mut buf, rtb)
+                            buf.push_str(",\"source_id\":")
+                            let sid = tv.store.sql_col_str(sr, 1)
+                            let sidb: [u8] = sid
+                            tv.domain.json_push_escaped(mut buf, sidb)
+                            buf.push_byte(125)
                         }
                     } catch { e => { tv.store.sql_fin(sr); fail e } }
                     tv.store.sql_fin(sr)

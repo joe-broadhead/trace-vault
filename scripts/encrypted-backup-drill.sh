@@ -7,6 +7,7 @@ cd "$ROOT"
 source "$ROOT/scripts/lib/common.sh"
 ensure_bin
 WORKDIR=$(mktemp -d /tmp/tv-enc-bak.XXXXXX)
+trap 'rm -rf "$WORKDIR"' EXIT
 REPORT="${1:-$ROOT/dist/encrypted-backup-drill.json}"
 mkdir -p "$(dirname "$REPORT")"
 V1="$WORKDIR/v1"
@@ -33,19 +34,21 @@ if [[ "${BLOB_N}" -lt 1 ]]; then
 fi
 "$BIN" --vault "$V1" verify >/dev/null
 FROM=$(backup_path "$V1" "$BAK")
-BASE=$(basename "$FROM" .sqlite3)
-MAN="$BAK/${BASE}.manifest.json"
+DB="$FROM/vault.sqlite3"
+MAN="$FROM/manifest.json"
+test -f "$DB"
 test -f "$MAN"
-python3 - "$FROM" "$MAN" "$V1" <<'PY'
+test -d "$FROM/blobs"
+python3 - "$DB" "$MAN" "$FROM" <<'PY'
 import json,sys,hashlib,pathlib
-db, man, vault = map(pathlib.Path, sys.argv[1:4])
+db, man, bundle = map(pathlib.Path, sys.argv[1:4])
 m=json.loads(man.read_text())
 h=hashlib.sha256(db.read_bytes()).hexdigest()
 assert m.get("sqlite_sha256")==h, (m.get("sqlite_sha256"), h)
 enc = m.get("encryption_enabled")
 assert enc is True or enc == 1 or str(enc).lower() in ("true","1"), enc
-blobs=list((vault/"blobs").rglob("*"))
-assert any(p.is_file() for p in blobs), "no blob files"
+blobs=list((bundle/"blobs").rglob("*"))
+assert any(p.is_file() for p in blobs), "no blob files in backup bundle"
 print("manifest_ok", h[:16], "enc", enc, "blob_files", sum(1 for p in blobs if p.is_file()))
 PY
 # Key must travel with encrypted backup recovery (audit re-P1-2).
@@ -55,23 +58,23 @@ test -f "$TRACE_VAULT_KEY_FILE"
 # Install key into restored vault path for subsequent verify.
 mkdir -p "$V2/keys"
 cp -f "$TRACE_VAULT_KEY_FILE" "$V2/keys/master.key"
+chmod 600 "$V2/keys/master.key"
 "$BIN" --vault "$V2" verify >/dev/null
 RBN=$(find "$V2/blobs" -type f 2>/dev/null | wc -l | tr -d ' ')
 test "${RBN}" -ge 1
 python3 - "$REPORT" "$FROM" "$MAN" <<'PY'
 import json,sys,pathlib
-out, db, man = sys.argv[1:4]
+out, bundle, man = sys.argv[1:4]
 m=json.loads(pathlib.Path(man).read_text())
 json.dump({
   "kind":"encrypted_backup_drill",
   "privacy":"fixture-only",
   "passed": True,
-  "backup_basename": pathlib.Path(db).name,
+  "backup_basename": pathlib.Path(bundle).name,
   "manifest_encryption_enabled": m.get("encryption_enabled"),
   "manifest_sha256_prefix": (m.get("sqlite_sha256") or "")[:16],
   "requires_aes_gcm_blob": True,
 }, open(out,"w"), indent=2)
 print(json.dumps({"passed":True}, indent=2))
 PY
-rm -rf "$WORKDIR"
 echo "==> encrypted-backup-drill ok -> $REPORT"

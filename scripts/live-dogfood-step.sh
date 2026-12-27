@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One private live-dogfood soak step (JOE-1428).
+# One private live-dogfood soak step.
 #
 # Incremental ingest (+ periodic verify) against operator roots; appends a
 # redacted metrics NDJSON line (counts/exit codes only — no session text).
@@ -10,7 +10,7 @@
 #   ./scripts/live-dogfood-step.sh
 #
 # Env:
-#   TRACE_VAULT_BIN   binary (default: target/release/trace-vault)
+#   TRACE_VAULT_BIN   binary (default: tv/trace-vault)
 #   TRACE_VAULT_DIR   vault directory (required)
 #   TV_ROOTS          space-separated discovery roots (required)
 #   TV_PROVIDERS      optional provider filter
@@ -90,7 +90,7 @@ run_with_timeout() {
 is_vault_lock_err() {
   local errf="$1"
   [[ -f "$errf" ]] || return 1
-  grep -qiE 'lock:|Resource temporarily unavailable|os error 35|WouldBlock' "$errf" 2>/dev/null
+  grep -qiE 'vault lock is busy|lock:|Resource temporarily unavailable|os error 35|WouldBlock' "$errf" 2>/dev/null
 }
 
 # Prefer util-linux flock when present; else mkdir-based lock with stale PID reclaim.
@@ -268,34 +268,13 @@ def load(name):
 
 status = load("last-status.json") or {}
 verify = load("last-verify.json") or {}
-ingest_root = load("last-ingest.json") or {}
-# CLI wraps payload as {"ingest": {...}, "derived": {...}}
-ingest = ingest_root
-if isinstance(ingest_root, dict) and isinstance(ingest_root.get("ingest"), dict):
-    ingest = ingest_root["ingest"]
+ingest = load("last-ingest.json") or {}
 
 ingest_summary = {}
 if isinstance(ingest, dict):
-    for k in ("sources_processed", "errors", "stats", "total", "run_id"):
+    for k in ("sources", "inserted", "skipped", "quarantined", "unknown", "tombstoned", "errors"):
         if k in ingest:
-            if k == "errors" and isinstance(ingest[k], list):
-                ingest_summary["error_count"] = len(ingest[k])
-            else:
-                ingest_summary[k] = ingest[k]
-    if "stats" in ingest and isinstance(ingest["stats"], dict):
-        ingest_summary["stats"] = {
-            sk: ingest["stats"].get(sk)
-            for sk in (
-                "observed",
-                "inserted",
-                "normalized",
-                "failed",
-                "excluded",
-                "quarantined",
-                "unknown",
-                "previously_seen",
-            )
-        }
+            ingest_summary[k] = ingest[k]
 
 row = {
     "kind": "live_dogfood_step",
@@ -308,15 +287,14 @@ row = {
     "verify_ran": os.environ["TV_STEP_VERIFY_RAN"] == "1",
     "verify_rc": int(os.environ["TV_STEP_VERIFY_RC"]),
     "verify_ok": verify.get("ok") if verify else None,
-    "verify_raw_count": verify.get("raw_count") if verify else None,
-    "sqlite_hwm_issues": verify.get("sqlite_hwm_issues") if verify else None,
+    "verify_raw_records": verify.get("raw_records") if verify else None,
+    "inline_hash_mismatches": verify.get("inline_hash_mismatches") if verify else None,
+    "batch_range_gaps": verify.get("batch_range_gaps") if verify else None,
     "tool_half_orphans": verify.get("tool_half_orphans") if verify else None,
-    "raw_hash_mismatches": verify.get("raw_hash_mismatches") if verify else None,
     "status": {
         "raw_records": status.get("raw_records"),
         "sources": status.get("sources"),
-        "schema_user_version": status.get("schema_user_version"),
-        "contract_version": status.get("contract_version"),
+        "schema_version": status.get("schema_version"),
     },
     "ingest_summary": ingest_summary,
     "privacy": "no raw payloads or session text",

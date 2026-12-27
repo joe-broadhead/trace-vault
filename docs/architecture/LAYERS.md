@@ -8,14 +8,16 @@
 ## Dependency direction
 
 ```
-tv-domain
+tv.native (extern service TvSys -> tv/c/ thin C shim < 1,000 LOC)
    ↑
-tv-store     tv-adapters
-   ↑              ↑
-   └──── tv-ingest ────┘
-            ↑
-         tv-cli
+tv.domain / tv.redact
+   ↑
+tv.store     tv.adapters     tv.ops
+   ↑              ↑             ↑
+   └──────── tv.ingest ─────────┘
+                  ↑
+               tv.cli (tv.main)
 ```
 
 CLI must not contain business logic beyond argument parsing and presentation.
-Adapters cannot open stores outside shared snapshot/reader services or write arbitrary tables — they only emit envelopes + emissions consumed by `Vault::commit_batch`.
+Adapters cannot open stores outside shared read-only snapshot/reader services or write arbitrary tables — they only emit envelopes + emissions committed atomically by `tv.store`.

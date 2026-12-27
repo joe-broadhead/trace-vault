@@ -1,9 +1,9 @@
-# Provider support matrix (v1.0.0)
+# Provider support matrix (Blood `0.0.25` edition)
 
-Capability rows are hand-curated from the adapter manifests. **GA** is the frozen
+Capability rows are hand-curated from the adapters registered in `tv/adapters.blood` (13 total: the 11 providers below plus the `reference` and `reference-sqlite` conformance self-test adapters; aliases `claude` → `claude-code` and `opencode2` → `opencode`). **GA** is the frozen
 v1.0.0 class: Pi, Claude Code, Grok, and OpenCode. **Supported** is a production
 contract against a named installed version. It is not that class. Do not advertise
-every provider as GA.
+every provider as GA. Historical Rust `1.0.0` evidence is preserved on branch `rust-archive` (tag `rust-archive-9431342`).
 
 | Provider | Adapter | Source kinds | Fingerprints | Parser | Class |
 |----------|---------|--------------|--------------|--------|-------|

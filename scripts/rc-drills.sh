@@ -7,6 +7,7 @@ cd "$ROOT"
 source "$ROOT/scripts/lib/common.sh"
 ensure_bin
 WORKDIR=$(mktemp -d /tmp/tv-rc-drills.XXXXXX)
+trap 'rm -rf "$WORKDIR"' EXIT
 REPORT="${1:-$ROOT/dist/rc-drills-report.json}"
 mkdir -p "$(dirname "$REPORT")"
 echo "==> rc-drills workdir=$WORKDIR"
@@ -21,6 +22,9 @@ mkdir -p "$BAK"
 "$BIN" --vault "$V1" verify
 S1=$("$BIN" --json --vault "$V1" status)
 FROM=$(backup_path "$V1" "$BAK")
+test -f "$FROM/manifest.json"
+test -f "$FROM/vault.sqlite3"
+test -d "$FROM/blobs"
 "$BIN" --vault "$V1" restore --from "$FROM" --to "$V2"
 "$BIN" --vault "$V2" verify
 S2=$("$BIN" --json --vault "$V2" status)
@@ -60,4 +64,3 @@ print(json.dumps(r,indent=2))
 sys.exit(0 if r["passed"] else 1)
 PY
 echo "==> rc-drills ok -> $REPORT"
-rm -rf "$WORKDIR"
