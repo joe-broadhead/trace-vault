@@ -1,31 +1,22 @@
 # Contributing to trace-vault
 
 ## Principles
-- Prefer small, evidenced changes over broad rewrites.
+- Keep all application logic in pure Blood `0.0.25` under `tv/`; keep `tv/c/` strictly under **1,000 total lines** (`.c` + `.h`, CI-gated).
+- Never hand-roll cryptography or parse untrusted input in C.
 - Never mutate native provider stores.
-- Do not claim provider support without fixtures + conformance.
+- Never silently drop records or swallow SQLite/I/O errors.
 - Do not put real user traces or secrets into the repository.
 
 ## Workflow
-1. Branch from `master` (or worktree).
-2. `cargo test --workspace --locked`
-3. `cargo clippy --workspace --all-targets --locked -- -D warnings`
-4. `cargo fmt --all`
-5. Update docs/fixtures when contracts change.
-6. Direct push to `master` is allowed for the owner during private RC velocity.
-7. Branch protection on `master` is already applied; see `docs/release/BRANCH_PROTECTION.md`.
+1. Branch from `master`.
+2. `make check` (C LOC `< 1,000` gate, strict `clang -Werror`, `blood check --all-errors`).
+3. `make test` (`TRACE_VAULT_FIXTURES_DIR=$PWD/fixtures/providers blood test --timeout 180 --all-errors`).
+4. `make sanitize` (`blood test --dev --asan` and `blood test --dev --ubsan`).
+5. `make seal && make conformance && make smoke`.
+6. Update docs and fixtures when contracts change.
 
-## Evidence gates
-- Claim matrix: `docs/architecture/CLAIM_MATRIX.md`
-- Soak: `./scripts/soak.sh`
-- Dogfood: `./scripts/dogfood-qualify.sh`
-- Sign: `./scripts/sign-release.sh`
-
-## Adding a provider
-See [`docs/providers/ADAPTER_AUTHORING.md`](https://github.com/joe-broadhead/trace-vault/blob/master/docs/providers/ADAPTER_AUTHORING.md).
-
-## Architecture decisions
-Record ADRs under `docs/adr/`.
+## CI Gates
+- `.github/workflows/ci.yml` runs on `ubuntu-latest` and `macos-latest` with pinned Blood `0.0.25` installer SHA-256 verification, strict C `-Werror`, `< 1,000` C LOC gate, native tests, ASan/UBSan tests, release build (`--release --opt z --lto full --strip-blame`), network symbol seal check, conformance, smoke test, action pin / pipe-to-shell check, version check, and `mkdocs build --strict`.
 
 ## License
 Contributions are dual-licensed Apache-2.0 OR MIT.

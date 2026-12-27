@@ -1,0 +1,783 @@
+namespace tv.ingest
+
+pub struct DiscoveredSource {
+    pub provider: str,
+    pub kind: str, // "jsonl" | "zstd_jsonl" | "sqlite"
+    pub path: str,
+}
+
+fn to_lower_str(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        out.push_byte(if c >= 65 && c <= 90 { c + 32 } else { c })
+        i += 1
+    }
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
+fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() > 0 { parts[parts.len() - 1].clone() } else { path.clone() }
+}
+
+fn prov_allowed(prov: str, providers: [str]) -> bool {
+    if providers.len() == 0 { return true }
+    let i: u64 = 0
+    while i < providers.len() {
+        let c = tv.adapters.canonical_provider(providers[i]) ?? providers[i]
+        if c == prov { return true }
+        i += 1
+    }
+    false
+}
+
+fn is_excluded(canon_path: str, excludes: [str]) -> bool {
+    let i: u64 = 0
+    while i < excludes.len() {
+        if tv.domain.path_under_dir(canon_path, excludes[i]) { return true }
+        i += 1
+    }
+    false
+}
+
+fn classify_file(path: str, forced_prov: Option<str>, providers: [str]) -> Option<DiscoveredSource> {
+    let low = to_lower_str(path)
+    let base = base_name(low)
+    if base.ends_with(".sqlite-wal") || base.ends_with(".sqlite-shm") || base.ends_with(".sqlite-journal") ||
+       base.ends_with(".db-wal") || base.ends_with(".db-shm") { return .None }
+    let is_zst = base.ends_with(".jsonl.zstd") || base.ends_with(".jsonl.zst")
+    let is_jsonl = base.ends_with(".jsonl")
+    let is_sq = base.ends_with(".db") || base.ends_with(".sqlite") || base.ends_with(".sqlite3")
+    if !is_zst && !is_jsonl && !is_sq { return .None }
+
+    let prov: Option<str> = match forced_prov {
+        .Some(fp) => tv.adapters.canonical_provider(fp),
+        .None => {
+            if is_zst && (low.contains("/dsh/") || base.ends_with("session.v3.jsonl.zstd") || base.ends_with("session.v3.jsonl.zst")) { .Some("dsh") }
+            else if is_sq && (low.contains("/opencode/") || base == "opencode.db") { .Some("opencode") }
+            else if is_sq && (low.contains("/hermes/") || base == "state.db") { .Some("hermes") }
+            else if is_sq && (low.contains("/goose/") || base == "sessions.db") { .Some("goose") }
+            else if is_sq && (low.contains("/pi-durable/") || base.contains("hr-fixture")) { .Some("pi-durable") }
+            else if low.contains("/openclaw/") { .Some("openclaw") }
+            else if is_jsonl && (low.contains("/claude-code/") || low.contains("/.claude/")) { .Some("claude-code") }
+            else if is_jsonl && (low.contains("/codex/") || low.contains("/.codex/")) { .Some("codex") }
+            else if is_jsonl && (low.contains("/grok/") || low.contains("/.grok/")) { .Some("grok") }
+            else if is_jsonl && (low.contains("/prime/") || low.contains("/.prime/")) { .Some("prime") }
+            else if (is_jsonl || is_zst) && (low.contains("/dsh/") || low.contains("/.dsh/")) { .Some("dsh") }
+            else if is_jsonl && (low.contains("/pi/") || low.contains("/.pi/")) { .Some("pi") }
+            else if is_jsonl { .Some("reference") }
+            else if is_sq { .Some("reference-sqlite") }
+            else { .None }
+        },
+    }
+    match prov {
+        .Some(p) => {
+            if !prov_allowed(p, providers) { return .None }
+            let kind = if is_zst { "zstd_jsonl" } else if is_sq { "sqlite" } else { "jsonl" }
+            .Some(DiscoveredSource { provider: p, kind, path: path.clone() })
+        },
+        .None => .None,
+    }
+}
+
+fn walk_confined(
+    path: str,
+    canon_root: str,
+    excludes: [str],
+    depth: u64,
+    forced_prov: Option<str>,
+    providers: [str],
+    mut seen: std.Set<str>,
+    mut out: Vec<DiscoveredSource>,
+) needs { tv.native.TvSys } {
+    if depth > 16 || tv.domain.has_dotdot_segment(path) { return }
+    let meta = match tv.store.px_lstat(path) { .Some(m) => m, .None => return }
+    let ftype = meta.mode & tv.domain.S_IFMT
+    // Reject symlinks, FIFOs, sockets, devices!
+    if ftype == tv.domain.S_IFLNK { return }
+    let cp = try { tv.store.px_realpath(path)? } catch { _ => return }
+    if !tv.domain.path_under_dir(cp, canon_root) { return }
+    if is_excluded(cp, excludes) { return }
+    if ftype == tv.domain.S_IFREG {
+        match classify_file(cp, forced_prov, providers) {
+            .Some(src) => {
+                let k = "${src.provider}|${src.path}"
+                if seen.insert(k) { out.push(src) }
+            },
+            .None => (),
+        }
+        return
+    }
+    if ftype != tv.domain.S_IFDIR { return }
+    let entries = try { tv.store.px_listdir(cp)? } catch { _ => return }
+    entries.sort()
+    let i: u64 = 0
+    while i < entries.len() {
+        walk_confined("${cp}/${entries[i]}", canon_root, excludes, depth + 1, forced_prov, providers, mut seen, mut out)
+        i += 1
+    }
+}
+
+pub fn discover_sources(roots: [str], excludes: [str], providers: [str]) -> Vec<DiscoveredSource> needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let canon_excl = Vec.new<str>()
+    let ei: u64 = 0
+    while ei < excludes.len() {
+        let ex = excludes[ei]
+        if tv.domain.has_dotdot_segment(ex) { fail tv.domain.TvError.Usage("hostile --exclude-root path: ${ex}") }
+        let ce = try { tv.store.px_realpath(ex)? } catch { _ => ex.clone() }
+        canon_excl.push(ce)
+        ei += 1
+    }
+
+    let forced: Option<str> = if providers.len() == 1 { .Some(providers[0].clone()) } else { .None }
+    let seen = std.Set.new<str>()
+    let out = Vec.new<DiscoveredSource>()
+    let ri: u64 = 0
+    while ri < roots.len() {
+        let r = roots[ri]
+        if r.len() == 0 || tv.domain.has_dotdot_segment(r) {
+            fail tv.domain.TvError.Usage("hostile --root path: ${r}")
+        }
+        let cr = tv.store.px_realpath(r)?
+        walk_confined(cr, cr, canon_excl.view_of(), 0, forced, providers, mut seen, mut out)
+        ri += 1
+    }
+    out
+}
+
+pub fn cmd_discover(roots: [str], excludes: [str], providers: [str], as_json: bool) -> tv.domain.CmdResult needs { tv.native.TvSys } {
+    try {
+        let srcs = discover_sources(roots, excludes, providers)?
+        let b = std.bytes.Bytes.new()
+        if as_json { b.push_byte(91) }
+        let i: u64 = 0
+        while i < srcs.len() {
+            let s = srcs[i]
+            if as_json {
+                if i > 0 { b.push_byte(44) }
+                b.push_str("{\"kind\":${tv.domain.json_quote(s.kind)},\"path\":${tv.domain.json_quote(s.path)},\"provider\":${tv.domain.json_quote(s.provider)}}")
+            } else {
+                b.push_str("${s.provider} ${s.kind} ${s.path}\n")
+            }
+            i += 1
+        }
+        if as_json { b.push_str("]\n") }
+        tv.domain.ok_out(try { b.to_str()? } catch { _ => "[]\n" })
+    } catch { e => tv.domain.err_out(e) }
+}
+
+// ---- File fingerprint with FULL prefix SHA-256 for mid-file rewrite detection! ----
+
+struct SourceFp {
+    fp: str,
+    size: i64,
+    mtime_ms: i64,
+    dev: i64,
+    ino: i64,
+    head_sha: str,
+}
+
+fn compute_source_fp(path: str) -> SourceFp needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let pb: [u8] = path
+    let fd = tv.native.TvSys.px_open_ro_nofollow(pb)
+    if fd < 0 { fail tv.domain.TvError.Io("cannot open source (nofollow/regular): ${path}") }
+    let meta = match tv.store.px_fstat(fd) {
+        .Some(m) => m,
+        .None => { tv.native.TvSys.px_close_fd(fd); fail tv.domain.TvError.Io("fstat failed: ${path}") },
+    }
+    let head = Vec.filled<u8>(4096, 0u8)
+    let hn = tv.native.TvSys.px_pread(fd, 0, mut head.items.slice_mut(0, 4096))
+    tv.native.TvSys.px_close_fd(fd)
+    if hn < 0 { fail tv.domain.TvError.Io("pread head failed: ${path}") }
+    let head_sha = tv.domain.sha256_hex(head.view_of()[0..hn.to_u64()])?
+    let full_sha = tv.domain.sha256_file_hex(path)?
+    let fp = "${meta.size}:${meta.mtime_ms}:${meta.dev}:${meta.ino}:${head_sha[0..16]}:${full_sha[0..32]}"
+    SourceFp { fp, size: meta.size, mtime_ms: meta.mtime_ms, dev: meta.dev, ino: meta.ino, head_sha }
+}
+
+fn hash_prefix_bytes(path: str, prefix_len: i64) -> str needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let pb: [u8] = path
+    let fd = tv.native.TvSys.px_open_ro_nofollow(pb)
+    if fd < 0 { fail tv.domain.TvError.Io("cannot open source for prefix hash: ${path}") }
+    let h = tv.native.TvSys.sha_new()
+    if h == 0 { tv.native.TvSys.px_close_fd(fd); fail tv.domain.TvError.Crypto("sha_new failed") }
+    let chunk = Vec.filled<u8>(65536, 0u8)
+    let off: i64 = 0
+    while off < prefix_len {
+        let rem = prefix_len - off
+        let want = if rem > 65536 { 65536u64 } else { rem.to_u64() }
+        let n = tv.native.TvSys.px_pread(fd, off, mut chunk.items.slice_mut(0, want))
+        if n < 0 { tv.native.TvSys.sha_free(h); tv.native.TvSys.px_close_fd(fd); fail tv.domain.TvError.Io("prefix read error") }
+        if n == 0 { break }
+        if tv.native.TvSys.sha_update(h, chunk.view_of()[0..n.to_u64()]) != 0 {
+            tv.native.TvSys.sha_free(h); tv.native.TvSys.px_close_fd(fd); fail tv.domain.TvError.Crypto("sha_update error")
+        }
+        off += n
+    }
+    tv.native.TvSys.px_close_fd(fd)
+    let dig = Vec.filled<u8>(32, 0u8)
+    if tv.native.TvSys.sha_final(h, mut dig.items.slice_mut(0, 32)) != 0 {
+        fail tv.domain.TvError.Crypto("sha_final error")
+    }
+    tv.domain.hex_encode(dig.view_of())
+}
+
+// ---- Bounded TV_MAX_RECORD_BYTES streaming JSONL reader (never uncapped getline!) ----
+
+fn ingest_jsonl_file(
+    v: tv.store.Vault,
+    provider: str,
+    path: str,
+    install_id: str,
+    source_id: str,
+    cur_gen: i64,
+    start_off: i64,
+    run_id: str,
+    observed_at: str,
+    batch_size: u64,
+    cur_fp: str,
+) -> tv.store.BatchStats needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let pb: [u8] = path
+    let fd = tv.native.TvSys.px_open_ro_nofollow(pb)
+    if fd < 0 { fail tv.domain.TvError.Io("cannot open jsonl (nofollow): ${path}") }
+    let tot_ins: i64 = 0
+    let tot_q: i64 = 0
+    let tot_u: i64 = 0
+    let tot_t: i64 = 0
+    let ctx_session = ""
+    let tt = tv.adapters.new_tool_tracker()
+    let pairs = Vec.new<tv.adapters.PairUpdate>()
+    let batch = Vec.new<tv.store.RawRec>()
+    let batch_idx: i64 = 0
+    let off = start_off
+    let read_buf = Vec.filled<u8>(65536, 0u8)
+    let line_buf = Vec.new<u8>()
+    let line_start = start_off
+    let dropping = false
+    let batch_cursor_before = "${start_off}"
+
+    try {
+        loop {
+            let n = tv.native.TvSys.px_pread(fd, off, mut read_buf.items.slice_mut(0, 65536))
+            if n < 0 { fail tv.domain.TvError.Io("read error in ${path}") }
+            if n == 0 {
+                // Handle final line without trailing newline (never silently drop!)
+                if dropping {
+                    let qrec = tv.adapters.mk_quarantine_raw(install_id, source_id, "byte:${line_start}-${off}:g${cur_gen}", "record_too_large", observed_at, "[]")?
+                    batch.push(qrec)
+                } else if line_buf.len() > 0 {
+                    let rec = tv.adapters.parse_jsonl_line(provider, install_id, source_id, cur_gen, line_start, line_buf.view_of(), observed_at, mut ctx_session, mut tt, mut pairs)?
+                    batch.push(rec)
+                }
+                break
+            }
+            let slice = read_buf.view_of()[0..n.to_u64()]
+            let i: u64 = 0
+            while i < slice.len() {
+                let b = slice[i]
+                let byte_pos = off + i.to_i64()
+                if b == 10 { // '\n'
+                    if dropping {
+                        let qrec = tv.adapters.mk_quarantine_raw(install_id, source_id, "byte:${line_start}-${byte_pos}:g${cur_gen}", "record_too_large", observed_at, "[]")?
+                        batch.push(qrec)
+                        dropping = false
+                    } else {
+                        let rec = tv.adapters.parse_jsonl_line(provider, install_id, source_id, cur_gen, line_start, line_buf.view_of(), observed_at, mut ctx_session, mut tt, mut pairs)?
+                        batch.push(rec)
+                        line_buf.clear()
+                    }
+                    line_start = byte_pos + 1
+                    if batch.len() >= batch_size {
+                        let ca = "${line_start}"
+                        let bs = tv.store.commit_raw_batch(v, run_id, source_id, batch_cursor_before, ca, batch_idx, batch.view_of(), true, cur_gen, cur_fp)?
+                        let pi: u64 = 0
+                        while pi < pairs.len() { tv.adapters.pair_tool_result_db(v.db, mut tt, pairs[pi].call_id, pairs[pi].result_ev_id); pi += 1 }
+                        pairs.clear()
+                        tot_ins += bs.inserted; tot_q += bs.quarantined; tot_u += bs.unknown; tot_t += bs.tombstoned
+                        batch_cursor_before = ca
+                        batch_idx += 1
+                        batch.clear()
+                    }
+                } else if !dropping {
+                    if line_buf.len() >= tv.domain.TV_MAX_RECORD_BYTES {
+                        line_buf.clear()
+                        dropping = true
+                    } else {
+                        line_buf.push(b)
+                    }
+                }
+                i += 1
+            }
+            off += n
+        }
+        if batch.len() > 0 {
+            let ca = "${off}"
+            let bs = tv.store.commit_raw_batch(v, run_id, source_id, batch_cursor_before, ca, batch_idx, batch.view_of(), true, cur_gen, cur_fp)?
+            let pi: u64 = 0
+            while pi < pairs.len() { tv.adapters.pair_tool_result_db(v.db, mut tt, pairs[pi].call_id, pairs[pi].result_ev_id); pi += 1 }
+            tot_ins += bs.inserted; tot_q += bs.quarantined; tot_u += bs.unknown; tot_t += bs.tombstoned
+        }
+    } catch { e => {
+        tv.native.TvSys.px_close_fd(fd)
+        fail e
+    } }
+    tv.native.TvSys.px_close_fd(fd)
+    tv.store.BatchStats { inserted: tot_ins, quarantined: tot_q, unknown: tot_u, tombstoned: tot_t }
+}
+
+// ---- Installation roots (EXACT string dedup — fixes TV-23 substring bug!) ----
+
+fn upsert_installation(db: u64, roots: [str], record_roots: bool) -> str needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let host = tv.store.hostname_str()
+    let user = tv.store.username_str()
+    let now = tv.domain.now_rfc3339_ms()
+    let inst_id = tv.domain.id_from_parts("inst", [host.clone(), user.clone()])?
+    let existing = Vec.new<str>()
+    let cur = tv.store.sql_scalar_str_p1(db, "SELECT roots_json FROM installations WHERE id=?1", inst_id)?
+    match cur {
+        .Some(rj) => {
+            let doc_res: Option<std.json.Value> = try { .Some(std.json.Value.parse(rj)?) } catch { _ => .None }
+            match doc_res {
+                .Some(arr) => if arr.is_array() {
+                    let i: u64 = 0
+                    while i < arr.len() {
+                        match arr.at_view(i) { .Some(v) => match v.as_str() { .Some(s) => existing.push(s), .None => () }, .None => () }
+                        i += 1
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    if record_roots && roots.len() > 0 {
+        let i: u64 = 0
+        while i < roots.len() {
+            let r = roots[i]
+            let found = false
+            let j: u64 = 0
+            while j < existing.len() { if existing[j] == r { found = true; break }; j += 1 }
+            if !found { existing.push(r.clone()) }
+            i += 1
+        }
+    }
+    let jb = std.bytes.Bytes.new()
+    jb.push_byte(91)
+    let k: u64 = 0
+    while k < existing.len() {
+        if k > 0 { jb.push_byte(44) }
+        jb.push_str(tv.domain.json_quote(existing[k]))
+        k += 1
+    }
+    jb.push_byte(93)
+    let rjson = try { jb.to_str()? } catch { _ => "[]" }
+    let fp = tv.domain.sha256_hex("${host}|${user}")?
+    let st = tv.store.sql_prepare(db, "INSERT INTO installations(id,fingerprint,hostname,username,roots_json,created_at) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET roots_json=excluded.roots_json")?
+    try {
+        tv.store.sql_bind_text(st, 1, inst_id)?
+        tv.store.sql_bind_text(st, 2, fp)?
+        tv.store.sql_bind_text(st, 3, host)?
+        tv.store.sql_bind_text(st, 4, user)?
+        tv.store.sql_bind_text(st, 5, rjson)?
+        tv.store.sql_bind_text(st, 6, now)?
+        tv.store.sql_step_done(db, st)?
+    } catch { e => { tv.store.sql_fin(st); fail e } }
+    tv.store.sql_fin(st)
+    inst_id
+}
+
+fn load_known_roots(db: u64) -> Vec<str> needs { tv.native.TvSys } {
+    let out = Vec.new<str>()
+    let st = try { tv.store.sql_prepare(db, "SELECT roots_json FROM installations")? } catch { _ => return out }
+    let _ = try {
+        while tv.store.sql_step(db, st)? {
+            let rj = tv.store.sql_col_str(st, 0)
+            let arr = std.json.Value.parse(rj)?
+            if arr.is_array() {
+                let i: u64 = 0
+                while i < arr.len() {
+                    match arr.at_view(i) { .Some(v) => match v.as_str() { .Some(s) => out.push(s), .None => () }, .None => () }
+                    i += 1
+                }
+            }
+        }
+    } catch { _ => () }
+    tv.store.sql_fin(st)
+    out
+}
+
+// ---- cmd_ingest (checked batch + cursor atomicity + mid-file rewrite detection + --fail-fast!) ----
+
+pub fn cmd_ingest(
+    vault_dir: str,
+    roots: [str],
+    excludes: [str],
+    providers: [str],
+    batch_size: u64,
+    fail_fast: bool,
+    force_rescan: bool,
+    do_rebuild: bool,
+    record_roots: bool,
+    as_json: bool,
+) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        let bs = if batch_size < 1 { tv.domain.TV_DEFAULT_BATCH_SIZE } else if batch_size > tv.domain.TV_MAX_BATCH_SIZE { tv.domain.TV_MAX_BATCH_SIZE } else { batch_size }
+        let srcs = discover_sources(roots, excludes, providers)?
+        let v = tv.store.vault_open(vault_dir, false)?
+        let tot_ins: i64 = 0
+        let tot_quar: i64 = 0
+        let tot_unk: i64 = 0
+        let tot_tomb: i64 = 0
+        let skipped: i64 = 0
+        let errors: i64 = 0
+        let home = std.sys.Env.var("HOME") ?? ""
+        try {
+            let inst_id = upsert_installation(v.db, roots, record_roots)?
+            let now = tv.domain.now_rfc3339_ms()
+            let run_id = "run_${tv.domain.uuid_v4()?}"
+            let rs = tv.store.sql_prepare(v.db, "INSERT INTO ingest_runs(id,state,started_at,stats_json,config_json) VALUES(?1,'running',?2,'{}','{}')")?
+            try { tv.store.sql_bind_text(rs, 1, run_id)?; tv.store.sql_bind_text(rs, 2, now)?; tv.store.sql_step_done(v.db, rs)? } catch { e => { tv.store.sql_fin(rs); fail e } }
+            tv.store.sql_fin(rs)
+
+            let i: u64 = 0
+            while i < srcs.len() {
+                let s = srcs[i]
+                let fp_res: Option<SourceFp> = try { .Some(compute_source_fp(s.path)?) } catch { _ => .None }
+                let sfp = match fp_res {
+                    .Some(f) => f,
+                    .None => {
+                        errors += 1
+                        if fail_fast { fail tv.domain.TvError.Io("failed to fingerprint source: ${s.path}") }
+                        i += 1
+                        continue
+                    },
+                }
+                let src_id = tv.domain.id_from_parts("src", [inst_id.clone(), s.provider.clone(), s.kind.clone(), s.path.clone()])?
+                let ppath = tv.domain.portable_path(s.path, home)
+                let su = tv.store.sql_prepare(v.db, "INSERT INTO source_objects(id,installation_id,provider,kind,path,portable_path,generation,size_bytes,mtime_ms) VALUES(?1,?2,?3,?4,?5,?6,0,?7,?8) ON CONFLICT(id) DO UPDATE SET size_bytes=excluded.size_bytes,mtime_ms=excluded.mtime_ms")?
+                try {
+                    tv.store.sql_bind_text(su, 1, src_id)?; tv.store.sql_bind_text(su, 2, inst_id)?
+                    tv.store.sql_bind_text(su, 3, s.provider)?; tv.store.sql_bind_text(su, 4, s.kind)?
+                    tv.store.sql_bind_text(su, 5, s.path)?; tv.store.sql_bind_text(su, 6, ppath)?
+                    tv.store.sql_bind_i64(su, 7, sfp.size)?; tv.store.sql_bind_i64(su, 8, sfp.mtime_ms)?
+                    tv.store.sql_step_done(v.db, su)?
+                } catch { e => { tv.store.sql_fin(su); fail e } }
+                tv.store.sql_fin(su)
+
+                // Read prior cursor + generation + fingerprint
+                let cur_pos = ""
+                let cur_gen: i64 = 0
+                let cur_fp = ""
+                if !force_rescan {
+                    let cs = tv.store.sql_prepare(v.db, "SELECT position, generation, COALESCE(content_fingerprint,'') FROM source_cursors WHERE source_id=?1")?
+                    try {
+                        tv.store.sql_bind_text(cs, 1, src_id)?
+                        if tv.store.sql_step(v.db, cs)? {
+                            cur_pos = tv.store.sql_col_str(cs, 0)
+                            cur_gen = tv.native.TvSys.sql_col_i64(cs, 1)
+                            cur_fp = tv.store.sql_col_str(cs, 2)
+                        }
+                    } catch { e => { tv.store.sql_fin(cs); fail e } }
+                    tv.store.sql_fin(cs)
+                }
+                if !force_rescan && cur_fp.len() > 0 && cur_fp == sfp.fp {
+                    skipped += 1
+                    i += 1
+                    continue
+                }
+
+                // Ingest by kind — cursor NEVER advances on failure!
+                let ing_ok: std.Result<(), tv.domain.TvError> = try {
+                    if s.kind == "jsonl" {
+                        let start_off: i64 = 0
+                        if !force_rescan && cur_pos.len() > 0 {
+                            let prev = try { std.num.parse_i64(cur_pos)? } catch { _ => 0i64 }
+                            if prev > 0 && prev <= sfp.size {
+                                // Detect mid-file rewrite via prefix SHA-256 + inode!
+                                let prev_prefix = tv.store.db_meta_get(v.db, "meta", "pfx:${src_id}")? ?? ""
+                                let cur_prefix = hash_prefix_bytes(s.path, prev)?
+                                if prev_prefix.len() > 0 && prev_prefix == cur_prefix {
+                                    start_off = prev
+                                } else {
+                                    // Mid-file rewrite or first migration -> re-ingest from byte 0 under new generation!
+                                    cur_gen += 1
+                                    start_off = 0
+                                }
+                            } else if prev > sfp.size {
+                                cur_gen += 1
+                                start_off = 0
+                            }
+                        }
+                        let st = ingest_jsonl_file(v, s.provider, s.path, inst_id, src_id, cur_gen, start_off, run_id, now, bs, sfp.fp)?
+                        // Persist full-file prefix hash for future mid-file rewrite detection!
+                        let new_pfx = tv.domain.sha256_file_hex(s.path)?
+                        tv.store.db_meta_set(v.db, "meta", "pfx:${src_id}", new_pfx)?
+                        tot_ins += st.inserted; tot_quar += st.quarantined; tot_unk += st.unknown; tot_tomb += st.tombstoned
+                    } else if s.kind == "zstd_jsonl" {
+                        let snap = "${v.vault_dir}/snapshots/snap-${tv.domain.uuid_v4()?}.jsonl"
+                        let sb: [u8] = s.path
+                        let db_p: [u8] = snap
+                        let dec = tv.native.TvSys.zstd_decompress_file(sb, db_p, tv.domain.TV_MAX_ZSTD_OUT_BYTES)
+                        if dec < 0 {
+                            fail tv.domain.TvError.Io("corrupt, truncated, or oversized zstd frame: ${s.path}")
+                        }
+                        let st = try { ingest_jsonl_file(v, s.provider, snap, inst_id, src_id, cur_gen, 0, run_id, now, bs, sfp.fp)? } catch { e => {
+                            let _ = tv.native.TvSys.px_unlink(db_p)
+                            fail e
+                        } }
+                        let _ = tv.native.TvSys.px_unlink(db_p)
+                        tot_ins += st.inserted; tot_quar += st.quarantined; tot_unk += st.unknown; tot_tomb += st.tombstoned
+                    } else if s.kind == "sqlite" {
+                        let snap = "${v.vault_dir}/snapshots/snap-${tv.domain.uuid_v4()?}.sqlite"
+                        let sb: [u8] = s.path
+                        let db_p: [u8] = snap
+                        if tv.native.TvSys.sql_snapshot_ro(sb, db_p) != 0 {
+                            fail tv.domain.TvError.Io("sqlite read-only snapshot failed: ${s.path}")
+                        }
+                        let sr = try { tv.adapters.ingest_sqlite_provider(v, s.provider, snap, inst_id, src_id, cur_gen, cur_pos, run_id, now)? } catch { e => {
+                            let _ = tv.native.TvSys.px_unlink(db_p)
+                            fail e
+                        } }
+                        let _ = tv.native.TvSys.px_unlink(db_p)
+                        // Advance SQLite cursor ONLY after all batches succeeded!
+                        let cs = tv.store.sql_prepare(v.db, "INSERT OR REPLACE INTO source_cursors(source_id,position,generation,content_fingerprint,updated_at) VALUES(?1,?2,?3,?4,?5)")?
+                        try {
+                            tv.store.sql_bind_text(cs, 1, src_id)?
+                            tv.store.sql_bind_text(cs, 2, sr.cursor_after)?
+                            tv.store.sql_bind_i64(cs, 3, cur_gen)?
+                            tv.store.sql_bind_text(cs, 4, sfp.fp)?
+                            tv.store.sql_bind_text(cs, 5, now)?
+                            tv.store.sql_step_done(v.db, cs)?
+                        } catch { e => { tv.store.sql_fin(cs); fail e } }
+                        tv.store.sql_fin(cs)
+                        tot_ins += sr.inserted; tot_quar += sr.quarantined; tot_unk += sr.unknown; tot_tomb += sr.tombstoned
+                    }
+                    std.Result.Ok(())
+                } catch { e => .Err(e) }
+                match ing_ok {
+                    .Ok(()) => (),
+                    .Err(e) => {
+                        errors += 1
+                        if fail_fast { fail e }
+                    },
+                }
+                i += 1
+            }
+
+            let fin = tv.domain.now_rfc3339_ms()
+            let state = if errors > 0 { "completedwitherrors" } else { "completed" }
+            let stats = "{\"errors\":${errors},\"inserted\":${tot_ins},\"quarantined\":${tot_quar},\"skipped\":${skipped},\"sources\":${srcs.len()},\"tombstoned\":${tot_tomb},\"unknown\":${tot_unk}}"
+            let ru = tv.store.sql_prepare(v.db, "UPDATE ingest_runs SET state=?1, finished_at=?2, stats_json=?3 WHERE id=?4")?
+            try {
+                tv.store.sql_bind_text(ru, 1, state)?; tv.store.sql_bind_text(ru, 2, fin)?
+                tv.store.sql_bind_text(ru, 3, stats)?; tv.store.sql_bind_text(ru, 4, run_id)?
+                tv.store.sql_step_done(v.db, ru)?
+            } catch { e => { tv.store.sql_fin(ru); fail e } }
+            tv.store.sql_fin(ru)
+
+            if do_rebuild && (tot_ins > 0 || force_rescan) {
+                let rb = tv.ops.rebuild_derived(v, false, false, false)
+                if rb.code != 0 { fail tv.domain.TvError.Db("derived rebuild failed: ${rb.err_output}") }
+            }
+        } catch { e => { tv.store.vault_close(mut v); fail e } }
+        tv.store.vault_close(mut v)
+
+        let rc: u8 = if errors > 0 { 2 } else { 0 }
+        if as_json {
+            tv.domain.code_out(rc, "{\"errors\":${errors},\"inserted\":${tot_ins},\"quarantined\":${tot_quar},\"skipped\":${skipped},\"sources\":${srcs.len()},\"tombstoned\":${tot_tomb},\"unknown\":${tot_unk}}\n")
+        } else {
+            tv.domain.code_out(rc, "ingest: sources=${srcs.len()} inserted=${tot_ins} skipped=${skipped} quarantined=${tot_quar} errors=${errors}\n")
+        }
+    } catch { e => tv.domain.err_out(e) }
+}
+
+// ---- Enrollment policy (real --exclude-root, --include-bots, --provider-interval, bootstrap state, sync --enrolled!) ----
+
+fn enroll_policy_path(vault_dir: str) -> str { "${vault_dir}/enrollment.json" }
+fn enroll_attempts_path(vault_dir: str) -> str { "${vault_dir}/enrollment-attempts.json" }
+
+pub fn cmd_enroll(
+    vault_dir: str,
+    commit: bool,
+    dry_run: bool,
+    include_bots: bool,
+    providers: [str],
+    roots: [str],
+    excludes: [str],
+    interval_secs: i64,
+    prov_intervals: [str],
+    no_supervisor: bool,
+    as_json: bool,
+) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        let iv = if interval_secs < 15 { 60i64 } else { interval_secs }
+        let do_commit = commit && !dry_run
+
+        // Validate --provider-interval provider=seconds (min 15)
+        let pi_json = std.bytes.Bytes.new()
+        pi_json.push_byte(123)
+        let i: u64 = 0
+        while i < prov_intervals.len() {
+            let spec = prov_intervals[i]
+            let eq = try { spec.find("=")? } catch { _ => fail tv.domain.TvError.Usage("invalid --provider-interval: ${spec} (expected provider=seconds)") }
+            let pv = spec[0..eq].clone()
+            let sec = try { std.num.parse_i64(spec[eq + 1..spec.len()])? } catch { _ => fail tv.domain.TvError.Usage("invalid interval seconds: ${spec}") }
+            if sec < 15 { fail tv.domain.TvError.Usage("--provider-interval must be >= 15 seconds: ${spec}") }
+            let cp = tv.adapters.canonical_provider(pv) ?? fail tv.domain.TvError.Usage("unknown provider in --provider-interval: ${pv}")
+            if i > 0 { pi_json.push_byte(44) }
+            pi_json.push_str("${tv.domain.json_quote(cp)}:${sec}")
+            i += 1
+        }
+        pi_json.push_byte(125)
+        let pis = try { pi_json.to_str()? } catch { _ => "{}" }
+
+        let p_arr = json_str_array(providers)
+        let r_arr = json_str_array(roots)
+        let e_arr = json_str_array(excludes)
+        let uid = tv.native.TvSys.px_getuid()
+        let bootstrap = if do_commit { "in_progress" } else { "preview" }
+        let doc = "{\"bootstrap\":${tv.domain.json_quote(bootstrap)},\"exclude_roots\":${e_arr},\"include_bots\":${if include_bots { "true" } else { "false" }},\"interval_secs\":${iv},\"no_supervisor\":${if no_supervisor { "true" } else { "false" }},\"provider_intervals\":${pis},\"providers\":${p_arr},\"roots\":${r_arr},\"uid\":${uid}}\n"
+
+        if do_commit {
+            tv.store.px_mkdir_0700(vault_dir)?
+            let db: [u8] = doc
+            tv.store.px_write_atomic_0600(enroll_policy_path(vault_dir), db, false)?
+            if roots.len() > 0 {
+                let ir = cmd_ingest(vault_dir, roots, excludes, providers, 64, false, false, true, false, as_json)
+                if ir.code != 0 {
+                    return ir
+                }
+            }
+            let done_doc = "{\"bootstrap\":\"complete\",\"exclude_roots\":${e_arr},\"include_bots\":${if include_bots { "true" } else { "false" }},\"interval_secs\":${iv},\"no_supervisor\":${if no_supervisor { "true" } else { "false" }},\"provider_intervals\":${pis},\"providers\":${p_arr},\"roots\":${r_arr},\"uid\":${uid}}\n"
+            let ddb: [u8] = done_doc
+            tv.store.px_write_atomic_0600(enroll_policy_path(vault_dir), ddb, false)?
+            return if as_json { tv.domain.ok_out(done_doc) } else { tv.domain.ok_out("enrolled: ${done_doc}") }
+        }
+        if as_json { tv.domain.ok_out(doc) } else { tv.domain.ok_out("enroll preview: ${doc}") }
+    } catch { e => tv.domain.err_out(e) }
+}
+
+fn json_str_array(items: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91)
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 { b.push_byte(44) }
+        b.push_str(tv.domain.json_quote(items[i]))
+        i += 1
+    }
+    b.push_byte(93)
+    try { b.to_str()? } catch { _ => "[]" }
+}
+
+pub fn cmd_enrollment(vault_dir: str, as_json: bool) -> tv.domain.CmdResult needs { tv.native.TvSys } {
+    let p = enroll_policy_path(vault_dir)
+    if !tv.store.px_is_reg(p) {
+        return if as_json { tv.domain.ok_out("{\"enrolled\":false}\n") } else { tv.domain.ok_out("not enrolled\n") }
+    }
+    try {
+        let bytes = tv.store.px_read_nofollow(p, 1048576, true)?
+        let s = try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => "{}\n" }
+        tv.domain.ok_out(s)
+    } catch { e => tv.domain.err_out(e) }
+}
+
+pub fn cmd_unenroll(vault_dir: str, as_json: bool) -> tv.domain.CmdResult needs { tv.native.TvSys } {
+    let pb: [u8] = enroll_policy_path(vault_dir)
+    let _ = tv.native.TvSys.px_unlink(pb)
+    let ab: [u8] = enroll_attempts_path(vault_dir)
+    let _ = tv.native.TvSys.px_unlink(ab)
+    if as_json { tv.domain.ok_out("{\"unenrolled\":true}\n") } else { tv.domain.ok_out("unenrolled\n") }
+}
+
+pub fn cmd_sync(
+    vault_dir: str,
+    roots: [str],
+    excludes: [str],
+    providers: [str],
+    batch_size: u64,
+    enrolled: bool,
+    as_json: bool,
+) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    try {
+        if enrolled {
+            let ep = enroll_policy_path(vault_dir)
+            if !tv.store.px_is_reg(ep) {
+                fail tv.domain.TvError.NotFound("enrollment.json not found at ${ep}")
+            }
+            let eb = tv.store.px_read_nofollow(ep, 1048576, true)?
+            let doc = try { std.json.Value.parse_bytes(eb.view_of())? } catch { _ => fail tv.domain.TvError.Runtime("malformed enrollment.json") }
+            let er = read_str_arr(doc, "roots")
+            let ee = read_str_arr(doc, "exclude_roots")
+            let ep_list = read_str_arr(doc, "providers")
+            let use_roots = if roots.len() > 0 { to_vec_str(roots) } else { er }
+            let use_excl = if excludes.len() > 0 { to_vec_str(excludes) } else { ee }
+            let use_provs = if providers.len() > 0 { to_vec_str(providers) } else { ep_list }
+            return cmd_ingest(vault_dir, use_roots.view_of(), use_excl.view_of(), use_provs.view_of(), batch_size, false, false, true, false, as_json)
+        }
+        if roots.len() > 0 {
+            return cmd_ingest(vault_dir, roots, excludes, providers, batch_size, false, false, true, true, as_json)
+        }
+        let v = tv.store.vault_open(vault_dir, true)?
+        let known = load_known_roots(v.db)
+        tv.store.vault_close(mut v)
+        cmd_ingest(vault_dir, known.view_of(), excludes, providers, batch_size, false, false, true, false, as_json)
+    } catch { e => tv.domain.err_out(e) }
+}
+
+fn read_str_arr(doc: std.json.Value, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    match doc.get_view(key) {
+        .Some(arr) => if arr.is_array() {
+            let i: u64 = 0
+            while i < arr.len() {
+                match arr.at_view(i) { .Some(v) => match v.as_str() { .Some(s) => out.push(s), .None => () }, .None => () }
+                i += 1
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+fn to_vec_str(s: [str]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(s.len())
+    let i: u64 = 0
+    while i < s.len() { out.push(s[i].clone()); i += 1 }
+    out
+}
+
+// Signal-aware streaming watch loop (flushes each tick directly to stdout — zero unbounded buffer growth!)
+pub fn cmd_watch(
+    vault_dir: str,
+    roots: [str],
+    excludes: [str],
+    providers: [str],
+    interval_secs: i64,
+    once: bool,
+    batch_size: u64,
+    as_json: bool,
+) -> tv.domain.CmdResult needs { std.sys.Env, std.sys.Stdio, tv.native.TvSys } {
+    let iv = if interval_secs < 1 { 5i64 } else { interval_secs }
+    let _ = tv.native.TvSys.px_install_stop_signals()
+    loop {
+        let r = cmd_sync(vault_dir, roots, excludes, providers, batch_size, false, as_json)
+        if once { return r }
+        if r.output.len() > 0 {
+            let ob: [u8] = r.output
+            let _ = try { std.sys.Stdio.write_out_or_broken_pipe(ob)? } catch { _ => false }
+        }
+        if r.err_output.len() > 0 {
+            std.sys.Stdio.eprintln(r.err_output)
+        }
+        if tv.native.TvSys.px_stop_requested() != 0 {
+            return tv.domain.ok_out("")
+        }
+        if tv.native.TvSys.px_sleep_ms(iv * 1000) != 0 {
+            return tv.domain.ok_out("")
+        }
+    }
+}

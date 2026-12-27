@@ -1,20 +1,20 @@
 namespace tv
 
-fn run_main() -> u8 needs { std.sys.Host, tv.native.TvSys } {
+fn run_main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, tv.native.TvSys } {
+    let _ = std.sys.Process.ignore_sigpipe()
     let args = std.os.args()
-    let packed = ""
-    let i: u64 = 0
-    while i < args.len() {
-        if i > 0 { packed.push("\n") }
-        packed.push(args[i])
-        i += 1
+    let res = tv.cli.run_args(args.view_of())
+    if res.output.len() > 0 {
+        let ob: [u8] = res.output
+        let _ = try { std.sys.Stdio.write_out_or_broken_pipe(ob)? } catch { _ => false }
     }
-    let bytes: [u8] = packed
-    let rc = tv.native.TvSys.cli_main(bytes)
-    if rc < 0 { 1 } else if rc > 255 { 1 } else { rc.to_u8() }
+    if res.err_output.len() > 0 {
+        std.sys.Stdio.eprintln(res.err_output.trim())
+    }
+    res.code
 }
 
-pub fn main() -> u8 needs { std.sys.Host } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
     provide { tv.native.TvSys } {
         run_main()
     }

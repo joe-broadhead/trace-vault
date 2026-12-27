@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Fail if any third-party GitHub Action uses a mutable tag ref.
-# Allowed: full 40-char commit SHAs. Local actions (./) are OK.
+# Fail if any third-party GitHub Action uses a mutable tag ref,
+# OR if any workflow run: step pipes curl/wget directly into sh/bash.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -20,8 +20,13 @@ while IFS= read -r line; do
   fail=1
 done < <(grep -REn --include='*.yml' --include='*.yaml' '^\s*uses:' .github/workflows || true)
 
+if grep -REn --include='*.yml' --include='*.yaml' '(curl|wget)[^|]*\|[[:space:]]*(sh|bash)' .github/workflows; then
+  echo "UNVERIFIED REMOTE PIPE-TO-SHELL FOUND IN WORKFLOW."
+  fail=1
+fi
+
 if [[ "${fail}" -ne 0 ]]; then
-  echo "All third-party Actions must be pinned to a full commit SHA."
+  echo "All third-party Actions must be pinned to a full commit SHA and remote scripts must be checksum-verified."
   exit 1
 fi
-echo "Action pin check OK."
+echo "Action pin and supply-chain check OK."
