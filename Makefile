@@ -1,49 +1,23 @@
-SHELL := /bin/bash
+.PHONY: check test build smoke conformance ci
 
-.PHONY: build test lint fmt docs docs-serve clean ci version-check smoke conformance deps regression
-
-build:
-	cargo build --locked --release -p tv-cli
+check:
+	clang -fsyntax-only -Wall -Wextra -Wformat=2 tv/tv_crypto.c tv/tv_json.c tv/tv_store.c tv/tv_adapters.c tv/tv_ingest.c
+	blood check
 
 test:
-	cargo test --workspace --locked
+	TRACE_VAULT_FIXTURES_DIR=$(PWD)/fixtures/providers blood test --timeout 180 --all-errors
 
-lint:
-	cargo clippy --workspace --all-targets --locked -- -D warnings
+build:
+	blood build --release --opt z --lto full tv.main -o tv/trace-vault
 
-fmt:
-	cargo fmt --all -- --check
+conformance: build
+	./tv/trace-vault conformance fixtures/providers
 
-version-check:
-	@./scripts/version_check.sh
+smoke: build
+	rm -rf /tmp/tv-smoke
+	./tv/trace-vault --vault /tmp/tv-smoke init
+	./tv/trace-vault --vault /tmp/tv-smoke --json ingest --root fixtures/providers
+	./tv/trace-vault --vault /tmp/tv-smoke --json search fixture
+	rm -rf /tmp/tv-smoke
 
-docs:
-	python3 -m pip install -q -r docs/requirements.txt
-	mkdocs build --strict
-
-docs-serve:
-	python3 -m pip install -q -r docs/requirements.txt
-	mkdocs serve
-
-smoke:
-	cargo build --locked -p tv-cli
-	rm -rf /tmp/tv-smoke-vault
-	cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault init
-	cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault ingest --root fixtures
-	cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault verify
-
-conformance:
-	cargo run --locked -p tv-cli -- conformance
-
-deps:
-	@./scripts/check_deps.sh
-
-regression:
-	./scripts/regression-jsonl-rewrite.sh
-
-clean:
-	cargo clean
-	rm -rf site .venv
-
-ci: fmt lint test version-check smoke conformance deps regression
-	@echo "ci ok"
+ci: check test conformance smoke

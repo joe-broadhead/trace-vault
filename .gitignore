@@ -15,3 +15,9 @@ dist/
 .venv/
 __pycache__/
 release-assets/
+
+# Blood artifacts
+.blood/
+tv/trace-vault
+__pycache__/
+*.pyc

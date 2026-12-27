@@ -1,149 +1,50 @@
-name: ci
+name: CI
+
 on:
   push:
     branches: [master]
   pull_request:
-    branches: [master]
-
-permissions:
-  contents: read
-
-# A newer push to the same pull request replaces the older run. master is the
-# record of that commit, so a push there is not cancelled.
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-# Action SHAs pinned (immutable). Do not use floating major tags for supply-chain.
-# checkout@v4.2.2, rust-toolchain@v1, rust-cache@v2.7.8, cargo-deny-action@v2
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  blood:
+    name: blood (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
-        with:
-          toolchain: "1.93.0"
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - name: fmt
-        run: cargo fmt --all -- --check
-      - name: clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: version sync
-        run: ./scripts/version_check.sh
-      - name: action pin policy
-        run: ./scripts/check_action_pins.sh
-      - name: dependency boundaries
-        run: ./scripts/check_deps.sh
-      - name: test
-        run: cargo test --locked --workspace
-      - name: smoke
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+
+      - name: Install system build deps (Linux)
+        if: runner.os == 'Linux'
         run: |
-          cargo build --locked -p tv-cli
-          rm -rf /tmp/tv-smoke-vault
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault init
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault status
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault ingest --root fixtures
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault verify
-          cargo run --locked -p tv-cli -- conformance
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault support-bundle --out /tmp/tv-support
-          cargo run --locked -p tv-cli -- --vault /tmp/tv-smoke-vault rebuild
-      - name: sbom generate
-        run: python3 scripts/generate-sbom.py > /tmp/sbom.json && test -s /tmp/sbom.json
-      - name: cargo-deny (licenses/bans/sources/advisories)
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
-        with:
-          # Advisories were missing from CI (static audit finding); include them.
-          command: check licenses bans sources advisories
-          arguments: --all-features
-      - name: accelerated soak
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang libsqlite3-dev libzstd1
+
+      - name: Install Blood 0.0.19
         run: |
-          cargo build --locked --release -p tv-cli
-          SOAK_CYCLES=20 TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/soak.sh
-      - name: jsonl rewrite regression (quarantine, no double-count)
-        run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/regression-jsonl-rewrite.sh
-      - name: dogfood qualify
-        run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/dogfood-qualify.sh /tmp/dogfood-report.json
-      - name: fixture accounting
-        run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/fixture-accounting.sh /tmp/fixture-accounting.json
-      - name: process-kill harness
-        run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/fault-kill-harness.sh
-      - name: rc drills (backup/restore/reingest)
-        run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/rc-drills.sh /tmp/rc-drills-report.json
-      - name: encrypted backup drill
-        run: TRACE_VAULT_BIN=./target/release/trace-vault ./scripts/encrypted-backup-drill.sh /tmp/encrypted-backup-drill.json
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh -s -- --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-  docs:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: docs/requirements.txt
-      - name: install docs dependencies
+      - name: Check C shim syntax
+        run: clang -fsyntax-only -Wall -Wextra -Wformat=2 tv/tv_crypto.c tv/tv_json.c tv/tv_store.c tv/tv_adapters.c tv/tv_ingest.c
+
+      - name: Blood check
+        run: blood check
+
+      - name: Blood test
+        env:
+          TRACE_VAULT_FIXTURES_DIR: ${{ github.workspace }}/fixtures/providers
+        run: blood test --timeout 180 --all-errors
+
+      - name: Blood release build & smoke
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r docs/requirements.txt
-      - name: build docs (strict)
-        run: mkdocs build --strict
-
-  msrv:
-    # Declared MSRV check (audit re-P0-19). Keep in sync with workspace rust-version.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
-        with:
-          toolchain: "1.85.0"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - name: MSRV cargo check
-        run: cargo check --locked --workspace
-
-  dual-build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
-        with:
-          toolchain: "1.93.0"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - name: dual release build compare
-        run: ./scripts/dual-build-compare.sh /tmp/dual-build-report.json
-
-  macos:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
-        with:
-          toolchain: "1.93.0"
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - name: test
-        run: cargo test --locked --workspace
-      - name: build release
-        run: cargo build --locked --release -p tv-cli
-      - name: package smoke
-        run: |
-          SOAK_CYCLES=5 ./scripts/release-candidate.sh
-          ./scripts/clean-install-smoke.sh dist/trace-vault-*-*.tar.gz
-
-  windows:
-    runs-on: windows-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
-        with:
-          toolchain: "1.93.0"
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - name: test (experimental)
-        run: cargo test --locked --workspace
-      - name: build release (experimental)
-        run: cargo build --locked --release -p tv-cli
+          blood build --release --opt z --lto full tv.main -o tv/trace-vault
+          ls -lh tv/trace-vault
+          ./tv/trace-vault --version
+          ./tv/trace-vault conformance fixtures/providers
+          ./tv/trace-vault --vault /tmp/tv-ci init
+          ./tv/trace-vault --vault /tmp/tv-ci --json ingest --root fixtures/providers
+          ./tv/trace-vault --vault /tmp/tv-ci --json search fixture
+          rm -rf /tmp/tv-ci

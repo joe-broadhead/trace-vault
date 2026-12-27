@@ -1,0 +1,18 @@
+Package {
+    name: "tv"
+    version: "1.0.0"
+    entry: "tv.main"
+    ffi: Ffi {
+        symbols: [
+            "tv_cli_main",
+        ]
+        macos: Link {
+            c_sources: ["tv_crypto.c", "tv_json.c", "tv_store.c", "tv_adapters.c", "tv_ingest.c"]
+            libs: ["sqlite3"]
+        }
+        linux: Link {
+            c_sources: ["tv_crypto.c", "tv_json.c", "tv_store.c", "tv_adapters.c", "tv_ingest.c"]
+            libs: ["sqlite3", "dl", "pthread"]
+        }
+    }
+}

@@ -1,9 +1,0 @@
-use thiserror::Error;
-
-#[derive(Debug, Error)]
-pub enum DomainError {
-    #[error("canonical encoding error: {0}")]
-    Encoding(String),
-}
-
-pub type DomainResult<T> = Result<T, DomainError>;
