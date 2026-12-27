@@ -127,6 +127,7 @@ int64_t tv_aead_encrypt_tv02(const uint8_t *k, size_t kn, const uint8_t *aad, si
         EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) != 1 ||
         EVP_EncryptInit_ex(ctx, NULL, NULL, dek, nonce) != 1) goto done;
     if (an > 0 && EVP_EncryptUpdate(ctx, NULL, &len, aad, (int)an) != 1) goto done;
+    len = 0;
     if (pn > 0 && EVP_EncryptUpdate(ctx, out + TV02_HDR, &len, pt, (int)pn) != 1) goto done;
     if (EVP_EncryptFinal_ex(ctx, out + TV02_HDR + len, &fl) != 1 || (size_t)(len + fl) != pn) goto done;
     if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, (int)TV02_TAG, out + TV02_HDR + pn) != 1) goto done;
@@ -153,6 +154,7 @@ int64_t tv_aead_decrypt_tv02(const uint8_t *k, size_t kn, const uint8_t *aad, si
         EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) != 1 ||
         EVP_DecryptInit_ex(ctx, NULL, NULL, dek, ct + 28) != 1) goto done;
     if (an > 0 && EVP_DecryptUpdate(ctx, NULL, &len, aad, (int)an) != 1) goto done;
+    len = 0;
     if (pn > 0 && EVP_DecryptUpdate(ctx, out, &len, ct + TV02_HDR, (int)pn) != 1) goto done;
     if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, (int)TV02_TAG, tag) != 1) goto done;
     if (EVP_DecryptFinal_ex(ctx, out + len, &fl) != 1 || (size_t)(len + fl) != pn) goto done;

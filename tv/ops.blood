@@ -897,21 +897,53 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
             tv.store.sql_fin(s0)
             affected_raw = del_raws.len().to_i64()
 
-            // Compute transitive closure over handoff edges!
+            // Compute transitive closure over handoff edges for ANY deleted session (genesis, event, or edge)!
             let del_sessions = std.Set.new<str>()
+            let cascaded_sessions = std.Set.new<str>()
             let frontier = Vec.new<str>()
             let seed_r = del_raws.items_view()
             let si: u64 = 0
             while si < seed_r.len() {
+                let srid = seed_r[si]
                 let ss = tv.store.sql_prepare(v.db, "SELECT id FROM sessions WHERE raw_record_id=?1")?
                 try {
-                    tv.store.sql_bind_text(ss, 1, seed_r[si])?
+                    tv.store.sql_bind_text(ss, 1, srid)?
                     while tv.store.sql_step(v.db, ss)? {
                         let sid = tv.store.sql_col_str(ss, 0)
                         if del_sessions.insert(sid.clone()) { frontier.push(sid) }
                     }
                 } catch { e => { tv.store.sql_fin(ss); fail e } }
                 tv.store.sql_fin(ss)
+                let es_seed = tv.store.sql_prepare(v.db, "SELECT DISTINCT session_id FROM events WHERE raw_record_id=?1")?
+                try {
+                    tv.store.sql_bind_text(es_seed, 1, srid)?
+                    while tv.store.sql_step(v.db, es_seed)? {
+                        let sid = tv.store.sql_col_str(es_seed, 0)
+                        if del_sessions.insert(sid.clone()) { frontier.push(sid) }
+                    }
+                } catch { e => { tv.store.sql_fin(es_seed); fail e } }
+                tv.store.sql_fin(es_seed)
+                let eg_seed = tv.store.sql_prepare(v.db, "SELECT DISTINCT e.from_id FROM edges e WHERE e.raw_record_id=?1 AND e.edge_type!='handoff' AND EXISTS (SELECT 1 FROM sessions s WHERE s.id=e.from_id)")?
+                try {
+                    tv.store.sql_bind_text(eg_seed, 1, srid)?
+                    while tv.store.sql_step(v.db, eg_seed)? {
+                        let sid = tv.store.sql_col_str(eg_seed, 0)
+                        if del_sessions.insert(sid.clone()) { frontier.push(sid) }
+                    }
+                } catch { e => { tv.store.sql_fin(eg_seed); fail e } }
+                tv.store.sql_fin(eg_seed)
+                let ho_seed = tv.store.sql_prepare(v.db, "SELECT DISTINCT e.to_id FROM edges e WHERE e.raw_record_id=?1 AND e.edge_type='handoff' AND EXISTS (SELECT 1 FROM sessions s WHERE s.id=e.to_id)")?
+                try {
+                    tv.store.sql_bind_text(ho_seed, 1, srid)?
+                    while tv.store.sql_step(v.db, ho_seed)? {
+                        let sid = tv.store.sql_col_str(ho_seed, 0)
+                        if del_sessions.insert(sid.clone()) {
+                            cascaded_sessions.insert(sid.clone())
+                            frontier.push(sid)
+                        }
+                    }
+                } catch { e => { tv.store.sql_fin(ho_seed); fail e } }
+                tv.store.sql_fin(ho_seed)
                 si += 1
             }
             let fidx: u64 = 0
@@ -925,12 +957,19 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
                         let to_sid = tv.store.sql_col_str(hs, 0)
                         let edge_rid = tv.store.sql_col_str(hs, 1)
                         if edge_rid.len() > 0 && del_raws.insert(edge_rid) { cascaded_raw += 1 }
-                        if del_sessions.insert(to_sid.clone()) { frontier.push(to_sid) }
+                        if del_sessions.insert(to_sid.clone()) {
+                            cascaded_sessions.insert(to_sid.clone())
+                            frontier.push(to_sid)
+                        }
                     }
                 } catch { e => { tv.store.sql_fin(hs); fail e } }
                 tv.store.sql_fin(hs)
-                // Also cascade any raw_records that belong exclusively to the cascaded descendant session
-                if fidx > 1 {
+                // Also cascade all raw_records owned by a cascaded descendant session (genesis + events)
+                if cascaded_sessions.contains(from_sid) {
+                    match tv.store.sql_scalar_str_p1(v.db, "SELECT raw_record_id FROM sessions WHERE id=?1", from_sid)? {
+                        .Some(srid) => if srid.len() > 0 && del_raws.insert(srid) { cascaded_raw += 1 },
+                        .None => (),
+                    }
                     let rs = tv.store.sql_prepare(v.db, "SELECT DISTINCT raw_record_id FROM events WHERE session_id=?1")?
                     try {
                         tv.store.sql_bind_text(rs, 1, from_sid)?
@@ -988,11 +1027,11 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
                     }
 
                     // 2. Delete occurrences owned by deleted raw_records FIRST (preserves sibling dual-provenance!)
+                    // Defer tool_executions until after surviving dual-provenance events are repointed.
                     ri = 0
                     while ri < rlist.len() {
                         exec_del_p1(v.db, "DELETE FROM occurrences WHERE raw_record_id=?1", rlist[ri])?
                         exec_del_p1(v.db, "DELETE FROM quarantine WHERE raw_record_id=?1", rlist[ri])?
-                        exec_del_p1(v.db, "DELETE FROM tool_executions WHERE raw_record_id=?1", rlist[ri])?
                         exec_del_p1(v.db, "DELETE FROM edges WHERE raw_record_id=?1", rlist[ri])?
                         exec_del_p1(v.db, "DELETE FROM usage_records WHERE raw_record_id=?1", rlist[ri])?
                         exec_del_p1(v.db, "DELETE FROM file_effects WHERE raw_record_id=?1", rlist[ri])?
@@ -1026,18 +1065,105 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
                         ei += 1
                     }
 
-                    // 4. For surviving sessions whose genesis raw_record is being deleted, repoint raw_record_id to a surviving event's raw_record_id!
-                    let slist = del_sessions.items_view()
+                    // 3.5. Repoint surviving dual-provenance events (and tool_executions) off deleted raw_records!
+                    ri = 0
+                    while ri < rlist.len() {
+                        let rid = rlist[ri]
+                        let se = tv.store.sql_prepare(v.db, "SELECT id FROM events WHERE raw_record_id=?1")?
+                        let rep_evs = Vec.new<str>()
+                        try {
+                            tv.store.sql_bind_text(se, 1, rid)?
+                            while tv.store.sql_step(v.db, se)? { rep_evs.push(tv.store.sql_col_str(se, 0)) }
+                        } catch { e => { tv.store.sql_fin(se); fail e } }
+                        tv.store.sql_fin(se)
+                        let rei: u64 = 0
+                        while rei < rep_evs.len() {
+                            let evid = rep_evs[rei]
+                            let surv_occ = tv.store.sql_scalar_str_p1(v.db, "SELECT raw_record_id FROM occurrences WHERE canonical_event_id=?1 LIMIT 1", evid)?
+                            match surv_occ {
+                                .Some(new_rid) => {
+                                    let ue = tv.store.sql_prepare(v.db, "UPDATE events SET raw_record_id=?1 WHERE id=?2")?
+                                    try { tv.store.sql_bind_text(ue, 1, new_rid)?; tv.store.sql_bind_text(ue, 2, evid)?; tv.store.sql_step_done(v.db, ue)? } catch { e => { tv.store.sql_fin(ue); fail e } }
+                                    tv.store.sql_fin(ue)
+                                },
+                                .None => {
+                                    fail tv.domain.TvError.Db("surviving event ${evid} has no non-deleted occurrence to repoint raw_record_id")
+                                },
+                            }
+                            rei += 1
+                        }
+                        ri += 1
+                    }
+                    ri = 0
+                    while ri < rlist.len() {
+                        let rid = rlist[ri]
+                        let st_te = tv.store.sql_prepare(v.db, "SELECT id, COALESCE(call_event_id, ''), COALESCE(result_event_id, '') FROM tool_executions WHERE raw_record_id=?1")?
+                        let rep_tes = Vec.new<StrTriple>()
+                        try {
+                            tv.store.sql_bind_text(st_te, 1, rid)?
+                            while tv.store.sql_step(v.db, st_te)? {
+                                rep_tes.push(StrTriple { a: tv.store.sql_col_str(st_te, 0), b: tv.store.sql_col_str(st_te, 1), c: tv.store.sql_col_str(st_te, 2) })
+                            }
+                        } catch { e => { tv.store.sql_fin(st_te); fail e } }
+                        tv.store.sql_fin(st_te)
+                        let ti: u64 = 0
+                        while ti < rep_tes.len() {
+                            let tr = rep_tes[ti]
+                            let new_trid: Option<str> = if tr.b.len() > 0 {
+                                tv.store.sql_scalar_str_p1(v.db, "SELECT raw_record_id FROM events WHERE id=?1 LIMIT 1", tr.b)?
+                            } else { .None }
+                            let new_trid2: Option<str> = match new_trid {
+                                .Some(nr) => .Some(nr),
+                                .None => if tr.c.len() > 0 {
+                                    tv.store.sql_scalar_str_p1(v.db, "SELECT raw_record_id FROM events WHERE id=?1 LIMIT 1", tr.c)?
+                                } else { .None },
+                            }
+                            match new_trid2 {
+                                .Some(nr) => if !del_raws.contains(nr) {
+                                    let ut = tv.store.sql_prepare(v.db, "UPDATE tool_executions SET raw_record_id=?1 WHERE id=?2")?
+                                    try { tv.store.sql_bind_text(ut, 1, nr)?; tv.store.sql_bind_text(ut, 2, tr.a)?; tv.store.sql_step_done(v.db, ut)? } catch { e => { tv.store.sql_fin(ut); fail e } }
+                                    tv.store.sql_fin(ut)
+                                } else {
+                                    exec_del_p1(v.db, "DELETE FROM tool_executions WHERE id=?1", tr.a)?
+                                },
+                                .None => {
+                                    exec_del_p1(v.db, "DELETE FROM tool_executions WHERE id=?1", tr.a)?
+                                },
+                            }
+                            ti += 1
+                        }
+                        ri += 1
+                    }
+
+                    // 4. For every affected session (plus any session still pointing at a deleted raw_record_id),
+                    // repoint raw_record_id to a surviving event's raw_record_id or delete the empty/cascaded session!
+                    let check_s = std.Set.new<str>()
+                    let slist0 = del_sessions.items_view()
+                    let sli0: u64 = 0
+                    while sli0 < slist0.len() { check_s.insert(slist0[sli0].clone()); sli0 += 1 }
+                    ri = 0
+                    while ri < rlist.len() {
+                        let rs_s = tv.store.sql_prepare(v.db, "SELECT id FROM sessions WHERE raw_record_id=?1")?
+                        try {
+                            tv.store.sql_bind_text(rs_s, 1, rlist[ri])?
+                            while tv.store.sql_step(v.db, rs_s)? { check_s.insert(tv.store.sql_col_str(rs_s, 0)) }
+                        } catch { e => { tv.store.sql_fin(rs_s); fail e } }
+                        tv.store.sql_fin(rs_s)
+                        ri += 1
+                    }
+                    let slist = check_s.items_view()
                     let sli: u64 = 0
                     while sli < slist.len() {
                         let sid = slist[sli]
                         let surv = tv.store.sql_scalar_str_p1(v.db, "SELECT raw_record_id FROM events WHERE session_id=?1 LIMIT 1", sid)?
                         match surv {
                             .Some(new_rid) => {
-                                // Only repoint if NOT a cascaded handoff descendant; cascaded sessions have 0 surviving events
-                                let us = tv.store.sql_prepare(v.db, "UPDATE sessions SET raw_record_id=?1 WHERE id=?2")?
-                                try { tv.store.sql_bind_text(us, 1, new_rid)?; tv.store.sql_bind_text(us, 2, sid)?; tv.store.sql_step_done(v.db, us)? } catch { e => { tv.store.sql_fin(us); fail e } }
-                                tv.store.sql_fin(us)
+                                let cur_srid = tv.store.sql_scalar_str_p1(v.db, "SELECT raw_record_id FROM sessions WHERE id=?1", sid)? ?? ""
+                                if del_raws.contains(cur_srid) {
+                                    let us = tv.store.sql_prepare(v.db, "UPDATE sessions SET raw_record_id=?1 WHERE id=?2")?
+                                    try { tv.store.sql_bind_text(us, 1, new_rid)?; tv.store.sql_bind_text(us, 2, sid)?; tv.store.sql_step_done(v.db, us)? } catch { e => { tv.store.sql_fin(us); fail e } }
+                                    tv.store.sql_fin(us)
+                                }
                             },
                             .None => {
                                 // No surviving events — delete session & all session-scoped rows (incl. search_docs with event_id IS NULL!)
@@ -1105,6 +1231,7 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
 }
 
 struct StrPair { a: str, b: str }
+struct StrTriple { a: str, b: str, c: str }
 
 fn exec_del_p1(db: u64, sql: str, p1: str) needs { tv.native.TvSys } fails { tv.domain.TvError } {
     let st = tv.store.sql_prepare(db, sql)?

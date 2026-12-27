@@ -71,6 +71,19 @@ int32_t tv_sql_open(const uint8_t *p, size_t n, int32_t ro, int32_t cache_kib, i
     int rc = -1;
     if (ro) {
         if (build_ro_uri(cp, &uri) == 0) {
+            size_t cl = strlen(cp);
+            char *wal = malloc(cl + 5), *shm = malloc(cl + 5);
+            struct stat ws, ss;
+            if (wal && shm) {
+                snprintf(wal, cl + 5, "%s-wal", cp);
+                snprintf(shm, cl + 5, "%s-shm", cp);
+                if (stat(wal, &ws) != 0 && stat(shm, &ss) != 0) {
+                    size_t ul = strlen(uri);
+                    char *u2 = realloc(uri, ul + 13);
+                    if (u2) { uri = u2; memcpy(uri + ul, "&immutable=1", 13); }
+                }
+            }
+            free(wal); free(shm);
             rc = sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
             free(uri);
         }
