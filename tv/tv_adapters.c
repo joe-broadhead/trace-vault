@@ -1,4 +1,5 @@
 #include "tv_common.h"
+#include <unistd.h>
 
 static const char *const ALL_PROVIDERS[13] = {
     "claude-code", "codex", "dsh", "goose", "grok", "hermes",
@@ -528,7 +529,7 @@ int tv_ingest_sqlite_provider(const char *provider, const char *snap_path,
     } else if (strcmp(provider, "opencode") == 0) {
         if (table_exists(src, "session")) {
             const char *sql = col_exists(src, "session", "version")
-                ? "SELECT id, directory, parent_id, time_created FROM session"
+                ? "SELECT id, directory, parent_id, time_created, version FROM session"
                 : "SELECT id, directory, parent_id, time_created FROM session";
             if (sqlite3_prepare_v2(src, sql, -1, &st, 0) == SQLITE_OK) {
                 while (sqlite3_step(st) == SQLITE_ROW) {
@@ -774,9 +775,38 @@ int tv_cmd_conformance(const char *fixtures_dir, int as_json, TvBuf *out) {
         { "pi-durable", "pi-durable/hr-fixture.sqlite" },
     };
     for (i = 0; i < 5; i++) {
-        char path[1024];
+        char path[1024], tv_tmp[128];
         snprintf(path, sizeof path, "%s/%s", base, sq_cases[i][1]);
-        if (tv_file_exists(path)) passed++; else failed++;
+        if (!tv_file_exists(path)) { failed++; continue; }
+        char uid[40]; tv_uuid_v4(uid);
+        const char *tmp = getenv("TMPDIR");
+        snprintf(tv_tmp, sizeof tv_tmp, "%s/tv-conf-%s", (tmp && tmp[0]) ? tmp : "/tmp", uid);
+        TvBuf ign, errb; tv_buf_init(&ign); tv_buf_init(&errb);
+        TvVault v;
+        if (tv_vault_init(tv_tmp, &ign, 0) == 0 && tv_vault_open(tv_tmp, 0, &v, &errb) == 0) {
+            sqlite3_exec(v.db, "INSERT INTO installations(id,fingerprint,roots_json,created_at) VALUES('inst_conf','conf','[]','2026-10-01T00:00:00.000Z');", 0, 0, 0);
+            sqlite3_exec(v.db, "INSERT INTO source_objects(id,installation_id,provider,kind,path,portable_path) VALUES('src_conf','inst_conf','conf','sqlite','conf','conf');", 0, 0, 0);
+            sqlite3_exec(v.db, "INSERT INTO ingest_runs(id,state,started_at,stats_json,config_json) VALUES('run_conf','running','2026-10-01T00:00:00.000Z','{}','{}');", 0, 0, 0);
+            char ca[64] = {0};
+            int64_t nr=0, ne=0, nq=0, nu=0, ns=0, ner=0; int settled = 0;
+            int rc = tv_ingest_sqlite_provider(sq_cases[i][0], path, "inst_conf", "src_conf", 0, "0",
+                                               "run_conf", "2026-10-01T00:00:00.000Z", v.db, v.vault_dir,
+                                               0, 0, ca, sizeof ca, &nr, &ne, &nq, &nu, &ns, &ner, &settled);
+            tv_vault_close(&v);
+            if (rc == 0 && nr > 0 && ner == 0) passed++; else failed++;
+        } else {
+            failed++;
+        }
+        tv_buf_free(&ign); tv_buf_free(&errb);
+        char rm_cmd[256];
+        snprintf(rm_cmd, sizeof rm_cmd, "%s/vault.sqlite3", tv_tmp); unlink(rm_cmd);
+        snprintf(rm_cmd, sizeof rm_cmd, "%s/vault.sqlite3-wal", tv_tmp); unlink(rm_cmd);
+        snprintf(rm_cmd, sizeof rm_cmd, "%s/vault.sqlite3-shm", tv_tmp); unlink(rm_cmd);
+        snprintf(rm_cmd, sizeof rm_cmd, "%s/vault.lock", tv_tmp); unlink(rm_cmd);
+        snprintf(rm_cmd, sizeof rm_cmd, "%s/blobs", tv_tmp); rmdir(rm_cmd);
+        snprintf(rm_cmd, sizeof rm_cmd, "%s/snapshots", tv_tmp); rmdir(rm_cmd);
+        snprintf(rm_cmd, sizeof rm_cmd, "%s/keys", tv_tmp); rmdir(rm_cmd);
+        rmdir(tv_tmp);
     }
     if (as_json) {
         tv_buf_puts(out, "{\"passed\":"); tv_buf_put_i64(out, passed);

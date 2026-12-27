@@ -466,9 +466,13 @@ int tv_cmd_ingest(const char *vault_dir, const char *const *roots, size_t nroots
             snprintf(snap, sizeof snap, "%s/snapshots/snap-%s.sqlite", v.vault_dir, uid);
             if (snapshot_sqlite_zero_sleep(s->path, snap) != 0) { errors++; continue; }
             int64_t em = 0, sk = 0, er = 0; int settled = 0;
-            tv_ingest_sqlite_provider(s->provider, snap, inst_id, src_id, cur_gen, cur_pos,
-                                      run_id, now, v.db, v.vault_dir, v.key, v.has_key,
-                                      new_pos, sizeof new_pos, &tot_ins, &em, &tot_quar, &tot_unk, &sk, &er, &settled);
+            if (tv_ingest_sqlite_provider(s->provider, snap, inst_id, src_id, cur_gen, cur_pos,
+                                          run_id, now, v.db, v.vault_dir, v.key, v.has_key,
+                                          new_pos, sizeof new_pos, &tot_ins, &em, &tot_quar, &tot_unk, &sk, &er, &settled) != 0 || er > 0) {
+                unlink(snap);
+                errors++;
+                continue;
+            }
             unlink(snap);
         }
 
@@ -622,214 +626,6 @@ int tv_cmd_unenroll(const char *vault_dir, int as_json, TvBuf *out) {
 
 static int eq(const char *a, const char *b) { return a != 0 && b != 0 && strcmp(a, b) == 0; }
 
-int tv_cli_exec(const char *argv_nl, size_t argv_len, char *out, size_t cap, size_t *out_len, int *is_err_out) {
-    if (out_len) *out_len = 0;
-    if (is_err_out) *is_err_out = 0;
-    /* Split argv by '\0' or '\n' (we pass '\n'-delimited args from Blood) */
-    char *buf = malloc(argv_len + 1);
-    if (!buf) return 1;
-    memcpy(buf, argv_nl, argv_len); buf[argv_len] = 0;
-    const char *args[256];
-    int argc = 0;
-    char *p = buf;
-    while (p < buf + argv_len && argc < 256) {
-        char *nl = strchr(p, '\n');
-        if (nl) *nl = 0;
-        args[argc++] = p;
-        if (!nl) break;
-        p = nl + 1;
-    }
-
-    const char *flag_vault = 0, *cmd = 0;
-    int as_json = 0, ndjson = 0;
-    const char *pos[64]; int npos = 0;
-    const char *roots[64]; size_t nroots = 0;
-    const char *providers[32]; size_t nprovs = 0;
-    const char *sessions[32]; size_t nsess = 0;
-    const char *native_sessions[32]; size_t nnat = 0;
-    const char *excludes[32]; size_t nexcl = 0;
-    const char *prov_intervals[32]; size_t npi = 0;
-    const char *refresh_roots[32]; size_t nref_roots = 0;
-    const char *set_k = 0, *get_k = 0, *val_s = 0, *out_path = 0, *from_path = 0, *to_path = 0;
-    const char *logical_session = 0, *redaction = "default", *format = "json";
-    const char *raw_id = 0, *source_id = 0;
-    int batch_size = 64, fail_fast = 0, force_rescan = 0, rebuild = 1, enrolled = 0;
-    int dry_run = 0, commit = 0, include_bots = 0, no_supervisor = 0, once = 0;
-    int limit = 0, budget_tokens = 12000, max_pack_bytes = 262144;
-    int include_tool_output = 0, include_file_effects = 1, refresh = 0;
-    int include_raw = 0, ndjson_events = 0, purge_expired = 0, interval_secs = 60, watch_interval = 5;
-    int64_t older_days = 90, expires_days = 0; int has_expires = 0;
-
-    int i;
-    for (i = 0; i < argc; i++) {
-        const char *a = args[i];
-        if (eq(a, "--version") || eq(a, "-V")) {
-            TvBuf b; tv_buf_init(&b);
-            tv_buf_puts(&b, "trace-vault " TV_VERSION "\n");
-            size_t cp = b.len < cap ? b.len : cap - 1;
-            memcpy(out, b.data, cp); out[cp] = 0;
-            if (out_len) *out_len = cp;
-            tv_buf_free(&b); free(buf); return 0;
-        }
-        if (eq(a, "--help") || eq(a, "-h")) {
-            const char *help =
-                "trace-vault " TV_VERSION " — private, read-only agent trace warehouse (Blood port)\n"
-                "Commands: init config status discover ingest sync watch enroll enrollment unenroll\n"
-                "  verify doctor conformance adapters rebuild search sessions session lineage\n"
-                "  repositories files usage context-pack export backup restore gc retention\n"
-                "  completions support-bundle encrypt-key delete tombstones\n";
-            size_t hl = strlen(help);
-            size_t cp = hl < cap ? hl : cap - 1;
-            memcpy(out, help, cp); out[cp] = 0;
-            if (out_len) *out_len = cp;
-            free(buf); return 0;
-        }
-        if (eq(a, "--json")) { as_json = 1; continue; }
-        if (eq(a, "--ndjson")) { ndjson = 1; continue; }
-        if (eq(a, "--vault") && i + 1 < argc) { flag_vault = args[++i]; continue; }
-        if (!cmd && a[0] != '-') { cmd = a; continue; }
-        if (eq(a, "--root") && i + 1 < argc && nroots < 64) { roots[nroots++] = args[++i]; continue; }
-        if (eq(a, "--provider") && i + 1 < argc && nprovs < 32) { providers[nprovs++] = args[++i]; continue; }
-        if (eq(a, "--session") && i + 1 < argc && nsess < 32) { sessions[nsess++] = args[++i]; continue; }
-        if (eq(a, "--native-session") && i + 1 < argc && nnat < 32) { native_sessions[nnat++] = args[++i]; continue; }
-        if (eq(a, "--exclude-root") && i + 1 < argc && nexcl < 32) { excludes[nexcl++] = args[++i]; continue; }
-        if (eq(a, "--provider-interval") && i + 1 < argc && npi < 32) { prov_intervals[npi++] = args[++i]; continue; }
-        if (eq(a, "--refresh-root") && i + 1 < argc && nref_roots < 32) { refresh_roots[nref_roots++] = args[++i]; continue; }
-        if (eq(a, "--batch-size") && i + 1 < argc) { batch_size = atoi(args[++i]); continue; }
-        if (eq(a, "--interval-secs") && i + 1 < argc) { int v = atoi(args[++i]); interval_secs = v; watch_interval = v; continue; }
-        if (eq(a, "--limit") && i + 1 < argc) { limit = atoi(args[++i]); continue; }
-        if (eq(a, "--set") && i + 1 < argc) { set_k = args[++i]; continue; }
-        if (eq(a, "--get") && i + 1 < argc) { get_k = args[++i]; continue; }
-        if (eq(a, "--value") && i + 1 < argc) { val_s = args[++i]; continue; }
-        if (eq(a, "--out") && i + 1 < argc) { out_path = args[++i]; continue; }
-        if (eq(a, "--from") && i + 1 < argc) { from_path = args[++i]; continue; }
-        if (eq(a, "--to") && i + 1 < argc) { to_path = args[++i]; continue; }
-        if (eq(a, "--logical-session") && i + 1 < argc) { logical_session = args[++i]; continue; }
-        if (eq(a, "--budget-tokens") && i + 1 < argc) { budget_tokens = atoi(args[++i]); continue; }
-        if (eq(a, "--max-pack-bytes") && i + 1 < argc) { max_pack_bytes = atoi(args[++i]); continue; }
-        if (eq(a, "--redaction") && i + 1 < argc) { redaction = args[++i]; continue; }
-        if (eq(a, "--format") && i + 1 < argc) { format = args[++i]; continue; }
-        if (eq(a, "--raw-record-id") && i + 1 < argc) { raw_id = args[++i]; continue; }
-        if (eq(a, "--source-id") && i + 1 < argc) { source_id = args[++i]; continue; }
-        if (eq(a, "--older-than-days") && i + 1 < argc) { older_days = strtoll(args[++i], 0, 10); continue; }
-        if (eq(a, "--expires-in-days") && i + 1 < argc) { expires_days = strtoll(args[++i], 0, 10); has_expires = 1; continue; }
-        if (eq(a, "--fail-fast")) { fail_fast = 1; continue; }
-        if (eq(a, "--force-rescan")) { force_rescan = 1; continue; }
-        if (eq(a, "--rebuild")) { rebuild = 1; continue; }
-        if (eq(a, "--enrolled")) { enrolled = 1; continue; }
-        if (eq(a, "--dry-run")) { dry_run = 1; continue; }
-        if (eq(a, "--commit")) { commit = 1; continue; }
-        if (eq(a, "--include-bots")) { include_bots = 1; continue; }
-        if (eq(a, "--no-supervisor")) { no_supervisor = 1; continue; }
-        if (eq(a, "--once")) { once = 1; continue; }
-        if (eq(a, "--include-tool-output")) { include_tool_output = 1; continue; }
-        if (eq(a, "--include-file-effects")) { include_file_effects = 1; continue; }
-        if (eq(a, "--refresh")) { refresh = 1; continue; }
-        if (eq(a, "--include-raw")) { include_raw = 1; continue; }
-        if (eq(a, "--ndjson-events")) { ndjson_events = 1; continue; }
-        if (eq(a, "--purge-expired")) { purge_expired = 1; continue; }
-        if (a[0] != '-' && npos < 64) { pos[npos++] = a; continue; }
-    }
-
-    char vdir[1024];
-    tv_default_vault_dir(flag_vault, vdir, sizeof vdir);
-    TvBuf res; tv_buf_init(&res);
-    int rc = 2;
-
-    if (!cmd) {
-        tv_buf_puts(&res, "error: subcommand required (try --help)\n");
-        rc = 2;
-    } else if (eq(cmd, "init")) {
-        rc = tv_vault_init(vdir, &res, as_json);
-    } else if (eq(cmd, "config")) {
-        rc = tv_cmd_config(vdir, get_k, set_k, val_s, as_json, &res);
-    } else if (eq(cmd, "status")) {
-        rc = tv_cmd_status(vdir, as_json, &res);
-    } else if (eq(cmd, "discover")) {
-        rc = (nroots == 0) ? (tv_buf_puts(&res, "error: --root required\n"), 2) : tv_cmd_discover(vdir, roots, nroots, providers, nprovs, as_json, &res);
-    } else if (eq(cmd, "ingest")) {
-        rc = (nroots == 0) ? (tv_buf_puts(&res, "error: --root required\n"), 2) : tv_cmd_ingest(vdir, roots, nroots, providers, nprovs, batch_size, fail_fast, force_rescan, rebuild, 1, as_json, &res);
-    } else if (eq(cmd, "sync")) {
-        rc = tv_cmd_sync(vdir, roots, nroots, providers, nprovs, batch_size, enrolled, as_json, &res);
-    } else if (eq(cmd, "watch")) {
-        rc = tv_cmd_watch(vdir, roots, nroots, providers, nprovs, watch_interval, once, batch_size, as_json, &res);
-    } else if (eq(cmd, "enroll")) {
-        rc = tv_cmd_enroll(vdir, commit, dry_run, include_bots, providers, nprovs, roots, nroots, excludes, nexcl, interval_secs, prov_intervals, npi, no_supervisor, as_json, &res);
-    } else if (eq(cmd, "enrollment")) {
-        rc = tv_cmd_enrollment(vdir, as_json, &res);
-    } else if (eq(cmd, "unenroll")) {
-        rc = tv_cmd_unenroll(vdir, as_json, &res);
-    } else if (eq(cmd, "verify")) {
-        rc = tv_cmd_verify(vdir, as_json, &res);
-    } else if (eq(cmd, "doctor")) {
-        rc = tv_cmd_doctor(vdir, as_json, &res);
-    } else if (eq(cmd, "conformance")) {
-        rc = tv_cmd_conformance(npos > 0 ? pos[0] : "fixtures/providers", as_json, &res);
-    } else if (eq(cmd, "adapters")) {
-        rc = tv_cmd_adapters(as_json, &res);
-    } else if (eq(cmd, "rebuild")) {
-        TvVault v; TvBuf err; tv_buf_init(&err);
-        if (tv_vault_open(vdir, dry_run, &v, &err) != 0) { tv_buf_put(&res, err.data ? err.data : "error\n", err.data ? err.len : 6); rc = 1; }
-        else { rc = tv_vault_rebuild_derived(&v, dry_run, as_json, &res); tv_vault_close(&v); }
-        tv_buf_free(&err);
-    } else if (eq(cmd, "search")) {
-        rc = (npos == 0) ? (tv_buf_puts(&res, "error: query required\n"), 2) : tv_cmd_search(vdir, pos[0], limit > 0 ? limit : 20, as_json, ndjson, &res);
-    } else if (eq(cmd, "sessions")) {
-        rc = tv_cmd_sessions(vdir, limit > 0 ? limit : 50, as_json, ndjson, &res);
-    } else if (eq(cmd, "session")) {
-        rc = (npos == 0) ? (tv_buf_puts(&res, "error: session id required\n"), 2) : tv_cmd_session(vdir, pos[0], as_json, &res);
-    } else if (eq(cmd, "lineage")) {
-        rc = (npos == 0) ? (tv_buf_puts(&res, "error: session id required\n"), 2) : tv_cmd_lineage(vdir, pos[0], as_json, &res);
-    } else if (eq(cmd, "repositories")) {
-        rc = tv_cmd_repositories(vdir, limit > 0 ? limit : 50, as_json, &res);
-    } else if (eq(cmd, "files")) {
-        rc = tv_cmd_files(vdir, limit > 0 ? limit : 50, as_json, &res);
-    } else if (eq(cmd, "usage")) {
-        rc = tv_cmd_usage(vdir, as_json, &res);
-    } else if (eq(cmd, "context-pack")) {
-        rc = tv_cmd_context_pack(vdir, sessions, nsess, native_sessions, nnat, logical_session,
-                                 budget_tokens, max_pack_bytes, redaction, include_tool_output,
-                                 include_file_effects, format, out_path, refresh, refresh_roots, nref_roots, &res);
-    } else if (eq(cmd, "export")) {
-        rc = (!out_path) ? (tv_buf_puts(&res, "error: --out required\n"), 2) : tv_cmd_export(vdir, out_path, include_raw, ndjson_events, as_json, &res);
-    } else if (eq(cmd, "backup")) {
-        rc = (!out_path) ? (tv_buf_puts(&res, "error: --out required\n"), 2) : tv_cmd_backup(vdir, out_path, as_json, &res);
-    } else if (eq(cmd, "restore")) {
-        rc = (!from_path || !to_path) ? (tv_buf_puts(&res, "error: --from and --to required\n"), 2) : tv_cmd_restore(from_path, to_path, as_json, &res);
-    } else if (eq(cmd, "gc")) {
-        rc = tv_cmd_gc(vdir, dry_run, as_json, &res);
-    } else if (eq(cmd, "retention")) {
-        rc = tv_cmd_retention(vdir, older_days, dry_run, as_json, &res);
-    } else if (eq(cmd, "completions")) {
-        const char *sh = npos > 0 ? pos[0] : "bash";
-        tv_buf_puts(&res, "# trace-vault completions for "); tv_buf_puts(&res, sh);
-        tv_buf_puts(&res, "\ncomplete -W 'init config status discover ingest sync watch enroll enrollment unenroll verify doctor conformance adapters rebuild search sessions session lineage repositories files usage context-pack export backup restore gc retention completions support-bundle encrypt-key delete tombstones' trace-vault\n");
-        rc = 0;
-    } else if (eq(cmd, "support-bundle")) {
-        rc = (!out_path) ? (tv_buf_puts(&res, "error: --out required\n"), 2) : tv_cmd_support_bundle(vdir, out_path, as_json, &res);
-    } else if (eq(cmd, "encrypt-key")) {
-        rc = tv_cmd_encrypt_key(vdir, as_json, &res);
-    } else if (eq(cmd, "delete")) {
-        rc = tv_cmd_delete(vdir, raw_id, source_id, expires_days, has_expires, dry_run, as_json, &res);
-    } else if (eq(cmd, "tombstones")) {
-        rc = tv_cmd_tombstones(vdir, purge_expired, as_json, &res);
-    } else {
-        tv_buf_puts(&res, "error: unknown subcommand: "); tv_buf_puts(&res, cmd); tv_buf_putc(&res, '\n');
-        rc = 2;
-    }
-
-    if (rc != 0 && res.data && strncmp(res.data, "error:", 6) == 0 && is_err_out) *is_err_out = 1;
-    if (res.len > 0 && cap > 0) {
-        size_t cp = res.len < cap - 1 ? res.len : cap - 1;
-        memcpy(out, res.data, cp);
-        out[cp] = 0;
-        if (out_len) *out_len = cp;
-    }
-    tv_buf_free(&res);
-    free(buf);
-    return rc;
-}
-
 int tv_cli_main(const char *argv_nl, size_t argv_len) {
     char *buf = malloc(argv_len + 1);
     if (!buf) return 1;
@@ -961,8 +757,20 @@ int tv_cli_main(const char *argv_nl, size_t argv_len) {
     else if (eq(cmd, "retention")) rc = tv_cmd_retention(vdir, older_days, dry_run, as_json, &res);
     else if (eq(cmd, "completions")) {
         const char *sh = npos > 0 ? pos[0] : "bash";
-        tv_buf_puts(&res, "# trace-vault completions for "); tv_buf_puts(&res, sh);
-        tv_buf_puts(&res, "\ncomplete -W 'init config status discover ingest sync watch enroll enrollment unenroll verify doctor conformance adapters rebuild search sessions session lineage repositories files usage context-pack export backup restore gc retention completions support-bundle encrypt-key delete tombstones' trace-vault\n");
+        const char *cmds = "init config status discover ingest sync watch enroll enrollment unenroll verify doctor conformance adapters rebuild search sessions session lineage repositories files usage context-pack export backup restore gc retention completions support-bundle encrypt-key delete tombstones";
+        if (eq(sh, "zsh")) {
+            tv_buf_puts(&res, "#compdef trace-vault\nlocal -a cmds=(");
+            tv_buf_puts(&res, cmds);
+            tv_buf_puts(&res, ")\n_describe 'command' cmds\n");
+        } else if (eq(sh, "fish")) {
+            tv_buf_puts(&res, "complete -c trace-vault -f -a '");
+            tv_buf_puts(&res, cmds);
+            tv_buf_puts(&res, "'\n");
+        } else {
+            tv_buf_puts(&res, "complete -W '");
+            tv_buf_puts(&res, cmds);
+            tv_buf_puts(&res, "' trace-vault\n");
+        }
         rc = 0;
     }
     else if (eq(cmd, "support-bundle")) rc = (!out_path) ? (tv_buf_puts(&res, "error: --out required\n"), 2) : tv_cmd_support_bundle(vdir, out_path, as_json, &res);

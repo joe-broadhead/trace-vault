@@ -14,7 +14,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
 
       - name: Install system build deps (Linux)
         if: runner.os == 'Linux'
@@ -28,10 +28,15 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check C shim syntax
-        run: clang -fsyntax-only -Wall -Wextra tv/tv_crypto.c tv/tv_json.c tv/tv_store.c tv/tv_adapters.c tv/tv_ingest.c
+        run: clang -fsyntax-only -Wall -Wextra -Wformat=2 tv/tv_crypto.c tv/tv_json.c tv/tv_store.c tv/tv_adapters.c tv/tv_ingest.c
 
       - name: Blood check
         run: blood check
+
+      - name: Blood test
+        env:
+          TRACE_VAULT_FIXTURES_DIR: ${{ github.workspace }}/fixtures/providers
+        run: blood test --timeout 180 --all-errors
 
       - name: Blood release build & smoke
         run: |

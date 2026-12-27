@@ -335,25 +335,6 @@ void tv_id_from_parts(const char *kind, const char *const *parts, size_t nparts,
     snprintf(out, 96, "%s_%.32s", kind, hex);
 }
 
-/* ---- Base64 ---- */
-
-void tv_b64_encode(const unsigned char *in, size_t len, TvBuf *out) {
-    static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    size_t i = 0;
-    while (i < len) {
-        uint32_t a = in[i++];
-        uint32_t b = i < len ? in[i++] : 0;
-        uint32_t c = i < len ? in[i++] : 0;
-        uint32_t t = (a << 16) | (b << 8) | c;
-        char q[4];
-        q[0] = T[(t >> 18) & 63];
-        q[1] = T[(t >> 12) & 63];
-        q[2] = (i - 1 > len && len % 3 == 1) ? '=' : T[(t >> 6) & 63];
-        q[3] = (i > len && len % 3 != 0) ? '=' : T[t & 63];
-        tv_buf_put(out, q, 4);
-    }
-}
-
 /* ---- Random, UUID v4, Time ---- */
 
 int tv_random_bytes(unsigned char *out, size_t len) {
@@ -445,12 +426,6 @@ int64_t tv_parse_rfc3339_ms(const char *s, int *ok) {
     int64_t secs = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se - tz;
     if (ok != 0) *ok = 1;
     return secs * 1000 + ms;
-}
-
-int64_t tv_mono_ns(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
-    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
 /* ---- FIPS-197 AES-256 + NIST SP 800-38D GCM (zero external crypto dep) ---- */
@@ -669,8 +644,6 @@ int tv_load_master_key(const char *vault_dir, unsigned char key[32], int *has_ke
 typedef size_t (*zstd_compress_fn)(void *dst, size_t dstCap, const void *src, size_t srcSize, int level);
 typedef size_t (*zstd_bound_fn)(size_t srcSize);
 typedef unsigned (*zstd_iserr_fn)(size_t code);
-typedef unsigned long long (*zstd_fsize_fn)(const void *src, size_t srcSize);
-typedef size_t (*zstd_decomp_fn)(void *dst, size_t dstCap, const void *src, size_t srcSize);
 typedef void *(*zstd_dstream_new_fn)(void);
 typedef size_t (*zstd_dstream_free_fn)(void *);
 typedef size_t (*zstd_dstream_init_fn)(void *);
@@ -683,8 +656,6 @@ static int tv_zstd_ok = 0;
 static zstd_compress_fn fn_z_comp = 0;
 static zstd_bound_fn fn_z_bound = 0;
 static zstd_iserr_fn fn_z_iserr = 0;
-static zstd_fsize_fn fn_z_fsize = 0;
-static zstd_decomp_fn fn_z_decomp = 0;
 static zstd_dstream_new_fn fn_z_dsnew = 0;
 static zstd_dstream_free_fn fn_z_dsfree = 0;
 static zstd_dstream_init_fn fn_z_dsinit = 0;
@@ -705,8 +676,6 @@ static void tv_zstd_init_once(void) {
     fn_z_comp = (zstd_compress_fn)dlsym(lib, "ZSTD_compress");
     fn_z_bound = (zstd_bound_fn)dlsym(lib, "ZSTD_compressBound");
     fn_z_iserr = (zstd_iserr_fn)dlsym(lib, "ZSTD_isError");
-    fn_z_fsize = (zstd_fsize_fn)dlsym(lib, "ZSTD_getFrameContentSize");
-    fn_z_decomp = (zstd_decomp_fn)dlsym(lib, "ZSTD_decompress");
     fn_z_dsnew = (zstd_dstream_new_fn)dlsym(lib, "ZSTD_createDStream");
     fn_z_dsfree = (zstd_dstream_free_fn)dlsym(lib, "ZSTD_freeDStream");
     fn_z_dsinit = (zstd_dstream_init_fn)dlsym(lib, "ZSTD_initDStream");

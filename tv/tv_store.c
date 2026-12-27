@@ -1033,6 +1033,7 @@ int tv_cmd_status(const char *vault_dir, int as_json, TvBuf *out) {
         tv_buf_puts(out, ",\"events\":"); tv_buf_put_i64(out, events);
         tv_buf_puts(out, ",\"turns\":"); tv_buf_put_i64(out, turns);
         tv_buf_puts(out, ",\"quarantined\":"); tv_buf_put_i64(out, quar);
+        tv_buf_puts(out, ",\"quarantine\":"); tv_buf_put_i64(out, quar);
         tv_buf_puts(out, ",\"unknown\":"); tv_buf_put_i64(out, unk);
         tv_buf_puts(out, ",\"blobs\":"); tv_buf_put_i64(out, blobs);
         tv_buf_puts(out, ",\"tombstones\":"); tv_buf_put_i64(out, tombs);
@@ -1094,30 +1095,79 @@ int tv_cmd_verify(const char *vault_dir, int as_json, TvBuf *out) {
         sqlite3_finalize(st);
     }
     int64_t fk_errs = db_i64(v.db, "SELECT COUNT(*) FROM pragma_foreign_key_check;");
+    int64_t sources = db_i64(v.db, "SELECT COUNT(*) FROM source_objects;");
     int64_t raw = db_i64(v.db, "SELECT COUNT(*) FROM raw_records;");
+    int64_t events = db_i64(v.db, "SELECT COUNT(*) FROM events;");
+    int64_t occs = db_i64(v.db, "SELECT COUNT(*) FROM occurrences;");
     int64_t quar = db_i64(v.db, "SELECT COUNT(*) FROM quarantine;");
     int64_t unk = db_i64(v.db, "SELECT COUNT(*) FROM raw_records WHERE parse_state='unknown';");
     int64_t failed = db_i64(v.db, "SELECT COUNT(*) FROM raw_records WHERE parse_state='failed';");
     int64_t outbox_fail = db_i64(v.db, "SELECT COUNT(*) FROM blob_delete_outbox WHERE state='failed';");
-    int hard_fail = (!db_ok || fk_errs > 0 || failed > 0);
+    int64_t blob_missing = 0, blob_bad = 0;
+    if (sqlite3_prepare_v2(v.db, "SELECT hash_hex, compression, path FROM blobs", -1, &st, 0) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *hex = (const char *)sqlite3_column_text(st, 0);
+            const char *comp = (const char *)sqlite3_column_text(st, 1);
+            const char *bpath = (const char *)sqlite3_column_text(st, 2);
+            if (!hex || !bpath || !tv_file_exists(bpath)) { blob_missing++; continue; }
+            TvBuf raw_b; tv_buf_init(&raw_b);
+            if (tv_read_file(bpath, &raw_b, 64u * 1024u * 1024u) != 0) {
+                tv_buf_free(&raw_b);
+                blob_bad++;
+                continue;
+            }
+            char got_hex[65] = {0};
+            if (comp && strcmp(comp, "aes-256-gcm-v1") == 0) {
+                TvBuf pt; tv_buf_init(&pt);
+                if (v.has_key && tv_aead_decrypt(v.key, (const unsigned char *)raw_b.data, raw_b.len, &pt) == 0) {
+                    tv_sha256_hex(pt.data ? pt.data : "", pt.len, got_hex);
+                } else {
+                    blob_bad++;
+                }
+                tv_buf_free(&pt);
+            } else if (comp && strcmp(comp, "zstd") == 0) {
+                TvBuf pt; tv_buf_init(&pt);
+                if (tv_zstd_decompress_buf((const unsigned char *)raw_b.data, raw_b.len, &pt) == 0) {
+                    tv_sha256_hex(pt.data ? pt.data : "", pt.len, got_hex);
+                } else {
+                    blob_bad++;
+                }
+                tv_buf_free(&pt);
+            } else {
+                tv_sha256_hex(raw_b.data ? raw_b.data : "", raw_b.len, got_hex);
+            }
+            tv_buf_free(&raw_b);
+            if (got_hex[0] && strcmp(got_hex, hex) != 0) blob_bad++;
+        }
+        sqlite3_finalize(st);
+    }
+    int hard_fail = (!db_ok || fk_errs > 0 || failed > 0 || blob_missing > 0 || blob_bad > 0);
     int warn = (quar > 0 || unk > 0 || outbox_fail > 0);
     int rc = hard_fail ? 3 : (warn ? 2 : 0);
     if (as_json) {
         tv_buf_puts(out, "{\"ok\":"); tv_buf_puts(out, (!hard_fail && !warn) ? "true" : "false");
         tv_buf_puts(out, ",\"sqlite_ok\":"); tv_buf_puts(out, db_ok ? "true" : "false");
         tv_buf_puts(out, ",\"foreign_key_errors\":"); tv_buf_put_i64(out, fk_errs);
+        tv_buf_puts(out, ",\"source_objects\":"); tv_buf_put_i64(out, sources);
         tv_buf_puts(out, ",\"raw_records\":"); tv_buf_put_i64(out, raw);
+        tv_buf_puts(out, ",\"event_count\":"); tv_buf_put_i64(out, events);
+        tv_buf_puts(out, ",\"occurrence_count\":"); tv_buf_put_i64(out, occs);
+        tv_buf_puts(out, ",\"quarantine_count\":"); tv_buf_put_i64(out, quar);
         tv_buf_puts(out, ",\"quarantined\":"); tv_buf_put_i64(out, quar);
         tv_buf_puts(out, ",\"unknown\":"); tv_buf_put_i64(out, unk);
         tv_buf_puts(out, ",\"failed\":"); tv_buf_put_i64(out, failed);
+        tv_buf_puts(out, ",\"blob_missing\":"); tv_buf_put_i64(out, blob_missing);
+        tv_buf_puts(out, ",\"blob_hash_mismatches\":"); tv_buf_put_i64(out, blob_bad);
         tv_buf_puts(out, ",\"outbox_failed\":"); tv_buf_put_i64(out, outbox_fail);
         tv_buf_puts(out, "}\n");
     } else {
         tv_buf_puts(out, "verify: "); tv_buf_puts(out, hard_fail ? "FAIL" : (warn ? "WARN" : "OK"));
         tv_buf_puts(out, " raw="); tv_buf_put_i64(out, raw);
+        tv_buf_puts(out, " events="); tv_buf_put_i64(out, events);
         tv_buf_puts(out, " quarantined="); tv_buf_put_i64(out, quar);
         tv_buf_puts(out, " unknown="); tv_buf_put_i64(out, unk);
         tv_buf_puts(out, " failed="); tv_buf_put_i64(out, failed);
+        tv_buf_puts(out, " blob_bad="); tv_buf_put_i64(out, blob_missing + blob_bad);
         tv_buf_putc(out, '\n');
     }
     tv_vault_close(&v);
@@ -1177,7 +1227,8 @@ int tv_cmd_sessions(const char *vault_dir, int limit, int as_json, int ndjson, T
     const char *sql =
         "SELECT s.id, s.provider, s.native_session_id, s.started_at, "
         "(SELECT MAX(e.occurred_at) FROM events e WHERE e.session_id=s.id) AS last_at, "
-        "(SELECT COUNT(*) FROM events e WHERE e.session_id=s.id) AS ev_cnt "
+        "(SELECT COUNT(*) FROM events e WHERE e.session_id=s.id) AS ev_cnt, "
+        "s.metadata_json "
         "FROM sessions s ORDER BY COALESCE(last_at, s.started_at, '') DESC, s.id LIMIT ?1";
     sqlite3_stmt *st = 0; int first = 1;
     if (as_json && !ndjson) tv_buf_putc(out, '[');
@@ -1190,6 +1241,9 @@ int tv_cmd_sessions(const char *vault_dir, int limit, int as_json, int ndjson, T
             const char *started = (const char *)sqlite3_column_text(st, 3);
             const char *last = (const char *)sqlite3_column_text(st, 4);
             int64_t cnt = sqlite3_column_int64(st, 5);
+            const char *meta = (const char *)sqlite3_column_text(st, 6);
+            TvJson *mj = (meta && meta[0] && strstr(meta, "cwd") != 0) ? tv_json_parse(meta, strlen(meta)) : 0;
+            const char *cwd = mj ? tv_json_get_str(mj, "cwd") : 0;
             if (as_json || ndjson) {
                 if (!ndjson && !first) tv_buf_putc(out, ',');
                 first = 0;
@@ -1198,6 +1252,7 @@ int tv_cmd_sessions(const char *vault_dir, int limit, int as_json, int ndjson, T
                 tv_buf_puts(out, ",\"native_session_id\":"); if (nat) tv_buf_json_cstr(out, nat); else tv_buf_puts(out, "null");
                 tv_buf_puts(out, ",\"started_at\":"); if (started) tv_buf_json_cstr(out, started); else tv_buf_puts(out, "null");
                 tv_buf_puts(out, ",\"last_at\":"); if (last) tv_buf_json_cstr(out, last); else tv_buf_puts(out, "null");
+                tv_buf_puts(out, ",\"cwd\":"); if (cwd) tv_buf_json_cstr(out, cwd); else tv_buf_puts(out, "null");
                 tv_buf_puts(out, ",\"event_count\":"); tv_buf_put_i64(out, cnt);
                 tv_buf_putc(out, '}');
                 if (ndjson) tv_buf_putc(out, '\n');
@@ -1205,9 +1260,11 @@ int tv_cmd_sessions(const char *vault_dir, int limit, int as_json, int ndjson, T
                 tv_buf_puts(out, id ? id : "");
                 tv_buf_puts(out, " provider="); tv_buf_puts(out, prov ? prov : "");
                 tv_buf_puts(out, " native="); tv_buf_puts(out, nat ? nat : "");
+                if (cwd) { tv_buf_puts(out, " cwd="); tv_buf_puts(out, cwd); }
                 tv_buf_puts(out, " events="); tv_buf_put_i64(out, cnt);
                 tv_buf_putc(out, '\n');
             }
+            if (mj) tv_json_free(mj);
         }
         sqlite3_finalize(st);
     }
@@ -1737,22 +1794,44 @@ int tv_cmd_backup(const char *vault_dir, const char *out_path, int as_json, TvBu
     snprintf(lock_path, sizeof lock_path, "%s/vault.lock", vault_dir);
     int lfd = tv_flock_open(lock_path, 1);
     if (lfd == -2) { tv_vault_close(&v); tv_buf_puts(out, "error: vault lock is busy\n"); return 1; }
+    int64_t blob_count = db_i64(v.db, "SELECT COUNT(*) FROM blobs;");
+    int encrypted = v.encrypted;
     /* Flush WAL into main DB file so a single streaming copy + SHA-256 pass is consistent at ~2 MiB RSS */
     sqlite3 *rw = 0;
+    int cp_rc = SQLITE_OK;
     if (sqlite3_open_v2(v.db_path, &rw, SQLITE_OPEN_READWRITE, 0) == SQLITE_OK) {
         db_low_rss_config(rw, 0);
-        sqlite3_wal_checkpoint_v2(rw, 0, SQLITE_CHECKPOINT_TRUNCATE, 0, 0);
+        cp_rc = sqlite3_wal_checkpoint_v2(rw, 0, SQLITE_CHECKPOINT_TRUNCATE, 0, 0);
         sqlite3_close(rw);
     }
     tv_vault_close(&v);
+    if (cp_rc != SQLITE_OK) { if (lfd >= 0) tv_flock_close(lfd); tv_buf_puts(out, "error: wal checkpoint failed\n"); return 1; }
     char sha[65];
     int rc = tv_copy_file_stream(v.db_path, out_path, sha);
     if (lfd >= 0) tv_flock_close(lfd);
     if (rc != 0) { unlink(out_path); tv_buf_puts(out, "error: backup copy failed\n"); return 1; }
     chmod(out_path, 0600);
+    struct stat bst;
+    int64_t bsz = (stat(out_path, &bst) == 0) ? (int64_t)bst.st_size : 0;
+    char man_path[1400], now[32];
+    tv_now_rfc3339_ms(now);
+    snprintf(man_path, sizeof man_path, "%s.manifest.json", out_path);
+    TvBuf man; tv_buf_init(&man);
+    tv_buf_puts(&man, "{\"schema_version\":5,\"sha256\":"); tv_buf_json_cstr(&man, sha);
+    tv_buf_puts(&man, ",\"size_bytes\":"); tv_buf_put_i64(&man, bsz);
+    tv_buf_puts(&man, ",\"encrypted\":"); tv_buf_puts(&man, encrypted ? "true" : "false");
+    tv_buf_puts(&man, ",\"blob_count\":"); tv_buf_put_i64(&man, blob_count);
+    tv_buf_puts(&man, ",\"created_at\":"); tv_buf_json_cstr(&man, now);
+    tv_buf_puts(&man, "}\n");
+    tv_atomic_write_owner(man_path, man.data, man.len);
+    tv_buf_free(&man);
     if (as_json) {
         tv_buf_puts(out, "{\"out\":"); tv_buf_json_cstr(out, out_path);
+        tv_buf_puts(out, ",\"path\":"); tv_buf_json_cstr(out, out_path);
+        tv_buf_puts(out, ",\"manifest\":"); tv_buf_json_cstr(out, man_path);
         tv_buf_puts(out, ",\"sha256\":"); tv_buf_json_cstr(out, sha);
+        tv_buf_puts(out, ",\"size_bytes\":"); tv_buf_put_i64(out, bsz);
+        tv_buf_puts(out, ",\"encrypted\":"); tv_buf_puts(out, encrypted ? "true" : "false");
         tv_buf_puts(out, "}\n");
     } else {
         tv_buf_puts(out, "backed up to "); tv_buf_puts(out, out_path);
@@ -1762,8 +1841,20 @@ int tv_cmd_backup(const char *vault_dir, const char *out_path, int as_json, TvBu
 }
 
 int tv_cmd_restore(const char *from_path, const char *to_dir, int as_json, TvBuf *out) {
-    char dst_db[1200], sha[65];
+    char dst_db[1200], sha[65], man_path[1400];
     if (!tv_file_exists(from_path)) { tv_buf_puts(out, "error: backup not found\n"); return 1; }
+    snprintf(man_path, sizeof man_path, "%s.manifest.json", from_path);
+    char want_sha[65] = {0};
+    if (tv_file_exists(man_path)) {
+        TvBuf man; tv_buf_init(&man);
+        if (tv_read_file(man_path, &man, 65536) == 0 && man.len > 0) {
+            TvJson *mj = tv_json_parse(man.data, man.len);
+            const char *ms = mj ? tv_json_get_str(mj, "sha256") : 0;
+            if (ms) snprintf(want_sha, sizeof want_sha, "%s", ms);
+            if (mj) tv_json_free(mj);
+        }
+        tv_buf_free(&man);
+    }
     if (tv_mkdir_p(to_dir, 0700) != 0) { tv_buf_puts(out, "error: cannot create restore dir\n"); return 1; }
     tv_chmod_owner_dir(to_dir);
     char sub[1200];
@@ -1772,6 +1863,11 @@ int tv_cmd_restore(const char *from_path, const char *to_dir, int as_json, TvBuf
     snprintf(sub, sizeof sub, "%s/keys", to_dir); tv_mkdir_p(sub, 0700);
     snprintf(dst_db, sizeof dst_db, "%s/vault.sqlite3", to_dir);
     if (tv_copy_file_stream(from_path, dst_db, sha) != 0) { tv_buf_puts(out, "error: copy failed\n"); return 1; }
+    if (want_sha[0] && strcmp(sha, want_sha) != 0) {
+        unlink(dst_db);
+        tv_buf_puts(out, "error: backup sha256 does not match manifest\n");
+        return 1;
+    }
     TvVault v; TvBuf err; tv_buf_init(&err);
     if (tv_vault_open(to_dir, 0, &v, &err) != 0) { tv_buf_put(out, err.data ? err.data : "error\n", err.data ? err.len : 6); tv_buf_free(&err); return 1; }
     tv_buf_free(&err);
@@ -1903,8 +1999,13 @@ int tv_cmd_delete(const char *vault_dir, const char *raw_id, const char *source_
         const char *tp[2] = { kind, target };
         tv_id_from_parts("tomb", tp, 2, tid);
         char prov[256];
-        if (has_expires) snprintf(prov, sizeof prov, "{\"expires_in_days\":%lld}", (long long)expires_days);
-        else snprintf(prov, sizeof prov, "{}");
+        if (has_expires) {
+            char exp_at[32];
+            tv_unix_sec_to_rfc3339((int64_t)time(0) + expires_days * 86400, exp_at);
+            snprintf(prov, sizeof prov, "{\"expires_at\":\"%s\",\"expires_in_days\":%lld}", exp_at, (long long)expires_days);
+        } else {
+            snprintf(prov, sizeof prov, "{}");
+        }
         if (sqlite3_prepare_v2(v.db, "INSERT OR REPLACE INTO tombstones(id,entity_kind,entity_id,reason,deleted_at,provenance_json) VALUES(?1,?2,?3,'user_delete',?4,?5)", -1, &st, 0) == SQLITE_OK) {
             sqlite3_bind_text(st, 1, tid, -1, SQLITE_TRANSIENT);
             sqlite3_bind_text(st, 2, kind, -1, SQLITE_STATIC);
@@ -1914,34 +2015,54 @@ int tv_cmd_delete(const char *vault_dir, const char *raw_id, const char *source_
             sqlite3_step(st);
             sqlite3_finalize(st);
         }
-        const char *cond = strcmp(kind, "raw_record") == 0 ? "id=?1" : "source_id=?1";
+        int is_raw = (strcmp(kind, "raw_record") == 0);
         char sql[512];
         int ok = 1;
-        /* Cascade delete dependents for both matching raw_records and any sessions whose genesis row is being deleted. */
         const char *stmts[] = {
-            "DELETE FROM occurrences WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s) OR canonical_event_id IN (SELECT id FROM events WHERE session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s)))",
-            "DELETE FROM quarantine WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s)",
-            "DELETE FROM tool_executions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s))",
-            "DELETE FROM edges WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s) OR from_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s)) OR to_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s))",
-            "DELETE FROM turns WHERE session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s))",
-            "DELETE FROM branches WHERE session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s))",
-            "DELETE FROM usage_records WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s))",
-            "DELETE FROM file_effects WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s))",
-            "DELETE FROM events WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s))",
-            "DELETE FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE %s)",
-            "DELETE FROM raw_records WHERE %s"
+            is_raw ? "DELETE FROM search_fts WHERE event_id IN (SELECT id FROM events WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1)))"
+                   : "DELETE FROM search_fts WHERE event_id IN (SELECT id FROM events WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1)))",
+            is_raw ? "DELETE FROM search_docs WHERE event_id IN (SELECT id FROM events WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1)))"
+                   : "DELETE FROM search_docs WHERE event_id IN (SELECT id FROM events WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1)))",
+            is_raw ? "DELETE FROM occurrences WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1) OR canonical_event_id IN (SELECT id FROM events WHERE session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1)))"
+                   : "DELETE FROM occurrences WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1) OR canonical_event_id IN (SELECT id FROM events WHERE session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1)))",
+            is_raw ? "DELETE FROM quarantine WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1)"
+                   : "DELETE FROM quarantine WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1)",
+            is_raw ? "DELETE FROM tool_executions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1))"
+                   : "DELETE FROM tool_executions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1))",
+            is_raw ? "DELETE FROM edges WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1) OR from_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1)) OR to_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1))"
+                   : "DELETE FROM edges WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1) OR from_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1)) OR to_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1))",
+            is_raw ? "DELETE FROM turns WHERE session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1))"
+                   : "DELETE FROM turns WHERE session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1))",
+            is_raw ? "DELETE FROM branches WHERE session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1))"
+                   : "DELETE FROM branches WHERE session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1))",
+            is_raw ? "DELETE FROM usage_records WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1))"
+                   : "DELETE FROM usage_records WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1))",
+            is_raw ? "DELETE FROM file_effects WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1))"
+                   : "DELETE FROM file_effects WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1))",
+            is_raw ? "DELETE FROM events WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1))"
+                   : "DELETE FROM events WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1) OR session_id IN (SELECT id FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1))",
+            is_raw ? "DELETE FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE id=?1)"
+                   : "DELETE FROM sessions WHERE raw_record_id IN (SELECT id FROM raw_records WHERE source_id=?1)",
+            is_raw ? "DELETE FROM raw_records WHERE id=?1"
+                   : "DELETE FROM raw_records WHERE source_id=?1",
+            "INSERT OR IGNORE INTO blob_delete_outbox(hash_hex,path,state,enqueued_at) SELECT b.hash_hex, b.path, 'pending', datetime('now') FROM blobs b WHERE NOT EXISTS (SELECT 1 FROM raw_records r WHERE r.content_hash_hex=b.hash_hex AND r.payload_kind='blob_ref')"
         };
         size_t si;
         for (si = 0; si < sizeof(stmts) / sizeof(stmts[0]) && ok; si++) {
-            snprintf(sql, sizeof sql, stmts[si], cond, cond, cond);
+            snprintf(sql, sizeof sql, "%s", stmts[si]);
             if (sqlite3_prepare_v2(v.db, sql, -1, &st, 0) != SQLITE_OK) { ok = 0; break; }
-            sqlite3_bind_text(st, 1, target, -1, SQLITE_TRANSIENT);
+            if (si + 1 < sizeof(stmts) / sizeof(stmts[0])) {
+                sqlite3_bind_text(st, 1, target, -1, SQLITE_TRANSIENT);
+            }
             if (sqlite3_step(st) != SQLITE_DONE) ok = 0;
             sqlite3_finalize(st);
         }
         if (ok) {
             db_audit(v.db, "delete_by_provenance", "{\"kind\":\"redacted\"}");
             if (db_exec(v.db, "COMMIT;") != 0) ok = 0;
+        }
+        if (ok) {
+            drain_blob_outbox(&v);
         }
         if (!ok) {
             db_exec(v.db, "ROLLBACK;");
@@ -1967,6 +2088,28 @@ int tv_cmd_tombstones(const char *vault_dir, int purge_expired, int as_json, TvB
     TvVault v; TvBuf err; tv_buf_init(&err);
     if (tv_vault_open(vault_dir, !purge_expired, &v, &err) != 0) { tv_buf_put(out, err.data ? err.data : "error\n", err.data ? err.len : 6); tv_buf_free(&err); return 1; }
     tv_buf_free(&err);
+    if (purge_expired) {
+        char now[32]; tv_now_rfc3339_ms(now);
+        sqlite3_stmt *ps = 0, *ds = 0;
+        if (sqlite3_prepare_v2(v.db, "SELECT id, provenance_json FROM tombstones", -1, &ps, 0) == SQLITE_OK) {
+            while (sqlite3_step(ps) == SQLITE_ROW) {
+                const char *id = (const char *)sqlite3_column_text(ps, 0);
+                const char *pv = (const char *)sqlite3_column_text(ps, 1);
+                if (!id || !pv || pv[0] == 0) continue;
+                TvJson *pj = tv_json_parse(pv, strlen(pv));
+                const char *exp = pj ? tv_json_get_str(pj, "expires_at") : 0;
+                if (exp && exp[0] && strcmp(exp, now) <= 0) {
+                    if (sqlite3_prepare_v2(v.db, "DELETE FROM tombstones WHERE id=?1", -1, &ds, 0) == SQLITE_OK) {
+                        sqlite3_bind_text(ds, 1, id, -1, SQLITE_TRANSIENT);
+                        sqlite3_step(ds);
+                        sqlite3_finalize(ds);
+                    }
+                }
+                if (pj) tv_json_free(pj);
+            }
+            sqlite3_finalize(ps);
+        }
+    }
     sqlite3_stmt *st = 0; int first = 1;
     if (as_json) tv_buf_putc(out, '[');
     if (sqlite3_prepare_v2(v.db, "SELECT id, entity_kind, entity_id, reason, deleted_at FROM tombstones ORDER BY deleted_at DESC", -1, &st, 0) == SQLITE_OK) {

@@ -5,15 +5,28 @@ fn run_cli(args: str) -> i32 needs { tv.native.TvSys } {
     tv.native.TvSys.cli_main(bytes)
 }
 
+fn fixtures_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let env_dir = try { std.sys.Env.var("TRACE_VAULT_FIXTURES_DIR")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    if env_dir.len() > 0 && (try { std.sys.Fs.exists(env_dir.clone())? } catch { std.sys.IoError { .. } => false }) {
+        return env_dir
+    }
+    if try { std.sys.Fs.exists("fixtures/providers")? } catch { std.sys.IoError { .. } => false } {
+        return "fixtures/providers"
+    }
+    let home = try { std.sys.Env.var("HOME")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    let cand = home.clone()
+    cand.push("/trace-vault-blood/fixtures/providers")
+    if cand.len() > 0 && (try { std.sys.Fs.exists(cand.clone())? } catch { std.sys.IoError { .. } => false }) {
+        return cand
+    }
+    "fixtures/providers"
+}
+
 test "version, adapters, and conformance pass" {
     provide { tv.native.TvSys, std.sys.Host } {
         assert run_cli("--version") == 0
         assert run_cli("--json\nadapters") == 0
-        let fx = if std.sys.Fs.exists("fixtures/providers") ?? false {
-            "fixtures/providers"
-        } else {
-            "/Users/joe.broadhead/trace-vault-blood/fixtures/providers"
-        }
+        let fx = fixtures_dir()
         let cmd = "conformance\n"
         cmd.push(fx)
         assert run_cli(cmd) == 0
@@ -25,7 +38,7 @@ test "full vault lifecycle over all provider fixtures" {
         let dir = std.r#test.TempDir.with_prefix("tv-blood-e2e")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let vault = dir.path(); vault.push("/vault")
-        let fx = "/Users/joe.broadhead/trace-vault-blood/fixtures/providers"
+        let fx = fixtures_dir()
 
         let c_init = "--vault\n"; c_init.push(vault); c_init.push("\ninit")
         assert run_cli(c_init) == 0
@@ -71,6 +84,9 @@ test "full vault lifecycle over all provider fixtures" {
         assert run_cli(c_bak) == 0
         assert std.sys.Fs.exists(bak)?
 
+        let man = bak.clone(); man.push(".manifest.json")
+        assert std.sys.Fs.exists(man)?
+
         let res = dir.path(); res.push("/restored")
         let c_res = "restore\n--from\n"; c_res.push(bak); c_res.push("\n--to\n"); c_res.push(res)
         assert run_cli(c_res) == 0
@@ -92,6 +108,9 @@ test "full vault lifecycle over all provider fixtures" {
 
         let c_ret = "--vault\n"; c_ret.push(vault); c_ret.push("\nretention\n--dry-run")
         assert run_cli(c_ret) == 0
+
+        let c_tb = "--vault\n"; c_tb.push(vault); c_tb.push("\ntombstones\n--purge-expired")
+        assert run_cli(c_tb) == 0
 
         let c_unk = "--vault\n"; c_unk.push(vault); c_unk.push("\nbogus-cmd")
         assert run_cli(c_unk) == 2

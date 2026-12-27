@@ -68,8 +68,6 @@ int tv_sha256_file_hex(const char *path, char out[65]);
 void tv_id_from_parts(const char *kind, const char *const *parts, size_t nparts, char out[96]);
 void tv_hex_encode(const unsigned char *in, size_t len, char *out);
 int tv_hex_decode(const char *hex, size_t len, unsigned char *out, size_t cap, size_t *out_len);
-void tv_b64_encode(const unsigned char *in, size_t len, TvBuf *out);
-int tv_b64_decode(const char *in, size_t len, unsigned char **out, size_t *out_len);
 
 /* Randomness, UUID v4, timestamps */
 int tv_random_bytes(unsigned char *out, size_t len);
@@ -78,7 +76,6 @@ void tv_now_rfc3339_ms(char out[32]);
 void tv_unix_ms_to_rfc3339(int64_t ms, char out[32]);
 void tv_unix_sec_to_rfc3339(int64_t sec, char out[32]);
 int64_t tv_parse_rfc3339_ms(const char *s, int *ok);
-int64_t tv_mono_ns(void);
 
 /* AES-256-GCM ("TV01" || nonce[12] || ct || tag[16]) */
 int tv_aead_encrypt(const unsigned char key[32], const unsigned char nonce[12],
@@ -150,9 +147,6 @@ int64_t tv_json_i64(const TvJson *j, int *ok);
 int64_t tv_json_get_i64(const TvJson *obj, const char *key, int *ok);
 double tv_json_f64(const TvJson *j, int *ok);
 double tv_json_get_f64(const TvJson *obj, const char *key, int *ok);
-int tv_json_get_bool(const TvJson *obj, const char *key, int def);
-int tv_json_write_canonical(const TvJson *j, TvBuf *out);
-int tv_canonicalize_json_str(const char *s, size_t len, TvBuf *out);
 void tv_json_extract_text(const TvJson *j, TvBuf *out);
 void tv_redact_text(const char *in, size_t len, int strict, size_t max_bytes, TvBuf *out);
 int tv_parse_handoff_marker(const char *text, size_t len, char pack_id[64], char origin[96], char logical[128]);
@@ -299,7 +293,7 @@ int tv_cmd_enroll(const char *vault_dir, int commit, int dry_run, int include_bo
 int tv_cmd_enrollment(const char *vault_dir, int as_json, TvBuf *out);
 int tv_cmd_unenroll(const char *vault_dir, int as_json, TvBuf *out);
 
-/* CLI entry dispatch helper exposed to Blood */
-int tv_cli_exec(const char *argv_nl, size_t argv_len, char *out, size_t cap, size_t *out_len, int *is_err_out);
+/* CLI entry dispatch exposed to Blood */
+int tv_cli_main(const char *argv_nl, size_t argv_len);
 
 #endif

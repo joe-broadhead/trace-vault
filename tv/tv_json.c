@@ -327,66 +327,6 @@ double tv_json_get_f64(const TvJson *obj, const char *key, int *ok) {
     return tv_json_f64(tv_json_get(obj, key), ok);
 }
 
-int tv_json_get_bool(const TvJson *obj, const char *key, int def) {
-    TvJson *v = tv_json_get(obj, key);
-    return (v != 0 && v->kind == TV_JBOOL) ? v->bool_val : def;
-}
-
-static int kv_cmp_utf8(const void *a, const void *b) {
-    const TvJsonKV *ka = (const TvJsonKV *)a;
-    const TvJsonKV *kb = (const TvJsonKV *)b;
-    const unsigned char *pa = (const unsigned char *)ka->key;
-    const unsigned char *pb = (const unsigned char *)kb->key;
-    while (*pa && *pb && *pa == *pb) { pa++; pb++; }
-    return (int)*pa - (int)*pb;
-}
-
-int tv_json_write_canonical(const TvJson *j, TvBuf *out) {
-    size_t i;
-    if (j == 0 || j->kind == TV_JNULL) return tv_buf_puts(out, "null");
-    if (j->kind == TV_JBOOL) return tv_buf_puts(out, j->bool_val ? "true" : "false");
-    if (j->kind == TV_JNUM) return tv_buf_puts(out, j->num_raw);
-    if (j->kind == TV_JSTR) return tv_buf_json_str(out, j->str_val, j->str_len);
-    if (j->kind == TV_JARR) {
-        tv_buf_putc(out, '[');
-        for (i = 0; i < j->len; i++) {
-            if (i > 0) tv_buf_putc(out, ',');
-            if (tv_json_write_canonical(j->items[i], out) != 0) return -1;
-        }
-        return tv_buf_putc(out, ']');
-    }
-    if (j->kind == TV_JOBJ) {
-        TvJsonKV *sorted = 0;
-        if (j->len > 0) {
-            sorted = malloc(j->len * sizeof *sorted);
-            if (sorted == 0) return -1;
-            memcpy(sorted, j->kvs, j->len * sizeof *sorted);
-            qsort(sorted, j->len, sizeof *sorted, kv_cmp_utf8);
-        }
-        tv_buf_putc(out, '{');
-        for (i = 0; i < j->len; i++) {
-            if (i > 0) tv_buf_putc(out, ',');
-            tv_buf_json_cstr(out, sorted[i].key);
-            tv_buf_putc(out, ':');
-            if (tv_json_write_canonical(sorted[i].val, out) != 0) {
-                free(sorted);
-                return -1;
-            }
-        }
-        free(sorted);
-        return tv_buf_putc(out, '}');
-    }
-    return -1;
-}
-
-int tv_canonicalize_json_str(const char *s, size_t len, TvBuf *out) {
-    TvJson *j = tv_json_parse(s, len);
-    if (j == 0) return -1;
-    int rc = tv_json_write_canonical(j, out);
-    tv_json_free(j);
-    return rc;
-}
-
 void tv_json_extract_text(const TvJson *j, TvBuf *out) {
     size_t i;
     if (j == 0) return;
