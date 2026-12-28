@@ -2,7 +2,8 @@ Package {
     name: "tv"
     version: "1.0.0"
     entry: "tv.main"
-    caps: [.Env, .Fs, .Stdio, .Clock, .Random, .Process]
+    caps: [.Env, .Stdio, .Process]
+    test_caps: [.Env, .Stdio, .Process]
     ffi: Ffi {
         symbols: [
             "tv_sql_*",

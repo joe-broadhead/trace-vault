@@ -1,0 +1,199 @@
+name: Release
+
+# Tag-triggered build/publish split following anomalyco/blood + leech discipline:
+# - Build jobs run repository code with `contents: read` only (no environment,
+#   no secrets, no id-token, no attestations).
+# - The publish job runs in the `release` environment with zero checkout and
+#   treats downloaded tarballs strictly as data; it generates SHA256SUMS.txt,
+#   records SLSA build provenance via `actions/attest-build-provenance`, and
+#   publishes an immutable GitHub Release (no `--clobber`).
+#
+# Before cutting public releases:
+# 1. Configure `v*` tag restrictions and required reviewers on the GitHub
+#    `release` environment.
+# 2. Note portability limits of runner-native builds: `ubuntu-latest` builds
+#    against runner glibc with Blood's default `x86-64-v3` target, and
+#    `macos-latest` links Homebrew `openssl` / `zstd` dylibs unless statically
+#    linked or moved to an older/baseline build target.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x64
+          - os: macos-latest
+            target: macos-arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system build deps (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang lld binutils libsqlite3-dev libssl-dev libzstd-dev
+          CLANG_VER="$(clang --version | head -n1 | grep -oE '[0-9]+' | head -n1 || true)"
+          if [ -n "$CLANG_VER" ]; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "libclang-rt-${CLANG_VER}-dev" || true
+          fi
+          command -v ld.lld
+          ld.lld --version
+
+      - name: Install system build deps (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install openssl zstd
+
+      - name: Install pinned Blood 0.0.25
+        env:
+          BLOOD_INSTALL_COMMIT: d0f1fb99ba1e15a87be89abb46f639b098c51b8b
+          BLOOD_INSTALL_SHA256: 274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3
+        run: |
+          tmp="$(mktemp)"
+          trap 'rm -f "$tmp"' EXIT
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_INSTALL_COMMIT}/tools/install/install.sh" -o "$tmp"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${BLOOD_INSTALL_SHA256}  ${tmp}" | sha256sum -c -
+          else
+            echo "${BLOOD_INSTALL_SHA256}  ${tmp}" | shasum -a 256 -c -
+          fi
+          sh "$tmp" --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Validate action pins, version, and tag
+        run: |
+          bash scripts/check_action_pins.sh
+          bash scripts/version_check.sh
+          tag="${GITHUB_REF_NAME}"
+          ver="$(tr -d ' \t\r\n' < VERSION)"
+          case "${tag}" in
+            "v${ver}" | "v${ver}-alpha."* | "v${ver}-beta."* | "v${ver}-rc."*) ;;
+            *)
+              echo "ERROR: tag ${tag} does not match VERSION ${ver}" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Enforce thin C shim LOC gate & strict check (-Werror)
+        run: |
+          total="$(cat tv/c/*.c tv/c/*.h | wc -l | tr -d ' ')"
+          echo "C shim total lines (.c + .h): ${total}"
+          test "${total}" -lt 1000
+          INC=""
+          if [ "${RUNNER_OS}" = "macOS" ]; then INC="-I/opt/homebrew/include"; fi
+          clang -fsyntax-only -Wall -Wextra -Wformat=2 -Wshadow -Wconversion \
+            -Wstrict-prototypes -Wmissing-prototypes -Wundef -Werror \
+            $INC -Itv/c tv/c/*.c
+          blood check --all-errors
+
+      - name: Build, seal-check, package, and smoke-test release archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            echo "ld.lld: $(command -v ld.lld)"
+          fi
+          blood build --frozen --release --opt z --lto full --strip-blame tv.main -o tv/trace-vault
+          ls -lh tv/trace-vault
+          size_bytes="$(wc -c < tv/trace-vault | tr -d ' ')"
+          size_kib="$(awk -v b="${size_bytes}" 'BEGIN { printf "%.1f KiB", b / 1024 }')"
+          {
+            echo "### Release artifact (${TARGET})"
+            echo "- Binary size: \`${size_bytes}\` bytes (\`${size_kib}\`)"
+            if [ "${RUNNER_OS}" = "Linux" ]; then
+              echo "- Linker: \`$(command -v ld.lld)\` (\`$(ld.lld --version | head -n1)\`)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          bash scripts/check_seal.sh tv/trace-vault
+          ver="$(tr -d ' \t\r\n' < VERSION)"
+          got_ver="$(./tv/trace-vault --version)"
+          echo "Binary version: ${got_ver}"
+          test "${got_ver}" = "trace-vault ${ver}"
+          pkg="trace-vault-${GITHUB_REF_NAME}-${TARGET}"
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+          mkdir -p "${stage}/${pkg}" dist
+          cp tv/trace-vault LICENSE-APACHE LICENSE-MIT THIRD_PARTY_NOTICES.md README.md "${stage}/${pkg}/"
+          chmod 0755 "${stage}/${pkg}/trace-vault"
+          COPYFILE_DISABLE=1 tar -C "${stage}" -czf "dist/${pkg}.tar.gz" "${pkg}"
+          bash scripts/clean-install-smoke.sh "dist/${pkg}.tar.gz" fixtures/providers
+
+      - name: Upload release tarball artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download built release tarballs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          tarballs=(trace-vault-"${GITHUB_REF_NAME}"-*.tar.gz)
+          test "${#tarballs[@]}" -eq 2
+          sha256sum "${tarballs[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          {
+            echo "### SHA256SUMS.txt (${GITHUB_REF_NAME})"
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          args=(--repo "${GITHUB_REPOSITORY}" --verify-tag --title "${tag}" --generate-notes)
+          case "${tag}" in
+            *-*) args+=(--prerelease) ;;
+          esac
+          gh release create "${tag}" "${args[@]}" dist/*.tar.gz dist/SHA256SUMS.txt

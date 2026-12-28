@@ -115,9 +115,38 @@ def gen_corpus(dest: Path, tier: str) -> dict:
     return {"tier": tier, "files": len(files), "bytes": sum(f.stat().st_size for f in files)}
 
 
+_GNU_TIME_OK: bool | None = None
+
+
+def _has_gnu_time() -> bool:
+    global _GNU_TIME_OK
+    if _GNU_TIME_OK is not None:
+        return _GNU_TIME_OK
+    ok = False
+    if sys.platform.startswith("linux") and Path("/usr/bin/time").exists():
+        try:
+            p = subprocess.run(
+                ["/usr/bin/time", "-f", "RSS_KIB=%M", "true"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            ok = p.returncode == 0 and re.search(r"RSS_KIB=(\d+)", p.stderr) is not None
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+    _GNU_TIME_OK = ok
+    return ok
+
+
 def run_timed(bin_path: str, args: list, env: dict, allow_codes=(0,)) -> dict:
     use_bsd_time = Path("/usr/bin/time").exists() and sys.platform == "darwin"
-    cmd = ["/usr/bin/time", "-l", bin_path] + args if use_bsd_time else [bin_path] + args
+    use_gnu_time = (not use_bsd_time) and _has_gnu_time()
+    if use_bsd_time:
+        cmd = ["/usr/bin/time", "-l", bin_path] + args
+    elif use_gnu_time:
+        cmd = ["/usr/bin/time", "-f", "RSS_KIB=%M", bin_path] + args
+    else:
+        cmd = [bin_path] + args
     t0 = time.perf_counter_ns()
     p = subprocess.run(cmd, env=env, capture_output=True, text=True)
     wall_ms = (time.perf_counter_ns() - t0) / 1e6
@@ -126,20 +155,32 @@ def run_timed(bin_path: str, args: list, env: dict, allow_codes=(0,)) -> dict:
             f"cmd failed rc={p.returncode}: {' '.join(args)}\n"
             f"stdout={p.stdout[:300]}\nstderr={p.stderr[:500]}"
         )
-    res = {"wall_ms": wall_ms, "rc": p.returncode, "stdout": p.stdout}
+    res: dict = {"wall_ms": wall_ms, "rc": p.returncode, "stdout": p.stdout}
     if use_bsd_time:
         for k, pat in TIME_PATTERNS.items():
             m = re.search(pat, p.stderr)
-            res[k] = int(m.group(1)) if m else 0
+            res[k] = int(m.group(1)) if m else None
+    elif use_gnu_time:
+        m = re.search(r"RSS_KIB=(\d+)", p.stderr)
+        # GNU /usr/bin/time -f '%M' reports KiB; scale to bytes (macOS BSD -l reports bytes).
+        res["rss_bytes"] = int(m.group(1)) * 1024 if m else None
+        res["peak_bytes"] = None
+        res["instr"] = None
+        res["cycles"] = None
+    else:
+        res["rss_bytes"] = None
+        res["peak_bytes"] = None
+        res["instr"] = None
+        res["cycles"] = None
     return res
 
 
 def stats_summary(runs: list) -> dict:
     out = {}
     for k in ("wall_ms", "rss_bytes", "peak_bytes", "instr", "cycles"):
-        vals = sorted(r.get(k, 0) for r in runs)
+        vals = sorted(r[k] for r in runs if r.get(k) is not None)
         if not vals:
-            out[k] = {"median": 0, "iqr": 0, "p95": 0}
+            out[k] = {"median": None, "iqr": None, "p95": None}
             continue
         med = statistics.median(vals)
         q1 = vals[len(vals) // 4]
@@ -284,9 +325,18 @@ def run_single_workload(wname: str, name: str, bin_path: str, corpus: Path, vaul
     if wname == "verify":
         r = run_timed(bin_path, ["--json", "verify"], env, allow_codes=(0, 2))
         j = json.loads(r["stdout"])
-        assert j.get("inline_hash_mismatches", j.get("raw_hash_mismatches", -1)) == 0
-        assert j.get("blob_hash_mismatches", -1) == 0
-        assert j.get("event_hash_mismatches", j.get("event_raw_hash_mismatches", -1)) == 0
+        assert j.get("ok") is True, f"verify ok != True: {j}"
+        assert j.get("inline_hash_mismatches", j.get("raw_hash_mismatches", -1)) == 0, f"inline hash mismatches: {j}"
+        assert j.get("blob_hash_mismatches", -1) == 0, f"blob hash mismatches: {j}"
+        assert j.get("event_hash_mismatches", j.get("event_raw_hash_mismatches", -1)) == 0, f"event hash mismatches: {j}"
+        assert j.get("batch_range_gaps", j.get("jsonl_range_issues", -1)) == 0, f"batch range gaps: {j}"
+        assert j.get("quarantined", j.get("quarantine_count", -1)) == 0, f"quarantined != 0: {j}"
+        if "outbox_failed" in j:
+            assert j["outbox_failed"] == 0, f"outbox_failed != 0: {j}"
+        if "blob_orphans" in j:
+            assert j["blob_orphans"] == 0, f"blob_orphans != 0: {j}"
+        if "failed" in j:
+            assert j["failed"] == 0, f"failed != 0: {j}"
         return r
     if wname == "export":
         ep = work / f"export-{name}-{idx}.json"
@@ -340,9 +390,11 @@ def print_table(results: dict) -> None:
             if not m:
                 continue
             wm = m["wall_ms"]
-            rm = m["rss_bytes"]["median"] / 1048576
-            im = m["instr"]["median"] / 1e6
-            line += f"  [{n}: {wm['median']:7.2f}ms (iqr {wm['iqr']:.2f}, p95 {wm['p95']:.2f}) | {rm:5.2f}M | {im:7.1f}M]"
+            rm_v = m["rss_bytes"]["median"]
+            im_v = m["instr"]["median"]
+            rm_s = f"{rm_v / 1048576:5.2f}M" if rm_v is not None else "  N/A "
+            im_s = f"{im_v / 1e6:7.1f}M" if im_v is not None else "    N/A "
+            line += f"  [{n}: {wm['median']:7.2f}ms (iqr {wm['iqr']:.2f}, p95 {wm['p95']:.2f}) | {rm_s} | {im_s}]"
         if len(names) == 2:
             a = results[names[0]]["workloads"].get(w, {}).get("wall_ms", {}).get("median", 0)
             b = results[names[1]]["workloads"].get(w, {}).get("wall_ms", {}).get("median", 0)

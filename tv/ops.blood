@@ -31,13 +31,15 @@ struct UsageAgg {
     raw_id: str,
 }
 
-fn find_price_rate(db: u64, prov: str, model: str, in_t: i64, out_t: i64, cr_t: i64, cw_t: i64) -> Option<PriceHit> needs { tv.native.TvSys } {
+fn find_price_rate(mut v: tv.store.Vault, prov: str, model: str, in_t: i64, out_t: i64, cr_t: i64, cw_t: i64) -> Option<PriceHit> needs { tv.native.TvSys } {
     if prov.len() == 0 || model.len() == 0 { return .None }
-    let st = try { tv.store.sql_prepare(db, "SELECT id, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok FROM pricing_snapshots WHERE provider=?1 AND model=?2 ORDER BY effective_from DESC LIMIT 1")? } catch { _ => return .None }
+    let sql = "SELECT id, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok FROM pricing_snapshots WHERE provider=?1 AND model=?2 ORDER BY effective_from DESC LIMIT 1"
+    let st = try { tv.store.v_prepare(mut v, sql)? } catch { _ => return .None }
+    let ok = true
     let res: Option<PriceHit> = try {
         tv.store.sql_bind_text(st, 1, prov)?
         tv.store.sql_bind_text(st, 2, model)?
-        if tv.store.sql_step(db, st)? {
+        if tv.store.sql_step(v.db, st)? {
             let pid = tv.store.sql_col_str(st, 0)
             let ri = tv.native.TvSys.sql_col_f64(st, 1)
             let ro = tv.native.TvSys.sql_col_f64(st, 2)
@@ -46,8 +48,8 @@ fn find_price_rate(db: u64, prov: str, model: str, in_t: i64, out_t: i64, cr_t: 
             let est = (in_t.to_f64() * ri + out_t.to_f64() * ro + cr_t.to_f64() * rcr + cw_t.to_f64() * rcw) / 1000000.0
             .Some(PriceHit { id: pid, est })
         } else { .None }
-    } catch { _ => .None }
-    tv.store.sql_fin(st)
+    } catch { _ => { ok = false; .None } }
+    tv.store.v_fin(mut v, sql, st, ok)
     res
 }
 
@@ -209,7 +211,7 @@ struct FileEffParsed {
     effect: str,
 }
 
-pub fn rebuild_derived(v: tv.store.Vault, dry_run: bool, allow_plaintext_fts_flag: bool, as_json: bool) -> tv.domain.CmdResult needs { tv.native.TvSys } {
+pub fn rebuild_derived(mut v: tv.store.Vault, dry_run: bool, allow_plaintext_fts_flag: bool, as_json: bool) -> tv.domain.CmdResult needs { tv.native.TvSys } {
     try {
         let now = tv.domain.now_rfc3339_ms()
         let write_fts = !v.encrypted || v.allow_plaintext_fts || allow_plaintext_fts_flag
@@ -230,10 +232,10 @@ pub fn rebuild_derived(v: tv.store.Vault, dry_run: bool, allow_plaintext_fts_fla
         }
 
         // Single atomic transaction — NEVER commits DELETE before repopulating!
-        tv.store.sql_exec(v.db, "BEGIN IMMEDIATE;")?
+        tv.store.begin_immediate(mut v)?
         try {
             if allow_plaintext_fts_flag && v.encrypted {
-                tv.store.db_meta_set(v.db, "encryption_meta", "allow_plaintext_fts", "1")?
+                tv.store.v_meta_set(mut v, "encryption_meta", "allow_plaintext_fts", "1")?
             }
             tv.store.sql_exec(v.db,
                 "DELETE FROM search_fts;DELETE FROM search_docs;DELETE FROM turns;DELETE FROM branches;DELETE FROM usage_records;DELETE FROM file_effects;DELETE FROM repository_locations;DELETE FROM repositories;DELETE FROM correlations;")?
@@ -243,7 +245,7 @@ pub fn rebuild_derived(v: tv.store.Vault, dry_run: bool, allow_plaintext_fts_fla
             let st_br = tv.store.sql_prepare(v.db, "INSERT OR IGNORE INTO branches(id,session_id,native_branch_id,parent_branch_id,head_event_id,is_active,metadata_json,raw_record_id) VALUES(?1,?2,'main',NULL,NULL,1,'{}',?3)")?
             let st_rp = tv.store.sql_prepare(v.db, "INSERT OR IGNORE INTO repositories(id,canonical_remote,name,root_fingerprint,metadata_json) VALUES(?1,NULL,?2,?3,'{}')")?
             let st_rl = tv.store.sql_prepare(v.db, "INSERT OR IGNORE INTO repository_locations(id,repository_id,installation_id,local_path,portable_path,branch,commit_hash,first_seen,last_seen) VALUES(?1,?2,NULL,?3,?4,NULL,NULL,?5,?5)")?
-            let repo_by_path = std.Map.new<str, str>()
+            let repo_by_path = tv.domain.new_secure_map<str, str>()?
             try {
                 while tv.store.sql_step(v.db, st_s)? {
                     let sid = tv.store.sql_col_str(st_s, 0)
@@ -320,10 +322,11 @@ pub fn rebuild_derived(v: tv.store.Vault, dry_run: bool, allow_plaintext_fts_fla
             let st_us = tv.store.sql_prepare(v.db, "INSERT OR REPLACE INTO usage_records(id,session_id,event_id,provider,model,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,reasoning_tokens,native_cost,estimated_cost,currency,pricing_snapshot_id,raw_record_id,metadata_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'USD',?13,?14,'{}')")?
             let st_co = tv.store.sql_prepare(v.db, "INSERT OR IGNORE INTO correlations(id,from_id,to_id,correlation_type,confidence,evidence_json,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)")?
 
-            let grok_max = std.Map.new<str, UsageAgg>()
+            let grok_idx = tv.domain.new_secure_map<str, u64>()?
+            let grok_rows = Vec.new<UsageAgg>()
             let usage_rows = Vec.new<UsageAgg>()
-            let hash_first_sess = std.Map.new<str, str>()
-            let hash_first_ev = std.Map.new<str, str>()
+            let hash_first = tv.domain.new_secure_map<str, u64>()?
+            let rkeys = repo_by_path.keys_view()
 
             let cur_sess = ""
             let pend_user_id = ""
@@ -402,32 +405,35 @@ pub fn rebuild_derived(v: tv.store.Vault, dry_run: bool, allow_plaintext_fts_fla
                         pend_user_id = ""
                     }
 
-                    // Usage extraction (Grok cumulative dedup by native_session + model!)
+                    // Usage extraction (Grok cumulative dedup by native_session + model — in-place Vec avoids Blood 0.0.25 #8836/#9271!)
                     match extract_usage(pj, ev.provider) {
                         .Some(up) => {
                             let use_key = "${ev.provider}|${if ev.native_sid.len() > 0 { ev.native_sid } else { ev.session_id }}|${up.model}"
                             if ev.provider == "grok" {
-                                match grok_max.get_view(use_key) {
-                                    .Some(prev) => {
-                                        let m_in = if up.in_t > prev.in_t { up.in_t } else { prev.in_t }
-                                        let m_out = if up.out_t > prev.out_t { up.out_t } else { prev.out_t }
-                                        let m_cr = if up.cr_t > prev.cr_t { up.cr_t } else { prev.cr_t }
-                                        let m_cw = if up.cw_t > prev.cw_t { up.cw_t } else { prev.cw_t }
-                                        let m_rs = if up.rs_t > prev.rs_t { up.rs_t } else { prev.rs_t }
-                                        let m_co = if up.cost > prev.cost { up.cost } else { prev.cost }
-                                        grok_max.insert(use_key.clone(), UsageAgg {
+                                match grok_idx.get_view(use_key) {
+                                    .Some(idx) => {
+                                        if up.in_t > grok_rows[idx].in_t { grok_rows[idx].in_t = up.in_t }
+                                        if up.out_t > grok_rows[idx].out_t { grok_rows[idx].out_t = up.out_t }
+                                        if up.cr_t > grok_rows[idx].cr_t { grok_rows[idx].cr_t = up.cr_t }
+                                        if up.cw_t > grok_rows[idx].cw_t { grok_rows[idx].cw_t = up.cw_t }
+                                        if up.rs_t > grok_rows[idx].rs_t { grok_rows[idx].rs_t = up.rs_t }
+                                        if up.cost > grok_rows[idx].cost { grok_rows[idx].cost = up.cost }
+                                        grok_rows[idx].session_id = ev.session_id.clone()
+                                        grok_rows[idx].event_id = ev.id.clone()
+                                        grok_rows[idx].provider = ev.provider.clone()
+                                        grok_rows[idx].model = up.model
+                                        grok_rows[idx].raw_id = ev.raw_id.clone()
+                                    },
+                                    .None => {
+                                        let idx = grok_rows.len()
+                                        grok_idx.insert(use_key.clone(), idx)
+                                        grok_rows.push(UsageAgg {
                                             key: use_key, session_id: ev.session_id.clone(), event_id: ev.id.clone(),
                                             provider: ev.provider.clone(), model: up.model,
-                                            in_t: m_in, out_t: m_out, cr_t: m_cr, cw_t: m_cw, rs_t: m_rs, cost: m_co,
+                                            in_t: up.in_t, out_t: up.out_t, cr_t: up.cr_t, cw_t: up.cw_t, rs_t: up.rs_t, cost: up.cost,
                                             raw_id: ev.raw_id.clone(),
                                         })
                                     },
-                                    .None => grok_max.insert(use_key.clone(), UsageAgg {
-                                        key: use_key, session_id: ev.session_id.clone(), event_id: ev.id.clone(),
-                                        provider: ev.provider.clone(), model: up.model,
-                                        in_t: up.in_t, out_t: up.out_t, cr_t: up.cr_t, cw_t: up.cw_t, rs_t: up.rs_t, cost: up.cost,
-                                        raw_id: ev.raw_id.clone(),
-                                    }),
                                 }
                             } else {
                                 usage_rows.push(UsageAgg {
@@ -445,7 +451,6 @@ pub fn rebuild_derived(v: tv.store.Vault, dry_run: bool, allow_plaintext_fts_fla
                     match detect_file_effect(pj) {
                         .Some(fe) => {
                             let repo_id: Option<str> = .None
-                            let rkeys = repo_by_path.keys_view()
                             let rk: u64 = 0
                             while rk < rkeys.len() {
                                 if tv.domain.path_under_dir(fe.path, rkeys[rk]) {
@@ -472,10 +477,10 @@ pub fn rebuild_derived(v: tv.store.Vault, dry_run: bool, allow_plaintext_fts_fla
 
                     // same_content correlations across distinct sessions (confidence 0.6)
                     if ev.etype == "user_message" || ev.etype == "assistant_message" {
-                        match hash_first_sess.get_view(ev.chash) {
-                            .Some(prev_s) => {
-                                if prev_s != ev.session_id {
-                                    let prev_e = hash_first_ev.get_view(ev.chash).map({ move x => x.clone() }) ?? ""
+                        match hash_first.get_view(ev.chash) {
+                            .Some(prev_idx) => {
+                                if evs[prev_idx].session_id != ev.session_id {
+                                    let prev_e = evs[prev_idx].id
                                     let cid = tv.domain.id_from_parts("corr", [prev_e.clone(), ev.id.clone(), "same_content"])?
                                     tv.store.sql_reset(st_co)?
                                     tv.store.sql_bind_text(st_co, 1, cid)?
@@ -490,34 +495,45 @@ pub fn rebuild_derived(v: tv.store.Vault, dry_run: bool, allow_plaintext_fts_fla
                                 }
                             },
                             .None => {
-                                hash_first_sess.insert(ev.chash.clone(), ev.session_id.clone())
-                                hash_first_ev.insert(ev.chash.clone(), ev.id.clone())
+                                hash_first.insert(ev.chash.clone(), i)
                             },
                         }
                     }
                     i += 1
                 }
 
-                // Flush usage records (incl. deduped Grok cumulative totals + pricing_snapshots lookup)
-                let gkeys = grok_max.keys_view()
+                // Flush usage records (deduped Grok cumulative totals first, then non-Grok + pricing_snapshots lookup)
                 let gi: u64 = 0
-                while gi < gkeys.len() {
-                    match grok_max.get_view(gkeys[gi]) {
-                        .Some(u) => usage_rows.push(UsageAgg {
-                            key: u.key.clone(), session_id: u.session_id.clone(), event_id: u.event_id.clone(),
-                            provider: u.provider.clone(), model: u.model.clone(),
-                            in_t: u.in_t, out_t: u.out_t, cr_t: u.cr_t, cw_t: u.cw_t, rs_t: u.rs_t, cost: u.cost,
-                            raw_id: u.raw_id.clone(),
-                        }),
-                        .None => (),
-                    }
+                while gi < grok_rows.len() {
+                    let u = grok_rows[gi]
+                    let uid = tv.domain.id_from_parts("usage", [u.provider.clone(), u.key.clone()])?
+                    let ph = find_price_rate(mut v, u.provider, u.model, u.in_t, u.out_t, u.cr_t, u.cw_t)
+                    let est = match ph { .Some(p) => p.est, .None => u.cost }
+                    let pid: Option<str> = match ph { .Some(p) => .Some(p.id), .None => .None }
+                    tv.store.sql_reset(st_us)?
+                    tv.store.sql_bind_text(st_us, 1, uid)?
+                    tv.store.sql_bind_text(st_us, 2, u.session_id)?
+                    tv.store.sql_bind_text(st_us, 3, u.event_id)?
+                    tv.store.sql_bind_text(st_us, 4, u.provider)?
+                    tv.store.sql_bind_text_nonempty(st_us, 5, u.model)?
+                    tv.store.sql_bind_i64(st_us, 6, u.in_t)?
+                    tv.store.sql_bind_i64(st_us, 7, u.out_t)?
+                    tv.store.sql_bind_i64(st_us, 8, u.cr_t)?
+                    tv.store.sql_bind_i64(st_us, 9, u.cw_t)?
+                    tv.store.sql_bind_i64(st_us, 10, u.rs_t)?
+                    tv.store.sql_bind_f64(st_us, 11, u.cost)?
+                    tv.store.sql_bind_f64(st_us, 12, est)?
+                    tv.store.sql_bind_text_opt(st_us, 13, pid)?
+                    tv.store.sql_bind_text(st_us, 14, u.raw_id)?
+                    tv.store.sql_step_done(v.db, st_us)?
+                    n_usage += 1
                     gi += 1
                 }
                 let ui: u64 = 0
                 while ui < usage_rows.len() {
                     let u = usage_rows[ui]
                     let uid = tv.domain.id_from_parts("usage", [u.provider.clone(), u.key.clone()])?
-                    let ph = find_price_rate(v.db, u.provider, u.model, u.in_t, u.out_t, u.cr_t, u.cw_t)
+                    let ph = find_price_rate(mut v, u.provider, u.model, u.in_t, u.out_t, u.cr_t, u.cw_t)
                     let est = match ph { .Some(p) => p.est, .None => u.cost }
                     let pid: Option<str> = match ph { .Some(p) => .Some(p.id), .None => .None }
                     tv.store.sql_reset(st_us)?
@@ -579,9 +595,11 @@ pub fn rebuild_derived(v: tv.store.Vault, dry_run: bool, allow_plaintext_fts_fla
             } catch { e => { tv.store.sql_fin(sd); fail e } }
             tv.store.sql_fin(sd)
 
-            tv.store.sql_exec(v.db, "COMMIT;")?
+            tv.store.commit_or_fail(mut v)?
         } catch { e => {
-            let _ = try { tv.store.sql_exec(v.db, "ROLLBACK;")? } catch { _ => () }
+            if !v.poisoned && !tv.store.rollback_checked(mut v) {
+                fail tv.domain.TvError.Db("${tv.domain.error_message(e)} (ROLLBACK failed; vault poisoned)")
+            }
             fail e
         } }
 
@@ -741,16 +759,20 @@ fn verify_open_vault(v: tv.store.Vault, fast: bool, strict: bool, as_json: bool)
     let blob_row_orphans = tv.store.sql_scalar_i64(v.db,
         "SELECT COUNT(*) FROM blobs b WHERE NOT EXISTS (SELECT 1 FROM raw_records r WHERE r.content_hash_hex=b.hash_hex AND r.payload_kind='blob_ref') AND NOT EXISTS (SELECT 1 FROM events e WHERE e.content_hash_hex=b.hash_hex AND e.payload_json LIKE '{\"alg\":\"aes-256-gcm-v2\",\"blob_ref\":%')")?
 
-    // 5. FTS5 vs search_docs drift + integrity-check (skip when full-encrypted without plaintext FTS!)
+    // 5. FTS5 vs search_docs drift + read-only FTS5 shadow-table checks (skip when full-encrypted without plaintext FTS!)
+    // Note: SQLite rejects `INSERT INTO search_fts(search_fts) VALUES('integrity-check')` on mode=ro/query_only=ON connections,
+    // so verify stays strictly read-only using PRAGMA quick_check/integrity_check plus shadow-table counts & 6-column comparison.
     let fts_drift: i64 = 0
     if !v.encrypted || v.allow_plaintext_fts {
         let dc = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM search_docs;")?
         let fc = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM search_fts;")?
-        if dc != fc {
+        let fds = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM search_fts_docsize;")?
+        let fcn = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM search_fts_content;")?
+        if dc != fc || dc != fds || dc != fcn {
             fts_drift += 1
         } else {
-            let sd = tv.store.sql_prepare(v.db, "SELECT doc_id, body_redacted FROM search_docs ORDER BY doc_id")?
-            let sf = tv.store.sql_prepare(v.db, "SELECT doc_id, body FROM search_fts ORDER BY doc_id")?
+            let sd = tv.store.sql_prepare(v.db, "SELECT doc_id, COALESCE(session_id,''), COALESCE(event_id,''), kind, COALESCE(title,''), body_redacted FROM search_docs ORDER BY doc_id")?
+            let sf = tv.store.sql_prepare(v.db, "SELECT doc_id, COALESCE(session_id,''), COALESCE(event_id,''), kind, COALESCE(title,''), body FROM search_fts ORDER BY doc_id")?
             try {
                 loop {
                     let hd = tv.store.sql_step(v.db, sd)?
@@ -758,7 +780,11 @@ fn verify_open_vault(v: tv.store.Vault, fast: bool, strict: bool, as_json: bool)
                     if hd != hf { fts_drift += 1; break }
                     if !hd { break }
                     if tv.store.sql_col_str(sd, 0) != tv.store.sql_col_str(sf, 0) ||
-                       tv.store.sql_col_str(sd, 1) != tv.store.sql_col_str(sf, 1) {
+                       tv.store.sql_col_str(sd, 1) != tv.store.sql_col_str(sf, 1) ||
+                       tv.store.sql_col_str(sd, 2) != tv.store.sql_col_str(sf, 2) ||
+                       tv.store.sql_col_str(sd, 3) != tv.store.sql_col_str(sf, 3) ||
+                       tv.store.sql_col_str(sd, 4) != tv.store.sql_col_str(sf, 4) ||
+                       tv.store.sql_col_str(sd, 5) != tv.store.sql_col_str(sf, 5) {
                         fts_drift += 1
                         break
                     }
@@ -790,9 +816,9 @@ fn verify_open_vault(v: tv.store.Vault, fast: bool, strict: bool, as_json: bool)
     // Handoff cycle detection (DFS with 3-color states: 0=unseen, 1=visiting, 2=done)
     let handoff_cycles = detect_handoff_cycles(v.db)?
 
-    // 8. Cursor vs last ingest batch + per-generation JSONL byte-range continuity check
+    // 8. Cursor vs last ingest batch (both directions) + per-generation JSONL byte-range continuity check
     let cursor_mismatch = tv.store.sql_scalar_i64(v.db,
-        "SELECT COUNT(*) FROM source_cursors c WHERE EXISTS (SELECT 1 FROM ingest_batches b WHERE b.source_id=c.source_id) AND c.position != (SELECT b.cursor_after FROM ingest_batches b WHERE b.source_id=c.source_id ORDER BY b.rowid DESC LIMIT 1)")?
+        "SELECT (SELECT COUNT(*) FROM source_cursors c WHERE EXISTS (SELECT 1 FROM ingest_batches b WHERE b.source_id=c.source_id) AND c.position != (SELECT b.cursor_after FROM ingest_batches b WHERE b.source_id=c.source_id ORDER BY b.rowid DESC LIMIT 1)) + (SELECT COUNT(DISTINCT b.source_id) FROM ingest_batches b WHERE NOT EXISTS (SELECT 1 FROM source_cursors c WHERE c.source_id=b.source_id))")?
     let batch_range_gaps = detect_jsonl_batch_range_gaps(v.db)?
 
     let hard_fail = !sqlite_ok || fk_errs > 0 || failed > 0 || inline_bad > 0 || event_bad > 0 ||
@@ -865,55 +891,53 @@ fn detect_jsonl_batch_range_gaps(db: u64) -> i64 needs { tv.native.TvSys } fails
 }
 
 fn detect_handoff_cycles(db: u64) -> i64 needs { tv.native.TvSys } fails { tv.domain.TvError } {
-    let adj = std.Map.new<str, Vec<str>>()
+    let adj_idx = tv.domain.new_secure_map<str, u64>()?
+    let adj_lists = Vec.new<Vec<str>>()
     let st = tv.store.sql_prepare(db, "SELECT from_id, to_id FROM edges WHERE edge_type='handoff'")?
     try {
         while tv.store.sql_step(db, st)? {
             let f = tv.store.sql_col_str(st, 0)
             let t = tv.store.sql_col_str(st, 1)
             if f == t { tv.store.sql_fin(st); return 1 }
-            match adj.get_view(f) {
-                .Some(lst) => {
-                    let nl = Vec.with_capacity<str>(lst.len() + 1)
-                    let li: u64 = 0
-                    while li < lst.len() { nl.push(lst[li].clone()); li += 1 }
-                    nl.push(t)
-                    adj.insert(f, nl)
-                },
+            match adj_idx.get_view(f) {
+                .Some(idx) => { adj_lists[idx].push(t) },
                 .None => {
+                    let idx = adj_lists.len()
                     let nl = Vec.new<str>()
                     nl.push(t)
-                    adj.insert(f, nl)
+                    adj_lists.push(nl)
+                    adj_idx.insert(f, idx)
                 },
             }
         }
     } catch { e => { tv.store.sql_fin(st); fail e } }
     tv.store.sql_fin(st)
 
-    let state = std.Map.new<str, i32>() // 1=visiting, 2=done
-    let keys = adj.keys_view()
+    let state = tv.domain.new_secure_map<str, i32>()? // 1=visiting, 2=done
+    let keys = adj_idx.keys_view()
     let i: u64 = 0
     while i < keys.len() {
         let start = keys[i]
         let s0 = state.get_view(start).map({ move x => x }) ?? 0
         if s0 == 0 {
-            if dfs_cycle(start, adj, mut state) { return 1 }
+            if dfs_cycle(start, adj_idx, adj_lists.view_of(), mut state) { return 1 }
         }
         i += 1
     }
     0
 }
 
-fn dfs_cycle(node: str, adj: std.Map<str, Vec<str>>, mut state: std.Map<str, i32>) -> bool {
+fn dfs_cycle(node: str, adj_idx: std.SecureMap<str, u64>, adj_lists: [Vec<str>], mut state: std.SecureMap<str, i32>) -> bool {
     state.insert(node.clone(), 1)
-    match adj.get_view(node) {
-        .Some(nexts) => {
+    match adj_idx.get_view(node) {
+        .Some(idx) => {
+            let nexts = adj_lists[idx]
             let j: u64 = 0
             while j < nexts.len() {
                 let nx = nexts[j]
                 let st = state.get_view(nx).map({ move x => x }) ?? 0
                 if st == 1 { return true }
-                if st == 0 && dfs_cycle(nx.clone(), adj, mut state) { return true }
+                if st == 0 && dfs_cycle(nx.clone(), adj_idx, adj_lists, mut state) { return true }
                 j += 1
             }
         },
@@ -1043,7 +1067,7 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
                     },
                     .None => "{}",
                 }
-                tv.store.sql_exec(v.db, "BEGIN IMMEDIATE;")?
+                tv.store.begin_immediate(mut v)?
                 try {
                     // 1. Insert primary tombstone FIRST (checked!)
                     let tid = tv.domain.id_from_parts("tomb", [kind.clone(), target.clone()])?
@@ -1065,15 +1089,16 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
                         let rid = rlist[ri]
                         if !(is_raw && rid == target) {
                             let ctid = tv.domain.id_from_parts("tomb", ["raw_record", rid.clone()])?
-                            let cts = tv.store.sql_prepare(v.db, "INSERT OR IGNORE INTO tombstones(id,entity_kind,entity_id,reason,deleted_at,provenance_json) VALUES(?1,'raw_record',?2,'handoff_cascade',?3,?4)")?
+                            let cts_sql = "INSERT OR IGNORE INTO tombstones(id,entity_kind,entity_id,reason,deleted_at,provenance_json) VALUES(?1,'raw_record',?2,'handoff_cascade',?3,?4)"
+                            let cts = tv.store.v_prepare(mut v, cts_sql)?
                             try {
                                 tv.store.sql_bind_text(cts, 1, ctid)?
                                 tv.store.sql_bind_text(cts, 2, rid)?
                                 tv.store.sql_bind_text(cts, 3, now)?
                                 tv.store.sql_bind_text(cts, 4, prov)?
                                 tv.store.sql_step_done(v.db, cts)?
-                            } catch { e => { tv.store.sql_fin(cts); fail e } }
-                            tv.store.sql_fin(cts)
+                            } catch { e => { tv.store.v_fin(mut v, cts_sql, cts, false); fail e } }
+                            tv.store.v_fin(mut v, cts_sql, cts, true)
                         }
                         ri += 1
                     }
@@ -1082,38 +1107,38 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
                     // Defer tool_executions until after surviving dual-provenance events are repointed.
                     ri = 0
                     while ri < rlist.len() {
-                        exec_del_p1(v.db, "DELETE FROM occurrences WHERE raw_record_id=?1", rlist[ri])?
-                        exec_del_p1(v.db, "DELETE FROM quarantine WHERE raw_record_id=?1", rlist[ri])?
-                        exec_del_p1(v.db, "DELETE FROM edges WHERE raw_record_id=?1", rlist[ri])?
-                        exec_del_p1(v.db, "DELETE FROM usage_records WHERE raw_record_id=?1", rlist[ri])?
-                        exec_del_p1(v.db, "DELETE FROM file_effects WHERE raw_record_id=?1", rlist[ri])?
+                        tv.store.v_exec_del_p1(mut v, "DELETE FROM occurrences WHERE raw_record_id=?1", rlist[ri])?
+                        tv.store.v_exec_del_p1(mut v, "DELETE FROM quarantine WHERE raw_record_id=?1", rlist[ri])?
+                        tv.store.v_exec_del_p1(mut v, "DELETE FROM edges WHERE raw_record_id=?1", rlist[ri])?
+                        tv.store.v_exec_del_p1(mut v, "DELETE FROM usage_records WHERE raw_record_id=?1", rlist[ri])?
+                        tv.store.v_exec_del_p1(mut v, "DELETE FROM file_effects WHERE raw_record_id=?1", rlist[ri])?
                         ri += 1
                     }
 
                     // 3. Delete events ONLY when no surviving occurrence still references them (dual-provenance safety!)
                     let dead_evs = Vec.new<str>()
+                    let dead_ev_sql = "SELECT id FROM events WHERE raw_record_id=?1 AND NOT EXISTS (SELECT 1 FROM occurrences o WHERE o.canonical_event_id=events.id)"
                     ri = 0
                     while ri < rlist.len() {
-                        let es = tv.store.sql_prepare(v.db,
-                            "SELECT id FROM events WHERE raw_record_id=?1 AND NOT EXISTS (SELECT 1 FROM occurrences o WHERE o.canonical_event_id=events.id)")?
+                        let es = tv.store.v_prepare(mut v, dead_ev_sql)?
                         try {
                             tv.store.sql_bind_text(es, 1, rlist[ri])?
                             while tv.store.sql_step(v.db, es)? { dead_evs.push(tv.store.sql_col_str(es, 0)) }
-                        } catch { e => { tv.store.sql_fin(es); fail e } }
-                        tv.store.sql_fin(es)
+                        } catch { e => { tv.store.v_fin(mut v, dead_ev_sql, es, false); fail e } }
+                        tv.store.v_fin(mut v, dead_ev_sql, es, true)
                         ri += 1
                     }
                     let ei: u64 = 0
                     while ei < dead_evs.len() {
                         let eid = dead_evs[ei]
-                        exec_del_p1(v.db, "DELETE FROM search_fts WHERE event_id=?1", eid)?
-                        exec_del_p1(v.db, "DELETE FROM search_docs WHERE event_id=?1", eid)?
-                        exec_del_p1(v.db, "DELETE FROM correlations WHERE from_id=?1 OR to_id=?1", eid)?
-                        exec_del_p1(v.db, "DELETE FROM tool_executions WHERE call_event_id=?1 OR result_event_id=?1", eid)?
-                        exec_del_p1(v.db, "DELETE FROM usage_records WHERE event_id=?1", eid)?
-                        exec_del_p1(v.db, "DELETE FROM file_effects WHERE event_id=?1", eid)?
-                        exec_del_p1(v.db, "DELETE FROM turns WHERE user_event_id=?1 OR assistant_event_id=?1", eid)?
-                        exec_del_p1(v.db, "DELETE FROM events WHERE id=?1", eid)?
+                        tv.store.v_exec_del_p1(mut v, "DELETE FROM search_fts WHERE event_id=?1", eid)?
+                        tv.store.v_exec_del_p1(mut v, "DELETE FROM search_docs WHERE event_id=?1", eid)?
+                        tv.store.v_exec_del_p1(mut v, "DELETE FROM correlations WHERE from_id=?1 OR to_id=?1", eid)?
+                        tv.store.v_exec_del_p1(mut v, "DELETE FROM tool_executions WHERE call_event_id=?1 OR result_event_id=?1", eid)?
+                        tv.store.v_exec_del_p1(mut v, "DELETE FROM usage_records WHERE event_id=?1", eid)?
+                        tv.store.v_exec_del_p1(mut v, "DELETE FROM file_effects WHERE event_id=?1", eid)?
+                        tv.store.v_exec_del_p1(mut v, "DELETE FROM turns WHERE user_event_id=?1 OR assistant_event_id=?1", eid)?
+                        tv.store.v_exec_del_p1(mut v, "DELETE FROM events WHERE id=?1", eid)?
                         ei += 1
                     }
 
@@ -1131,7 +1156,7 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
                         let rei: u64 = 0
                         while rei < rep_evs.len() {
                             let evid = rep_evs[rei]
-                            let surv_occ = tv.store.sql_scalar_str_p1(v.db, "SELECT raw_record_id FROM occurrences WHERE canonical_event_id=?1 LIMIT 1", evid)?
+                            let surv_occ = tv.store.v_scalar_str_p1(mut v, "SELECT raw_record_id FROM occurrences WHERE canonical_event_id=?1 LIMIT 1", evid)?
                             match surv_occ {
                                 .Some(new_rid) => {
                                     let ue = tv.store.sql_prepare(v.db, "UPDATE events SET raw_record_id=?1 WHERE id=?2")?
@@ -1162,12 +1187,12 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
                         while ti < rep_tes.len() {
                             let tr = rep_tes[ti]
                             let new_trid: Option<str> = if tr.b.len() > 0 {
-                                tv.store.sql_scalar_str_p1(v.db, "SELECT raw_record_id FROM events WHERE id=?1 LIMIT 1", tr.b)?
+                                tv.store.v_scalar_str_p1(mut v, "SELECT raw_record_id FROM events WHERE id=?1 LIMIT 1", tr.b)?
                             } else { .None }
                             let new_trid2: Option<str> = match new_trid {
                                 .Some(nr) => .Some(nr),
                                 .None => if tr.c.len() > 0 {
-                                    tv.store.sql_scalar_str_p1(v.db, "SELECT raw_record_id FROM events WHERE id=?1 LIMIT 1", tr.c)?
+                                    tv.store.v_scalar_str_p1(mut v, "SELECT raw_record_id FROM events WHERE id=?1 LIMIT 1", tr.c)?
                                 } else { .None },
                             }
                             match new_trid2 {
@@ -1176,10 +1201,10 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
                                     try { tv.store.sql_bind_text(ut, 1, nr)?; tv.store.sql_bind_text(ut, 2, tr.a)?; tv.store.sql_step_done(v.db, ut)? } catch { e => { tv.store.sql_fin(ut); fail e } }
                                     tv.store.sql_fin(ut)
                                 } else {
-                                    exec_del_p1(v.db, "DELETE FROM tool_executions WHERE id=?1", tr.a)?
+                                    tv.store.v_exec_del_p1(mut v, "DELETE FROM tool_executions WHERE id=?1", tr.a)?
                                 },
                                 .None => {
-                                    exec_del_p1(v.db, "DELETE FROM tool_executions WHERE id=?1", tr.a)?
+                                    tv.store.v_exec_del_p1(mut v, "DELETE FROM tool_executions WHERE id=?1", tr.a)?
                                 },
                             }
                             ti += 1
@@ -1207,10 +1232,10 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
                     let sli: u64 = 0
                     while sli < slist.len() {
                         let sid = slist[sli]
-                        let surv = tv.store.sql_scalar_str_p1(v.db, "SELECT raw_record_id FROM events WHERE session_id=?1 LIMIT 1", sid)?
+                        let surv = tv.store.v_scalar_str_p1(mut v, "SELECT raw_record_id FROM events WHERE session_id=?1 LIMIT 1", sid)?
                         match surv {
                             .Some(new_rid) => {
-                                let cur_srid = tv.store.sql_scalar_str_p1(v.db, "SELECT raw_record_id FROM sessions WHERE id=?1", sid)? ?? ""
+                                let cur_srid = tv.store.v_scalar_str_p1(mut v, "SELECT raw_record_id FROM sessions WHERE id=?1", sid)? ?? ""
                                 if del_raws.contains(cur_srid) {
                                     let us = tv.store.sql_prepare(v.db, "UPDATE sessions SET raw_record_id=?1 WHERE id=?2")?
                                     try { tv.store.sql_bind_text(us, 1, new_rid)?; tv.store.sql_bind_text(us, 2, sid)?; tv.store.sql_step_done(v.db, us)? } catch { e => { tv.store.sql_fin(us); fail e } }
@@ -1219,15 +1244,15 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
                             },
                             .None => {
                                 // No surviving events — delete session & all session-scoped rows (incl. search_docs with event_id IS NULL!)
-                                exec_del_p1(v.db, "DELETE FROM search_fts WHERE session_id=?1", sid)?
-                                exec_del_p1(v.db, "DELETE FROM search_docs WHERE session_id=?1", sid)?
-                                exec_del_p1(v.db, "DELETE FROM turns WHERE session_id=?1", sid)?
-                                exec_del_p1(v.db, "DELETE FROM branches WHERE session_id=?1", sid)?
-                                exec_del_p1(v.db, "DELETE FROM tool_executions WHERE session_id=?1", sid)?
-                                exec_del_p1(v.db, "DELETE FROM usage_records WHERE session_id=?1", sid)?
-                                exec_del_p1(v.db, "DELETE FROM file_effects WHERE session_id=?1", sid)?
-                                exec_del_p1(v.db, "DELETE FROM edges WHERE from_id=?1 OR to_id=?1", sid)?
-                                exec_del_p1(v.db, "DELETE FROM sessions WHERE id=?1", sid)?
+                                tv.store.v_exec_del_p1(mut v, "DELETE FROM search_fts WHERE session_id=?1", sid)?
+                                tv.store.v_exec_del_p1(mut v, "DELETE FROM search_docs WHERE session_id=?1", sid)?
+                                tv.store.v_exec_del_p1(mut v, "DELETE FROM turns WHERE session_id=?1", sid)?
+                                tv.store.v_exec_del_p1(mut v, "DELETE FROM branches WHERE session_id=?1", sid)?
+                                tv.store.v_exec_del_p1(mut v, "DELETE FROM tool_executions WHERE session_id=?1", sid)?
+                                tv.store.v_exec_del_p1(mut v, "DELETE FROM usage_records WHERE session_id=?1", sid)?
+                                tv.store.v_exec_del_p1(mut v, "DELETE FROM file_effects WHERE session_id=?1", sid)?
+                                tv.store.v_exec_del_p1(mut v, "DELETE FROM edges WHERE from_id=?1 OR to_id=?1", sid)?
+                                tv.store.v_exec_del_p1(mut v, "DELETE FROM sessions WHERE id=?1", sid)?
                             },
                         }
                         sli += 1
@@ -1236,7 +1261,7 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
                     // 5. Delete raw_records
                     ri = 0
                     while ri < rlist.len() {
-                        exec_del_p1(v.db, "DELETE FROM raw_records WHERE id=?1", rlist[ri])?
+                        tv.store.v_exec_del_p1(mut v, "DELETE FROM raw_records WHERE id=?1", rlist[ri])?
                         ri += 1
                     }
 
@@ -1251,26 +1276,34 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
                     } catch { e => { tv.store.sql_fin(bs); fail e } }
                     tv.store.sql_fin(bs)
                     let bi: u64 = 0
+                    let os_sql = "INSERT OR IGNORE INTO blob_delete_outbox(hash_hex,path,state,enqueued_at) VALUES(?1,?2,'pending',?3)"
                     while bi < del_blobs.len() {
                         let bp = del_blobs[bi]
-                        let os = tv.store.sql_prepare(v.db, "INSERT OR IGNORE INTO blob_delete_outbox(hash_hex,path,state,enqueued_at) VALUES(?1,?2,'pending',?3)")?
-                        try { tv.store.sql_bind_text(os, 1, bp.a)?; tv.store.sql_bind_text(os, 2, bp.b)?; tv.store.sql_bind_text(os, 3, now)?; tv.store.sql_step_done(v.db, os)? } catch { e => { tv.store.sql_fin(os); fail e } }
-                        tv.store.sql_fin(os)
-                        exec_del_p1(v.db, "DELETE FROM blobs WHERE hash_hex=?1", bp.a)?
+                        let os = tv.store.v_prepare(mut v, os_sql)?
+                        try { tv.store.sql_bind_text(os, 1, bp.a)?; tv.store.sql_bind_text(os, 2, bp.b)?; tv.store.sql_bind_text(os, 3, now)?; tv.store.sql_step_done(v.db, os)? } catch { e => { tv.store.v_fin(mut v, os_sql, os, false); fail e } }
+                        tv.store.v_fin(mut v, os_sql, os, true)
+                        tv.store.v_exec_del_p1(mut v, "DELETE FROM blobs WHERE hash_hex=?1", bp.a)?
                         bi += 1
                     }
 
-                    tv.store.db_audit(v.db, "delete_by_provenance", "{\"cascaded\":${cascaded_raw},\"kind\":${tv.domain.json_quote(kind)},\"raw_records\":${affected_raw}}")?
-                    tv.store.sql_exec(v.db, "COMMIT;")?
+                    tv.store.v_audit(mut v, "delete_by_provenance", "{\"cascaded\":${cascaded_raw},\"kind\":${tv.domain.json_quote(kind)},\"raw_records\":${affected_raw}}")?
+                    tv.store.commit_or_fail(mut v)?
                 } catch { e => {
-                    let _ = try { tv.store.sql_exec(v.db, "ROLLBACK;")? } catch { _ => () }
+                    if !v.poisoned && !tv.store.rollback_checked(mut v) {
+                        fail tv.domain.TvError.Db("${tv.domain.error_message(e)} (ROLLBACK failed; vault poisoned)")
+                    }
                     fail e
                 } }
-                // Drain unlinks + scrub FTS5 shadow tables + VACUUM + truncate WAL!
-                tv.store.drain_blob_outbox(v)?
-                let _ = try { tv.store.sql_exec(v.db, "INSERT INTO search_fts(search_fts) VALUES('optimize');")? } catch { _ => () }
-                let _ = try { tv.store.sql_exec(v.db, "VACUUM;")? } catch { _ => () }
-                let _ = tv.native.TvSys.sql_wal_checkpoint_truncate(v.db)
+                // Drain unlinks + scrub FTS5 shadow tables + VACUUM + truncate WAL (never swallow errors!)
+                tv.store.drain_blob_outbox(mut v)?
+                tv.store.stmt_cache_close_all(mut v.stmts)
+                if !v.encrypted || v.allow_plaintext_fts {
+                    tv.store.sql_exec(v.db, "INSERT INTO search_fts(search_fts) VALUES('optimize');")?
+                }
+                tv.store.sql_exec(v.db, "VACUUM;")?
+                if tv.native.TvSys.sql_wal_checkpoint_truncate(v.db) != 0 {
+                    fail tv.domain.TvError.Db("WAL checkpoint truncate failed after delete")
+                }
             }
         } catch { e => { tv.store.vault_close(mut v); fail e } }
         tv.store.vault_close(mut v)
@@ -1283,13 +1316,79 @@ pub fn cmd_delete(vault_dir: str, raw_id: Option<str>, source_id: Option<str>, e
 }
 
 struct StrPair { a: str, b: str }
-struct StrTriple { a: str, b: str, c: str }
 
-fn exec_del_p1(db: u64, sql: str, p1: str) needs { tv.native.TvSys } fails { tv.domain.TvError } {
-    let st = tv.store.sql_prepare(db, sql)?
-    try { tv.store.sql_bind_text(st, 1, p1)?; tv.store.sql_step_done(db, st)? } catch { e => { tv.store.sql_fin(st); fail e } }
-    tv.store.sql_fin(st)
+fn pack_elided_json(dropped_tools: i64, start_idx: u64) -> str {
+    let el = std.bytes.Bytes.new()
+    el.push_byte(91)
+    let ef = true
+    if dropped_tools > 0 {
+        el.push_str("{\"dropped\":${dropped_tools},\"kind\":\"tool_output\",\"reason\":\"include_tool_output=false\"}")
+        ef = false
+    }
+    if start_idx > 0 {
+        if !ef { el.push_byte(44) }
+        el.push_str("{\"dropped\":${start_idx},\"kind\":\"turns\",\"range\":[0,${start_idx - 1}],\"reason\":\"budget\"}")
+    }
+    el.push_byte(93)
+    try { el.to_str()? } catch { _ => "[]" }
 }
+
+fn pack_fits(
+    start_idx: u64,
+    n_turns: u64,
+    prefix_tok: [u64],
+    prefix_len: [u64],
+    dropped_tools: i64,
+    logical_session: Option<str>,
+    segs_json: str,
+    now: str,
+    applied: bool,
+    policy: str,
+    ws_json: Option<str>,
+    bud_tok: u64,
+    max_b: u64,
+) -> bool {
+    let tok_bytes = prefix_tok[n_turns] - prefix_tok[start_idx]
+    let tok_est = tok_bytes / 4
+    if tok_est > bud_tok { return false }
+    let turns_len: u64 = if start_idx >= n_turns {
+        2u64
+    } else {
+        2u64 + (prefix_len[n_turns] - prefix_len[start_idx]) + (n_turns - start_idx - 1)
+    }
+    let el_json = pack_elided_json(dropped_tools, start_idx)
+    let dummy_integ = "{\"algo\":\"sha256\",\"hex\":\"0000000000000000000000000000000000000000000000000000000000000000\"}"
+    let dummy_pid = "cp_00000000000000000000000000000000"
+    let base_len = build_pack_body(el_json, tok_est, .Some(now.clone()), .Some(dummy_integ), logical_session, segs_json, .Some(dummy_pid), applied, policy, "", ws_json).len()
+    (base_len + turns_len + 1) <= max_b
+}
+
+fn pack_byte_len(
+    start_idx: u64,
+    n_turns: u64,
+    prefix_tok: [u64],
+    prefix_len: [u64],
+    dropped_tools: i64,
+    logical_session: Option<str>,
+    segs_json: str,
+    now: str,
+    applied: bool,
+    policy: str,
+    ws_json: Option<str>,
+) -> u64 {
+    let tok_est = (prefix_tok[n_turns] - prefix_tok[start_idx]) / 4
+    let turns_len: u64 = if start_idx >= n_turns {
+        2u64
+    } else {
+        2u64 + (prefix_len[n_turns] - prefix_len[start_idx]) + (n_turns - start_idx - 1)
+    }
+    let el_json = pack_elided_json(dropped_tools, start_idx)
+    let dummy_integ = "{\"algo\":\"sha256\",\"hex\":\"0000000000000000000000000000000000000000000000000000000000000000\"}"
+    let dummy_pid = "cp_00000000000000000000000000000000"
+    let base_len = build_pack_body(el_json, tok_est, .Some(now.clone()), .Some(dummy_integ), logical_session, segs_json, .Some(dummy_pid), applied, policy, "", ws_json).len()
+    base_len + turns_len + 1
+}
+struct StrTriple { a: str, b: str, c: str }
 
 // ---- Manifest-verified bundle backup & restore (DB + relative blobs/ — fixes TV-03 & TV-22!) ----
 
@@ -2063,72 +2162,89 @@ pub fn cmd_context_pack(
                 .Some("{\"files\":${fs},\"open_todos\":[],\"repositories\":[],\"tools\":${ts}}")
             } else { .None }
 
-            // Enforce BOTH token budget AND exact serialized max_pack_bytes!
-            let start_idx: u64 = 0
+            // Enforce BOTH token budget AND exact serialized max_pack_bytes in O(N + log N) (2 SHA-256 hashes total)!
+            let n_turns = turns.len()
+            let turn_jsons = Vec.with_capacity<str>(n_turns)
+            let prefix_tok = Vec.with_capacity<u64>(n_turns + 1)
+            let prefix_len = Vec.with_capacity<u64>(n_turns + 1)
+            prefix_tok.push(0u64)
+            prefix_len.push(0u64)
+            let tj: u64 = 0
+            while tj < n_turns {
+                let tr = turns[tj]
+                let item = "{\"at\":${if tr.at.len() > 0 { tv.domain.json_quote(tr.at) } else { "null" }},\"role\":${tv.domain.json_quote(tr.role)},\"source_event_id\":${if tr.eid.len() > 0 { tv.domain.json_quote(tr.eid) } else { "null" }},\"text\":${tv.domain.json_quote(tr.text)},\"trust\":${tv.domain.json_quote(tr.trust)}}"
+                prefix_tok.push(prefix_tok[tj] + tr.text.len())
+                prefix_len.push(prefix_len[tj] + item.len())
+                turn_jsons.push(item)
+                tj += 1
+            }
+
             let now = tv.domain.now_rfc3339_ms()
-            let rendered = ""
-            loop {
-                let tb = std.bytes.Bytes.new()
-                tb.push_byte(91)
-                let tok_bytes: u64 = 0
-                let j = start_idx
-                while j < turns.len() {
-                    if j > start_idx { tb.push_byte(44) }
-                    let tr = turns[j]
-                    tok_bytes += tr.text.len()
-                    tb.push_str("{\"at\":${if tr.at.len() > 0 { tv.domain.json_quote(tr.at) } else { "null" }},\"role\":${tv.domain.json_quote(tr.role)},\"source_event_id\":${if tr.eid.len() > 0 { tv.domain.json_quote(tr.eid) } else { "null" }},\"text\":${tv.domain.json_quote(tr.text)},\"trust\":${tv.domain.json_quote(tr.trust)}}")
-                    j += 1
-                }
-                tb.push_byte(93)
-                let turns_json = try { tb.to_str()? } catch { _ => "[]" }
-
-                let el = std.bytes.Bytes.new()
-                el.push_byte(91)
-                let ef = true
-                if dropped_tools > 0 {
-                    el.push_str("{\"dropped\":${dropped_tools},\"kind\":\"tool_output\",\"reason\":\"include_tool_output=false\"}")
-                    ef = false
-                }
-                if start_idx > 0 {
-                    if !ef { el.push_byte(44) }
-                    el.push_str("{\"dropped\":${start_idx},\"kind\":\"turns\",\"range\":[0,${start_idx - 1}],\"reason\":\"budget\"}")
-                }
-                el.push_byte(93)
-                let el_json = try { el.to_str()? } catch { _ => "[]" }
-
-                let tok_est = tok_bytes / 4
-                let id_body = build_pack_body(el_json, tok_est, .None, .None, logical_session, segs_json, .None, !no_red, policy, turns_json, ws_json)
-                let id_hex = tv.domain.sha256_hex(id_body)?
-                let pack_id = "cp_${id_hex[0..32]}"
-                let full_body = build_pack_body(el_json, tok_est, .Some(now.clone()), .None, logical_session, segs_json, .Some(pack_id.clone()), !no_red, policy, turns_json, ws_json)
-                let integ_hex = tv.domain.sha256_hex(full_body)?
-                let integ_json = "{\"algo\":\"sha256\",\"hex\":${tv.domain.json_quote(integ_hex)}}"
-                let json_out = "${build_pack_body(el_json, tok_est, .Some(now.clone()), .Some(integ_json), logical_session, segs_json, .Some(pack_id.clone()), !no_red, policy, turns_json, ws_json)}\n"
-
-                let over_tok = tok_est > bud_tok
-                let over_bytes = json_out.len() > max_b
-                if (over_tok || over_bytes) && start_idx < turns.len() {
-                    start_idx += 1
-                    continue
-                }
-                if over_bytes && ws_json.is_some() {
-                    ws_json = .None
-                    continue
-                }
-                if format != "json" {
-                    let mb = std.bytes.Bytes.new()
-                    let lpart = match logical_session { .Some(ls) => if ls.len() > 0 { " logical=${ls}" } else { "" }, .None => "" }
-                    mb.push_str("[trace-vault:handoff v1 pack=${pack_id} origin=${resolved[0]}${lpart}]\n\n")
-                    let k = start_idx
-                    while k < turns.len() {
-                        mb.push_str("${turns[k].role}: ${turns[k].text}\n")
-                        k += 1
+            // Binary search smallest start_idx in 0..=n_turns that fits token & byte budget
+            let start_idx: u64 = 0
+            if !pack_fits(0, n_turns, prefix_tok.view_of(), prefix_len.view_of(), dropped_tools, logical_session, segs_json, now, !no_red, policy, ws_json, bud_tok, max_b) {
+                let lo: u64 = 1
+                let hi = n_turns
+                let best = n_turns
+                let found_fit = false
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2
+                    if pack_fits(mid, n_turns, prefix_tok.view_of(), prefix_len.view_of(), dropped_tools, logical_session, segs_json, now, !no_red, policy, ws_json, bud_tok, max_b) {
+                        best = mid
+                        found_fit = true
+                        if mid == 0 { break }
+                        hi = mid - 1
+                    } else {
+                        lo = mid + 1
                     }
-                    rendered = try { mb.to_str()? } catch { _ => "" }
-                } else {
-                    rendered = json_out
                 }
-                break
+                start_idx = best
+                if !found_fit && ws_json.is_some() {
+                    ws_json = .None
+                    if !pack_fits(n_turns, n_turns, prefix_tok.view_of(), prefix_len.view_of(), dropped_tools, logical_session, segs_json, now, !no_red, policy, ws_json, bud_tok, max_b) {
+                        let min_len = pack_byte_len(n_turns, n_turns, prefix_tok.view_of(), prefix_len.view_of(), dropped_tools, logical_session, segs_json, now, !no_red, policy, ws_json)
+                        fail tv.domain.TvError.Usage("context-pack minimum envelope (${min_len} bytes) exceeds --max-pack-bytes (${max_b})")
+                    }
+                } else if !found_fit {
+                    let min_len = pack_byte_len(n_turns, n_turns, prefix_tok.view_of(), prefix_len.view_of(), dropped_tools, logical_session, segs_json, now, !no_red, policy, ws_json)
+                    fail tv.domain.TvError.Usage("context-pack minimum envelope (${min_len} bytes) exceeds --max-pack-bytes (${max_b})")
+                }
+            }
+
+            let tb = std.bytes.Bytes.new()
+            tb.push_byte(91)
+            let j = start_idx
+            while j < n_turns {
+                if j > start_idx { tb.push_byte(44) }
+                tb.push_str(turn_jsons[j])
+                j += 1
+            }
+            tb.push_byte(93)
+            let turns_json = try { tb.to_str()? } catch { _ => "[]" }
+            let el_json = pack_elided_json(dropped_tools, start_idx)
+            let tok_est = (prefix_tok[n_turns] - prefix_tok[start_idx]) / 4
+            let id_body = build_pack_body(el_json, tok_est, .None, .None, logical_session, segs_json, .None, !no_red, policy, turns_json, ws_json)
+            let id_hex = tv.domain.sha256_hex(id_body)?
+            let pack_id = "cp_${id_hex[0..32]}"
+            let full_body = build_pack_body(el_json, tok_est, .Some(now.clone()), .None, logical_session, segs_json, .Some(pack_id.clone()), !no_red, policy, turns_json, ws_json)
+            let integ_hex = tv.domain.sha256_hex(full_body)?
+            let integ_json = "{\"algo\":\"sha256\",\"hex\":${tv.domain.json_quote(integ_hex)}}"
+            let json_out = "${build_pack_body(el_json, tok_est, .Some(now.clone()), .Some(integ_json), logical_session, segs_json, .Some(pack_id.clone()), !no_red, policy, turns_json, ws_json)}\n"
+            if json_out.len() > max_b {
+                fail tv.domain.TvError.Usage("context-pack (${json_out.len()} bytes) exceeds --max-pack-bytes (${max_b})")
+            }
+            let rendered = if format != "json" {
+                let mb = std.bytes.Bytes.new()
+                let lpart = match logical_session { .Some(ls) => if ls.len() > 0 { " logical=${ls}" } else { "" }, .None => "" }
+                mb.push_str("[trace-vault:handoff v1 pack=${pack_id} origin=${resolved[0]}${lpart}]\n\n")
+                let k = start_idx
+                while k < n_turns {
+                    mb.push_str("${turns[k].role}: ${turns[k].text}\n")
+                    k += 1
+                }
+                try { mb.to_str()? } catch { _ => "" }
+            } else {
+                json_out
             }
 
             match out_path {
@@ -2145,131 +2261,237 @@ pub fn cmd_context_pack(
     } catch { e => tv.domain.err_out(e) }
 }
 
-// ---- Checked atomic export (no 8000B truncation, real --include-raw!) ----
+// ---- Streaming atomic export (256 KiB chunked writer, zero full-JSON RAM buffer, scratch reuse, zero-clone red_cache!) ----
+
+const EXPORT_BUF_CAP: u64 = 262144
+const EXPORT_FLUSH_AT: u64 = 196608
+
+fn export_flush_if_needed(w: tv.store.AtomicWriter, mut buf: std.bytes.Bytes) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    if buf.len() >= EXPORT_FLUSH_AT {
+        tv.store.atomic_write(w, buf.view_of())?
+        buf.clear()
+    }
+}
+
+fn export_push_col(mut buf: std.bytes.Bytes, st: u64, col: i32, mut scratch: Vec<u8>) needs { tv.native.TvSys } {
+    let n = tv.store.sql_col_copy_into(st, col, mut scratch)
+    tv.domain.json_push_escaped(mut buf, scratch.view_of()[0..n])
+}
+
+fn export_push_opt_col(mut buf: std.bytes.Bytes, st: u64, col: i32, mut scratch: Vec<u8>) needs { tv.native.TvSys } {
+    if tv.native.TvSys.sql_col_type(st, col) == tv.domain.SQL_NULL {
+        buf.push_str("null")
+        return
+    }
+    let n = tv.store.sql_col_copy_into(st, col, mut scratch)
+    tv.domain.json_push_escaped(mut buf, scratch.view_of()[0..n])
+}
+
+fn bytes_starts_with(b: [u8], pfx: str) -> bool {
+    let pb: [u8] = pfx
+    if b.len() < pb.len() { return false }
+    let i: u64 = 0
+    while i < pb.len() {
+        if b[i] != pb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn is_inline_hex_envelope(b: [u8]) -> bool {
+    let pfx: [u8] = "{\"bytes_b64\":\""
+    let sfx: [u8] = "\",\"encoding\":\"hex\"}"
+    if b.len() < pfx.len() + sfx.len() { return false }
+    let i: u64 = 0
+    while i < pfx.len() {
+        if b[i] != pfx[i] { return false }
+        i += 1
+    }
+    let off = b.len() - sfx.len()
+    i = 0
+    while i < sfx.len() {
+        if b[off + i] != sfx[i] { return false }
+        i += 1
+    }
+    true
+}
 
 pub fn cmd_export(vault_dir: str, out_path: str, include_raw: bool, ndjson_events: bool, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
     try {
         let v = tv.store.vault_open(vault_dir, true)?
         let count: i64 = 0
         try {
-            let ev_cnt = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM events;")?
-            let est_cap: u64 = 4096 + (if ev_cnt > 0 { ev_cnt.to_u64() } else { 16u64 }) * (if include_raw { 1024u64 } else { 512u64 })
-            let buf = std.bytes.Bytes.with_capacity(if est_cap > 33554432u64 { 33554432u64 } else { est_cap })
-            if ndjson_events {
-                let st = tv.store.sql_prepare(v.db, "SELECT id, session_id, event_type, occurred_at, content_hash_hex, payload_json FROM events ORDER BY session_id, sequence, id")?
-                try {
-                    while tv.store.sql_step(v.db, st)? {
-                        let id = tv.store.sql_col_str(st, 0)
-                        let sid = tv.store.sql_col_str(st, 1)
-                        let et = tv.store.sql_col_str(st, 2)
-                        let at = tv.store.sql_col_opt_str(st, 3)
-                        let ch = tv.store.sql_col_str(st, 4)
-                        let pj = tv.store.decode_event_payload(v, tv.store.sql_col_str(st, 5), ch)?
-                        let red = tv.redact.redact_text(pj, false, 0)
-                        buf.push_str("{\"event_type\":")
-                        let etb: [u8] = et
-                        tv.domain.json_push_escaped(mut buf, etb)
-                        buf.push_str(",\"id\":")
-                        let idb: [u8] = id
-                        tv.domain.json_push_escaped(mut buf, idb)
-                        buf.push_str(",\"occurred_at\":")
-                        tv.domain.json_push_str_opt(mut buf, at)
-                        buf.push_str(",\"payload\":")
-                        let rb: [u8] = red
-                        tv.domain.json_push_escaped(mut buf, rb)
-                        buf.push_str(",\"session_id\":")
-                        let sidb: [u8] = sid
-                        tv.domain.json_push_escaped(mut buf, sidb)
-                        buf.push_str("}\n")
-                        count += 1
-                    }
-                } catch { e => { tv.store.sql_fin(st); fail e } }
-                tv.store.sql_fin(st)
-            } else {
-                buf.push_str("{\"events\":[")
-                let first = true
-                let red_cache = std.Map.new<str, str>()
-                let se = tv.store.sql_prepare(v.db, "SELECT id, session_id, event_type, occurred_at, content_hash_hex, payload_json FROM events ORDER BY session_id, sequence, id")?
-                try {
-                    while tv.store.sql_step(v.db, se)? {
-                        if !first { buf.push_byte(44) }
-                        first = false
-                        let ch = tv.store.sql_col_str(se, 4)
-                        let red = match red_cache.get_view(ch) {
-                            .Some(cached) => cached.to_owned(),
-                            .None => {
-                                let pj = tv.store.decode_event_payload(v, tv.store.sql_col_str(se, 5), ch)?
-                                let pjb: [u8] = pj
-                                if tv.domain.sha256_hex(pjb)? != ch {
-                                    fail tv.domain.TvError.VerifyFail("event content hash mismatch during export: ${ch}")
-                                }
-                                let r_s = tv.redact.redact_text(pj, false, 0)
-                                if include_raw && red_cache.len() < 16384 && r_s.len() <= 8192 {
-                                    red_cache.insert(ch.clone(), r_s.clone())
-                                }
-                                r_s
-                            },
-                        }
-                        buf.push_str("{\"event_type\":")
-                        let et = tv.store.sql_col_str(se, 2)
-                        let etb: [u8] = et
-                        tv.domain.json_push_escaped(mut buf, etb)
-                        buf.push_str(",\"id\":")
-                        let id = tv.store.sql_col_str(se, 0)
-                        let idb: [u8] = id
-                        tv.domain.json_push_escaped(mut buf, idb)
-                        buf.push_str(",\"occurred_at\":")
-                        tv.domain.json_push_str_opt(mut buf, tv.store.sql_col_opt_str(se, 3))
-                        buf.push_str(",\"payload\":")
-                        let rb: [u8] = red
-                        tv.domain.json_push_escaped(mut buf, rb)
-                        buf.push_str(",\"session_id\":")
-                        let sid = tv.store.sql_col_str(se, 1)
-                        let sidb: [u8] = sid
-                        tv.domain.json_push_escaped(mut buf, sidb)
-                        buf.push_byte(125)
-                        count += 1
-                    }
-                } catch { e => { tv.store.sql_fin(se); fail e } }
-                tv.store.sql_fin(se)
-                buf.push_str("],\"sessions\":[")
-                first = true
-                let ss = tv.store.sql_prepare(v.db, "SELECT id, provider, native_session_id, started_at FROM sessions ORDER BY id")?
-                try {
-                    while tv.store.sql_step(v.db, ss)? {
-                        if !first { buf.push_byte(44) }
-                        first = false
-                        buf.push_str("{\"id\":")
-                        let id = tv.store.sql_col_str(ss, 0)
-                        let idb: [u8] = id
-                        tv.domain.json_push_escaped(mut buf, idb)
-                        buf.push_str(",\"native_session_id\":")
-                        tv.domain.json_push_str_opt(mut buf, tv.store.sql_col_opt_str(ss, 2))
-                        buf.push_str(",\"provider\":")
-                        let pv = tv.store.sql_col_str(ss, 1)
-                        let pvb: [u8] = pv
-                        tv.domain.json_push_escaped(mut buf, pvb)
-                        buf.push_str(",\"started_at\":")
-                        tv.domain.json_push_str_opt(mut buf, tv.store.sql_col_opt_str(ss, 3))
-                        buf.push_byte(125)
-                    }
-                } catch { e => { tv.store.sql_fin(ss); fail e } }
-                tv.store.sql_fin(ss)
-                if include_raw {
-                    buf.push_str("],\"raw_records\":[")
-                    first = true
-                    let sr = tv.store.sql_prepare(v.db, "SELECT r.id, r.source_id, r.coordinate, r.content_hash_hex, r.parse_state, r.payload_kind, r.payload_json, b.compression FROM raw_records r LEFT JOIN blobs b ON b.hash_hex = r.content_hash_hex ORDER BY r.id")?
+            let w = tv.store.atomic_open_0600(out_path)?
+            try {
+                let buf = std.bytes.Bytes.with_capacity(EXPORT_BUF_CAP)
+                let col_scratch = Vec.filled<u8>(8192, 0u8)
+                let pj_scratch = Vec.filled<u8>(8192, 0u8)
+                let hex_scratch = Vec.filled<u8>(8192, 0u8)
+                let dig_scratch = Vec.filled<u8>(32, 0u8)
+                if ndjson_events {
+                    let st = tv.store.sql_prepare(v.db, "SELECT id, session_id, event_type, occurred_at, content_hash_hex, payload_json FROM events ORDER BY session_id, sequence, id")?
                     try {
-                        while tv.store.sql_step(v.db, sr)? {
+                        while tv.store.sql_step(v.db, st)? {
+                            let ch = tv.store.sql_col_str(st, 4)
+                            let pj = tv.store.decode_event_payload(v, tv.store.sql_col_str(st, 5), ch)?
+                            let red = tv.redact.redact_text(pj, false, 0)
+                            buf.push_str("{\"event_type\":")
+                            export_push_col(mut buf, st, 2, mut col_scratch)
+                            buf.push_str(",\"id\":")
+                            export_push_col(mut buf, st, 0, mut col_scratch)
+                            buf.push_str(",\"occurred_at\":")
+                            export_push_opt_col(mut buf, st, 3, mut col_scratch)
+                            buf.push_str(",\"payload\":")
+                            let rb: [u8] = red
+                            tv.domain.json_push_escaped(mut buf, rb)
+                            buf.push_str(",\"session_id\":")
+                            export_push_col(mut buf, st, 1, mut col_scratch)
+                            buf.push_str("}\n")
+                            export_flush_if_needed(w, mut buf)?
+                            count += 1
+                        }
+                    } catch { e => { tv.store.sql_fin(st); fail e } }
+                    tv.store.sql_fin(st)
+                } else {
+                    buf.push_str("{\"events\":[")
+                    let first = true
+                    let red_cache = std.SecureMap.with_key_and_capacity<str, str>(tv.domain.random_sip_key()?, if include_raw { 8192 } else { 16 })
+                    let se = tv.store.sql_prepare(v.db, "SELECT id, session_id, event_type, occurred_at, content_hash_hex, payload_json FROM events ORDER BY session_id, sequence, id")?
+                    try {
+                        while tv.store.sql_step(v.db, se)? {
                             if !first { buf.push_byte(44) }
                             first = false
-                            let ch = tv.store.sql_col_str(sr, 3)
-                            let raw_text = match red_cache.get_view(ch) {
-                                .Some(cached) => cached.to_owned(),
-                                .None => {
-                                    let pk = tv.store.sql_col_str(sr, 5)
-                                    let pj = tv.store.sql_col_str(sr, 6)
-                                    if pk == "blob_ref" {
+                            let ch = tv.store.sql_col_str(se, 4)
+                            let ch_b: [u8] = ch
+                            buf.push_str("{\"event_type\":")
+                            export_push_col(mut buf, se, 2, mut col_scratch)
+                            buf.push_str(",\"id\":")
+                            export_push_col(mut buf, se, 0, mut col_scratch)
+                            buf.push_str(",\"occurred_at\":")
+                            export_push_opt_col(mut buf, se, 3, mut col_scratch)
+                            buf.push_str(",\"payload\":")
+                            let hit = false
+                            match red_cache.get_view(ch) {
+                                .Some(cached) => {
+                                    let cb: [u8] = cached
+                                    tv.domain.json_push_escaped(mut buf, cb)
+                                    hit = true
+                                },
+                                .None => (),
+                            }
+                            if !hit {
+                                if !v.encrypted {
+                                    let plen = tv.store.sql_col_copy_into(se, 5, mut pj_scratch)
+                                    let pjb = pj_scratch.view_of()[0..plen]
+                                    if bytes_starts_with(pjb, "{\"alg\":\"aes-256-gcm-v2\",\"blob_ref\":") {
+                                        let p_enc = try { std.text.from_utf8_slice(pjb)? } catch { _ => "" }
+                                        let pj = tv.store.decode_event_payload(v, p_enc, ch)?
+                                        let pjb2: [u8] = pj
+                                        if !tv.domain.sha256_matches_hex(pjb2, ch_b, mut dig_scratch) {
+                                            fail tv.domain.TvError.VerifyFail("event content hash mismatch during export: ${ch}")
+                                        }
+                                        let r_s = tv.redact.redact_text_opt(pj, false, 0) ?? pj
+                                        let rb: [u8] = r_s
+                                        tv.domain.json_push_escaped(mut buf, rb)
+                                        if include_raw && red_cache.len() < 16384 && r_s.len() <= 8192 {
+                                            red_cache.insert(ch.clone(), r_s)
+                                        }
+                                    } else {
+                                        if !tv.domain.sha256_matches_hex(pjb, ch_b, mut dig_scratch) {
+                                            fail tv.domain.TvError.VerifyFail("event content hash mismatch during export: ${ch}")
+                                        }
+                                        let pj_s = try { std.text.from_utf8_slice(pjb)? } catch { _ => "" }
+                                        match tv.redact.redact_text_opt(pj_s, false, 0) {
+                                            .Some(r_s) => {
+                                                let rb: [u8] = r_s
+                                                tv.domain.json_push_escaped(mut buf, rb)
+                                                if include_raw && red_cache.len() < 16384 && r_s.len() <= 8192 {
+                                                    red_cache.insert(ch.clone(), r_s)
+                                                }
+                                            },
+                                            .None => {
+                                                tv.domain.json_push_escaped(mut buf, pjb)
+                                                if include_raw && red_cache.len() < 16384 && pj_s.len() <= 8192 {
+                                                    red_cache.insert(ch.clone(), pj_s)
+                                                }
+                                            },
+                                        }
+                                    }
+                                } else {
+                                    let pj = tv.store.decode_event_payload(v, tv.store.sql_col_str(se, 5), ch)?
+                                    let pjb: [u8] = pj
+                                    if !tv.domain.sha256_matches_hex(pjb, ch_b, mut dig_scratch) {
+                                        fail tv.domain.TvError.VerifyFail("event content hash mismatch during export: ${ch}")
+                                    }
+                                    let r_s = tv.redact.redact_text_opt(pj, false, 0) ?? pj
+                                    let rb: [u8] = r_s
+                                    tv.domain.json_push_escaped(mut buf, rb)
+                                    if include_raw && red_cache.len() < 16384 && r_s.len() <= 8192 {
+                                        red_cache.insert(ch.clone(), r_s)
+                                    }
+                                }
+                            }
+                            buf.push_str(",\"session_id\":")
+                            export_push_col(mut buf, se, 1, mut col_scratch)
+                            buf.push_byte(125)
+                            export_flush_if_needed(w, mut buf)?
+                            count += 1
+                        }
+                    } catch { e => { tv.store.sql_fin(se); fail e } }
+                    tv.store.sql_fin(se)
+                    buf.push_str("],\"sessions\":[")
+                    first = true
+                    let ss = tv.store.sql_prepare(v.db, "SELECT id, provider, native_session_id, started_at FROM sessions ORDER BY id")?
+                    try {
+                        while tv.store.sql_step(v.db, ss)? {
+                            if !first { buf.push_byte(44) }
+                            first = false
+                            buf.push_str("{\"id\":")
+                            export_push_col(mut buf, ss, 0, mut col_scratch)
+                            buf.push_str(",\"native_session_id\":")
+                            export_push_opt_col(mut buf, ss, 2, mut col_scratch)
+                            buf.push_str(",\"provider\":")
+                            export_push_col(mut buf, ss, 1, mut col_scratch)
+                            buf.push_str(",\"started_at\":")
+                            export_push_opt_col(mut buf, ss, 3, mut col_scratch)
+                            buf.push_byte(125)
+                            export_flush_if_needed(w, mut buf)?
+                        }
+                    } catch { e => { tv.store.sql_fin(ss); fail e } }
+                    tv.store.sql_fin(ss)
+                    if include_raw {
+                        buf.push_str("],\"raw_records\":[")
+                        first = true
+                        let sr = tv.store.sql_prepare(v.db, "SELECT r.id, r.source_id, r.coordinate, r.content_hash_hex, r.parse_state, r.payload_kind, r.payload_json, b.compression FROM raw_records r LEFT JOIN blobs b ON b.hash_hex = r.content_hash_hex ORDER BY r.id")?
+                        try {
+                            while tv.store.sql_step(v.db, sr)? {
+                                if !first { buf.push_byte(44) }
+                                first = false
+                                let ch = tv.store.sql_col_str(sr, 3)
+                                buf.push_str("{\"content_hash_hex\":")
+                                let chb: [u8] = ch
+                                tv.domain.json_push_escaped(mut buf, chb)
+                                buf.push_str(",\"coordinate\":")
+                                export_push_col(mut buf, sr, 2, mut col_scratch)
+                                buf.push_str(",\"id\":")
+                                export_push_col(mut buf, sr, 0, mut col_scratch)
+                                buf.push_str(",\"parse_state\":")
+                                export_push_col(mut buf, sr, 4, mut col_scratch)
+                                buf.push_str(",\"payload\":")
+                                let hit = false
+                                match red_cache.get_view(ch) {
+                                    .Some(cached) => {
+                                        let cb: [u8] = cached
+                                        tv.domain.json_push_escaped(mut buf, cb)
+                                        hit = true
+                                    },
+                                    .None => (),
+                                }
+                                if !hit {
+                                    let pk_len = tv.store.sql_col_copy_into(sr, 5, mut col_scratch)
+                                    let is_blob = pk_len == 8 && bytes_starts_with(col_scratch.view_of()[0..pk_len], "blob_ref")
+                                    let r_s = if is_blob {
+                                        let pj = tv.store.sql_col_str(sr, 6)
                                         let c = std.json.Cursor.new(pj)
                                         let rel = try { c.opt_str("blob")? } catch { _ => .None }
                                         let rel_use = rel ?? (try { tv.domain.rel_blob_path(ch)? } catch { _ => "" })
@@ -2288,73 +2510,59 @@ pub fn cmd_export(vault_dir: str, out_path: str, include_raw: bool, ndjson_event
                                             comp_db
                                         }
                                         let pt = tv.store.read_blob_plain(v, ch, rel_use, comp, ch)?
-                                        if tv.domain.sha256_hex(pt.view_of())? != ch {
+                                        if !tv.domain.sha256_matches_hex(pt.view_of(), chb, mut dig_scratch) {
                                             fail tv.domain.TvError.VerifyFail("raw_record blob hash mismatch during export: ${ch}")
                                         }
                                         let s = try { std.text.from_utf8_slice(pt.view_of())? } catch { _ => tv.domain.hex_encode(pt.view_of()) }
-                                        let r_s = tv.redact.redact_text(s, false, 0)
-                                        if red_cache.len() < 16384 && r_s.len() <= 8192 {
-                                            red_cache.insert(ch.clone(), r_s.clone())
-                                        }
-                                        r_s
-                                    } else if pj.starts_with("{\"bytes_b64\":\"") && pj.ends_with("\",\"encoding\":\"hex\"}") && pj.len() >= 33 {
-                                        let hx_s = pj[14..pj.len() - 19]
-                                        let hxb: [u8] = hx_s
-                                        let rb = try { tv.domain.hex_decode(hxb)? } catch { _ => fail tv.domain.TvError.VerifyFail("invalid inline hex during export: ${ch}") }
-                                        if tv.domain.sha256_hex(rb.view_of())? != ch {
-                                            fail tv.domain.TvError.VerifyFail("raw_record inline hash mismatch during export: ${ch}")
-                                        }
-                                        let s = try { std.text.from_utf8_slice(rb.view_of())? } catch { _ => "" }
-                                        let r_s = tv.redact.redact_text(s, false, 0)
-                                        if red_cache.len() < 16384 && r_s.len() <= 8192 {
-                                            red_cache.insert(ch.clone(), r_s.clone())
-                                        }
-                                        r_s
+                                        tv.redact.redact_text_opt(s, false, 0) ?? s
                                     } else {
-                                        let hx = try { std.json.Cursor.new(pj).opt_str("bytes_b64")? } catch { _ => .None }
-                                        let rb = try { tv.domain.hex_decode(hx ?? "")? } catch { _ => fail tv.domain.TvError.VerifyFail("invalid inline hex during export: ${ch}") }
-                                        if tv.domain.sha256_hex(rb.view_of())? != ch {
-                                            fail tv.domain.TvError.VerifyFail("raw_record inline hash mismatch during export: ${ch}")
+                                        let plen = tv.store.sql_col_copy_into(sr, 6, mut pj_scratch)
+                                        let pjb = pj_scratch.view_of()[0..plen]
+                                        if is_inline_hex_envelope(pjb) {
+                                            let hxb = pjb[14..plen - 19]
+                                            let rlen = try { tv.domain.hex_decode_into(hxb, mut hex_scratch)? } catch { _ => fail tv.domain.TvError.VerifyFail("invalid inline hex during export: ${ch}") }
+                                            let rb = hex_scratch.view_of()[0..rlen]
+                                            if !tv.domain.sha256_matches_hex(rb, chb, mut dig_scratch) {
+                                                fail tv.domain.TvError.VerifyFail("raw_record inline hash mismatch during export: ${ch}")
+                                            }
+                                            let s = try { std.text.from_utf8_slice(rb)? } catch { _ => "" }
+                                            tv.redact.redact_text_opt(s, false, 0) ?? s
+                                        } else {
+                                            let pj = try { std.text.from_utf8_slice(pjb)? } catch { _ => "" }
+                                            let hx = try { std.json.Cursor.new(pj).opt_str("bytes_b64")? } catch { _ => .None }
+                                            let hxs = hx ?? ""
+                                            let hxb: [u8] = hxs
+                                            let rlen = try { tv.domain.hex_decode_into(hxb, mut hex_scratch)? } catch { _ => fail tv.domain.TvError.VerifyFail("invalid inline hex during export: ${ch}") }
+                                            let rb = hex_scratch.view_of()[0..rlen]
+                                            if !tv.domain.sha256_matches_hex(rb, chb, mut dig_scratch) {
+                                                fail tv.domain.TvError.VerifyFail("raw_record inline hash mismatch during export: ${ch}")
+                                            }
+                                            let s = try { std.text.from_utf8_slice(rb)? } catch { _ => "" }
+                                            tv.redact.redact_text_opt(s, false, 0) ?? s
                                         }
-                                        let s = try { std.text.from_utf8_slice(rb.view_of())? } catch { _ => "" }
-                                        let r_s = tv.redact.redact_text(s, false, 0)
-                                        if red_cache.len() < 16384 && r_s.len() <= 8192 {
-                                            red_cache.insert(ch.clone(), r_s.clone())
-                                        }
-                                        r_s
                                     }
-                                },
+                                    let rtb: [u8] = r_s
+                                    tv.domain.json_push_escaped(mut buf, rtb)
+                                    if red_cache.len() < 16384 && r_s.len() <= 8192 {
+                                        red_cache.insert(ch.clone(), r_s)
+                                    }
+                                }
+                                buf.push_str(",\"source_id\":")
+                                export_push_col(mut buf, sr, 1, mut col_scratch)
+                                buf.push_byte(125)
+                                export_flush_if_needed(w, mut buf)?
                             }
-                            buf.push_str("{\"content_hash_hex\":")
-                            let chb: [u8] = ch
-                            tv.domain.json_push_escaped(mut buf, chb)
-                            buf.push_str(",\"coordinate\":")
-                            let cr = tv.store.sql_col_str(sr, 2)
-                            let crb: [u8] = cr
-                            tv.domain.json_push_escaped(mut buf, crb)
-                            buf.push_str(",\"id\":")
-                            let id = tv.store.sql_col_str(sr, 0)
-                            let idb: [u8] = id
-                            tv.domain.json_push_escaped(mut buf, idb)
-                            buf.push_str(",\"parse_state\":")
-                            let ps = tv.store.sql_col_str(sr, 4)
-                            let psb: [u8] = ps
-                            tv.domain.json_push_escaped(mut buf, psb)
-                            buf.push_str(",\"payload\":")
-                            let rtb: [u8] = raw_text
-                            tv.domain.json_push_escaped(mut buf, rtb)
-                            buf.push_str(",\"source_id\":")
-                            let sid = tv.store.sql_col_str(sr, 1)
-                            let sidb: [u8] = sid
-                            tv.domain.json_push_escaped(mut buf, sidb)
-                            buf.push_byte(125)
-                        }
-                    } catch { e => { tv.store.sql_fin(sr); fail e } }
-                    tv.store.sql_fin(sr)
+                        } catch { e => { tv.store.sql_fin(sr); fail e } }
+                        tv.store.sql_fin(sr)
+                    }
+                    buf.push_str("],\"version\":\"1\"}\n")
                 }
-                buf.push_str("],\"version\":\"1\"}\n")
-            }
-            tv.store.px_write_atomic_0600(out_path, buf.view_of(), false)?
+                if buf.len() > 0 {
+                    tv.store.atomic_write(w, buf.view_of())?
+                    buf.clear()
+                }
+                tv.store.atomic_commit(mut w)?
+            } catch { e => { tv.store.atomic_abort(mut w); fail e } }
         } catch { e => { tv.store.vault_close(mut v); fail e } }
         tv.store.vault_close(mut v)
         if as_json { tv.domain.ok_out("{\"count\":${count},\"out\":${tv.domain.json_quote(out_path)}}\n") }

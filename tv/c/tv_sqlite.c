@@ -55,11 +55,26 @@ static int configure_db(sqlite3 *db, int32_t ro, int32_t cache_kib, int64_t mmap
     int ck = cache_kib > 0 ? (int)cache_kib : 4096;
     int bm = busy_ms > 0 ? (int)busy_ms : 5000;
     long long mm = mmap_b >= 0 ? (long long)mmap_b : 0;
-    if (exec_c(db, "PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;PRAGMA temp_store=MEMORY;") != SQLITE_OK) return -1;
+    if (exec_c(db, ro ? "PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;PRAGMA temp_store=MEMORY;PRAGMA query_only=ON;" : "PRAGMA trusted_schema=OFF;PRAGMA foreign_keys=ON;PRAGMA temp_store=MEMORY;") != SQLITE_OK) return -1;
     int n = snprintf(prag, sizeof prag, "PRAGMA busy_timeout=%d;PRAGMA cache_size=-%d;PRAGMA mmap_size=%lld;", bm, ck, mm);
     if (n <= 0 || (size_t)n >= sizeof prag || exec_c(db, prag) != SQLITE_OK) return -1;
     if (!ro && exec_c(db, "PRAGMA secure_delete=ON;PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA wal_autocheckpoint=4000;PRAGMA journal_size_limit=134217728;") != SQLITE_OK) return -1;
     return 0;
+}
+
+static int aux_all_enoent(const char *rp) {
+    static const char *const sfx[3] = { "-wal", "-shm", "-journal" };
+    size_t rl = strlen(rp);
+    char *ap = malloc(rl + 10);
+    if (!ap) return 0;
+    int ok = 1;
+    for (int i = 0; i < 3; i++) {
+        struct stat st;
+        snprintf(ap, rl + 10, "%s%s", rp, sfx[i]);
+        if (lstat(ap, &st) == 0 || errno != ENOENT) { ok = 0; break; }
+    }
+    free(ap);
+    return ok;
 }
 
 int32_t tv_sql_open(const uint8_t *p, size_t n, int32_t ro, int32_t cache_kib, int64_t mmap_b, int32_t busy_ms, uint64_t *out) {
@@ -68,25 +83,25 @@ int32_t tv_sql_open(const uint8_t *p, size_t n, int32_t ro, int32_t cache_kib, i
     char *cp = NULL, *uri = NULL;
     if (dup_cstr(p, n, &cp) != 0) return -1;
     sqlite3 *db = NULL;
-    int rc = -1;
+    int rc = -1, cfg_ok = 0;
     if (ro) {
         char *rp = realpath(cp, NULL);
         if (rp && build_ro_uri(rp, &uri) == 0) {
-            size_t rl = strlen(rp);
-            char *wal = malloc(rl + 5), *shm = malloc(rl + 5);
-            struct stat ws, ss;
-            if (wal && shm) {
-                snprintf(wal, rl + 5, "%s-wal", rp);
-                snprintf(shm, rl + 5, "%s-shm", rp);
-                if (lstat(wal, &ws) != 0 && errno == ENOENT &&
-                    lstat(shm, &ss) != 0 && errno == ENOENT) {
+            rc = sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
+            if (rc == SQLITE_OK && db && configure_db(db, ro, cache_kib, mmap_b, busy_ms) == 0 && exec_c(db, "PRAGMA schema_version;") == SQLITE_OK) {
+                cfg_ok = 1;
+            } else {
+                if (db) { sqlite3_close(db); db = NULL; }
+                if (aux_all_enoent(rp)) {
                     size_t ul = strlen(uri);
                     char *u2 = realloc(uri, ul + 13);
-                    if (u2) { uri = u2; memcpy(uri + ul, "&immutable=1", 13); }
+                    if (u2) {
+                        uri = u2; memcpy(uri + ul, "&immutable=1", 13);
+                        rc = sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
+                        if (rc == SQLITE_OK && db && configure_db(db, ro, cache_kib, mmap_b, busy_ms) == 0) cfg_ok = 1;
+                    }
                 }
             }
-            free(wal); free(shm);
-            rc = sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
             free(uri);
         }
         free(rp);
@@ -96,10 +111,10 @@ int32_t tv_sql_open(const uint8_t *p, size_t n, int32_t ro, int32_t cache_kib, i
         if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && fchmod(fd, (mode_t)0600) == 0 && close(fd) == 0)
             rc = sqlite3_open_v2(cp, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
         else if (fd >= 0) close(fd);
+        if (rc == SQLITE_OK && db && configure_db(db, ro, cache_kib, mmap_b, busy_ms) == 0) cfg_ok = 1;
     }
     free(cp);
-    if (rc != SQLITE_OK || !db) { if (db) sqlite3_close(db); return -1; }
-    if (configure_db(db, ro, cache_kib, mmap_b, busy_ms) != 0) { sqlite3_close(db); return -1; }
+    if (rc != SQLITE_OK || !db || !cfg_ok) { if (db) sqlite3_close(db); return -1; }
     *out = (uint64_t)(uintptr_t)db;
     return 0;
 }
@@ -183,6 +198,9 @@ int32_t tv_sql_col_name(uint64_t st, int32_t c, uint8_t *out, size_t cap) {
     if (!nm || n > cap) return -1;
     if (n > 0 && out) memcpy(out, nm, n);
     return (int32_t)n;
+}
+int32_t tv_sql_in_tx(uint64_t db) {
+    return db ? (sqlite3_get_autocommit((sqlite3 *)(uintptr_t)db) == 0 ? 1 : 0) : 0;
 }
 int32_t tv_sql_wal_checkpoint_truncate(uint64_t db) {
     if (!db) return -1;

@@ -229,7 +229,7 @@ fn hash_prefix_bytes(path: str, prefix_len: i64) -> str needs { tv.native.TvSys 
 // ---- Bounded TV_MAX_RECORD_BYTES streaming JSONL reader (never uncapped getline!) ----
 
 fn ingest_jsonl_file(
-    v: tv.store.Vault,
+    mut v: tv.store.Vault,
     provider: str,
     path: str,
     install_id: str,
@@ -252,7 +252,7 @@ fn ingest_jsonl_file(
     let tot_u: i64 = 0
     let tot_t: i64 = 0
     let ctx_session = ""
-    let tt = tv.adapters.new_tool_tracker()
+    let tt = tv.adapters.new_tool_tracker()?
     let pairs = Vec.new<tv.adapters.PairUpdate>()
     let batch = Vec.new<tv.store.RawRec>()
     let batch_idx: i64 = 0
@@ -300,7 +300,7 @@ fn ingest_jsonl_file(
                         let is_final = pfx_key.len() > 0 && line_start >= file_size
                         let tps = tv.adapters.resolve_tool_pairs(tt, pairs.view_of())
                         let bs = tv.store.commit_raw_batch(
-                            v, run_id, source_id, batch_cursor_before, ca, batch_idx,
+                            mut v, run_id, source_id, batch_cursor_before, ca, batch_idx,
                             batch.view_of(), true, cur_gen, cur_fp, tps.view_of(),
                             if is_final { pfx_key } else { "" },
                             if is_final { pfx_val } else { "" },
@@ -328,14 +328,14 @@ fn ingest_jsonl_file(
             let ca = "${off}"
             let tps = tv.adapters.resolve_tool_pairs(tt, pairs.view_of())
             let bs = tv.store.commit_raw_batch(
-                v, run_id, source_id, batch_cursor_before, ca, batch_idx,
+                mut v, run_id, source_id, batch_cursor_before, ca, batch_idx,
                 batch.view_of(), true, cur_gen, cur_fp, tps.view_of(),
                 pfx_key, pfx_val,
             )?
             pfx_written = pfx_key.len() > 0
             tot_ins += bs.inserted; tot_q += bs.quarantined; tot_u += bs.unknown; tot_t += bs.tombstoned
         } else if pfx_key.len() > 0 && !pfx_written && batch_idx > 0 {
-            tv.store.db_meta_set(v.db, "meta", pfx_key, pfx_val)?
+            tv.store.v_meta_set(mut v, "meta", pfx_key, pfx_val)?
         }
     } catch { e => {
         tv.native.TvSys.px_close_fd(fd)
@@ -474,22 +474,24 @@ pub fn cmd_ingest(
                 }
                 let src_id = tv.domain.id_from_parts("src", [inst_id.clone(), s.provider.clone(), s.kind.clone(), s.path.clone()])?
                 let ppath = tv.domain.portable_path(s.path, home)
-                let su = tv.store.sql_prepare(v.db, "INSERT INTO source_objects(id,installation_id,provider,kind,path,portable_path,generation,size_bytes,mtime_ms) VALUES(?1,?2,?3,?4,?5,?6,0,?7,?8) ON CONFLICT(id) DO UPDATE SET size_bytes=excluded.size_bytes,mtime_ms=excluded.mtime_ms")?
+                let su_sql = "INSERT INTO source_objects(id,installation_id,provider,kind,path,portable_path,generation,size_bytes,mtime_ms) VALUES(?1,?2,?3,?4,?5,?6,0,?7,?8) ON CONFLICT(id) DO UPDATE SET size_bytes=excluded.size_bytes,mtime_ms=excluded.mtime_ms"
+                let su = tv.store.v_prepare(mut v, su_sql)?
                 try {
                     tv.store.sql_bind_text(su, 1, src_id)?; tv.store.sql_bind_text(su, 2, inst_id)?
                     tv.store.sql_bind_text(su, 3, s.provider)?; tv.store.sql_bind_text(su, 4, s.kind)?
                     tv.store.sql_bind_text(su, 5, s.path)?; tv.store.sql_bind_text(su, 6, ppath)?
                     tv.store.sql_bind_i64(su, 7, sfp.size)?; tv.store.sql_bind_i64(su, 8, sfp.mtime_ms)?
                     tv.store.sql_step_done(v.db, su)?
-                } catch { e => { tv.store.sql_fin(su); fail e } }
-                tv.store.sql_fin(su)
+                } catch { e => { tv.store.v_fin(mut v, su_sql, su, false); fail e } }
+                tv.store.v_fin(mut v, su_sql, su, true)
 
                 // Read prior cursor + generation + fingerprint
                 let cur_pos = ""
                 let cur_gen: i64 = 0
                 let cur_fp = ""
                 if !force_rescan {
-                    let cs = tv.store.sql_prepare(v.db, "SELECT position, generation, COALESCE(content_fingerprint,'') FROM source_cursors WHERE source_id=?1")?
+                    let cs_sql = "SELECT position, generation, COALESCE(content_fingerprint,'') FROM source_cursors WHERE source_id=?1"
+                    let cs = tv.store.v_prepare(mut v, cs_sql)?
                     try {
                         tv.store.sql_bind_text(cs, 1, src_id)?
                         if tv.store.sql_step(v.db, cs)? {
@@ -497,8 +499,8 @@ pub fn cmd_ingest(
                             cur_gen = tv.native.TvSys.sql_col_i64(cs, 1)
                             cur_fp = tv.store.sql_col_str(cs, 2)
                         }
-                    } catch { e => { tv.store.sql_fin(cs); fail e } }
-                    tv.store.sql_fin(cs)
+                    } catch { e => { tv.store.v_fin(mut v, cs_sql, cs, false); fail e } }
+                    tv.store.v_fin(mut v, cs_sql, cs, true)
                 }
                 if !force_rescan && cur_fp.len() > 0 && cur_fp == sfp.fp {
                     skipped += 1
@@ -514,7 +516,7 @@ pub fn cmd_ingest(
                             let prev = try { std.num.parse_i64(cur_pos)? } catch { _ => 0i64 }
                             if prev > 0 && prev <= sfp.size {
                                 // Detect mid-file rewrite via prefix SHA-256 + inode!
-                                let prev_prefix = tv.store.db_meta_get(v.db, "meta", "pfx:${src_id}")? ?? ""
+                                let prev_prefix = tv.store.v_meta_get(mut v, "meta", "pfx:${src_id}")? ?? ""
                                 let cur_prefix = hash_prefix_bytes(s.path, prev)?
                                 if prev_prefix.len() > 0 && prev_prefix == cur_prefix {
                                     start_off = prev
@@ -528,7 +530,7 @@ pub fn cmd_ingest(
                                 start_off = 0
                             }
                         }
-                        let st = ingest_jsonl_file(v, s.provider, s.path, inst_id, src_id, cur_gen, start_off, run_id, now, bs, sfp.fp, sfp.size, "pfx:${src_id}", sfp.full_sha)?
+                        let st = ingest_jsonl_file(mut v, s.provider, s.path, inst_id, src_id, cur_gen, start_off, run_id, now, bs, sfp.fp, sfp.size, "pfx:${src_id}", sfp.full_sha)?
                         tot_ins += st.inserted; tot_quar += st.quarantined; tot_unk += st.unknown; tot_tomb += st.tombstoned
                     } else if s.kind == "zstd_jsonl" {
                         let snap = "${v.vault_dir}/snapshots/snap-${tv.domain.uuid_v4()?}.jsonl"
@@ -538,7 +540,7 @@ pub fn cmd_ingest(
                         if dec < 0 {
                             fail tv.domain.TvError.Io("corrupt, truncated, or oversized zstd frame: ${s.path}")
                         }
-                        let st = try { ingest_jsonl_file(v, s.provider, snap, inst_id, src_id, cur_gen, 0, run_id, now, bs, sfp.fp, 0, "", "")? } catch { e => {
+                        let st = try { ingest_jsonl_file(mut v, s.provider, snap, inst_id, src_id, cur_gen, 0, run_id, now, bs, sfp.fp, 0, "", "")? } catch { e => {
                             let _ = tv.native.TvSys.px_unlink(db_p)
                             fail e
                         } }
@@ -551,13 +553,14 @@ pub fn cmd_ingest(
                         if tv.native.TvSys.sql_snapshot_ro(sb, db_p) != 0 {
                             fail tv.domain.TvError.Io("sqlite read-only snapshot failed: ${s.path}")
                         }
-                        let sr = try { tv.adapters.ingest_sqlite_provider(v, s.provider, snap, inst_id, src_id, cur_gen, cur_pos, run_id, now)? } catch { e => {
+                        let sr = try { tv.adapters.ingest_sqlite_provider(mut v, s.provider, snap, inst_id, src_id, cur_gen, cur_pos, run_id, now)? } catch { e => {
                             let _ = tv.native.TvSys.px_unlink(db_p)
                             fail e
                         } }
                         let _ = tv.native.TvSys.px_unlink(db_p)
                         // Advance SQLite cursor ONLY after all batches succeeded!
-                        let cs = tv.store.sql_prepare(v.db, "INSERT OR REPLACE INTO source_cursors(source_id,position,generation,content_fingerprint,updated_at) VALUES(?1,?2,?3,?4,?5)")?
+                        let cs2_sql = "INSERT OR REPLACE INTO source_cursors(source_id,position,generation,content_fingerprint,updated_at) VALUES(?1,?2,?3,?4,?5)"
+                        let cs = tv.store.v_prepare(mut v, cs2_sql)?
                         try {
                             tv.store.sql_bind_text(cs, 1, src_id)?
                             tv.store.sql_bind_text(cs, 2, sr.cursor_after)?
@@ -565,8 +568,8 @@ pub fn cmd_ingest(
                             tv.store.sql_bind_text(cs, 4, sfp.fp)?
                             tv.store.sql_bind_text(cs, 5, now)?
                             tv.store.sql_step_done(v.db, cs)?
-                        } catch { e => { tv.store.sql_fin(cs); fail e } }
-                        tv.store.sql_fin(cs)
+                        } catch { e => { tv.store.v_fin(mut v, cs2_sql, cs, false); fail e } }
+                        tv.store.v_fin(mut v, cs2_sql, cs, true)
                         tot_ins += sr.inserted; tot_quar += sr.quarantined; tot_unk += sr.unknown; tot_tomb += sr.tombstoned
                     }
                     std.Result.Ok(())
@@ -575,7 +578,7 @@ pub fn cmd_ingest(
                     .Ok(()) => (),
                     .Err(e) => {
                         errors += 1
-                        if fail_fast { fail e }
+                        if v.poisoned || fail_fast { fail e }
                     },
                 }
                 i += 1
@@ -593,7 +596,7 @@ pub fn cmd_ingest(
             tv.store.sql_fin(ru)
 
             if do_rebuild && (tot_ins > 0 || force_rescan) {
-                let rb = tv.ops.rebuild_derived(v, false, false, false)
+                let rb = tv.ops.rebuild_derived(mut v, false, false, false)
                 if rb.code != 0 { fail tv.domain.TvError.Db("derived rebuild failed: ${rb.err_output}") }
             }
         } catch { e => { tv.store.vault_close(mut v); fail e } }

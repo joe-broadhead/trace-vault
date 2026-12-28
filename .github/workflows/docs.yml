@@ -23,6 +23,10 @@ on:
       - "CONTRIBUTING.md"
       - "CODE_OF_CONDUCT.md"
       - "GOVERNANCE.md"
+      - "SUPPORT.md"
+      - "SECURITY.md"
+      - "RELEASE_NOTES.md"
+      - "THIRD_PARTY_NOTICES.md"
       - ".github/workflows/docs.yml"
   push:
     branches: [master]
@@ -35,6 +39,10 @@ on:
       - "CONTRIBUTING.md"
       - "CODE_OF_CONDUCT.md"
       - "GOVERNANCE.md"
+      - "SUPPORT.md"
+      - "SECURITY.md"
+      - "RELEASE_NOTES.md"
+      - "THIRD_PARTY_NOTICES.md"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 

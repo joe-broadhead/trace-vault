@@ -109,7 +109,7 @@ static int split_parent_file(const char *full, char *dir, size_t dcap, const cha
 static int64_t read_fd_b(int fd, size_t max_b, int32_t owner_only, uint8_t *out, size_t cap) {
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
-    if (owner_only && ((st.st_mode & 0077) != 0 || st.st_uid != getuid())) return -3;
+    if (owner_only && ((st.st_mode & 0077) != 0 || st.st_uid != geteuid())) return -3;
     if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)max_b) return -2;
     size_t sz = (size_t)st.st_size;
     if (cap < sz) return (int64_t)sz;
@@ -134,8 +134,11 @@ int32_t tv_px_mkdir_0700(const uint8_t *p, size_t n) {
         b[i] = '/';
     }
     if (lstat(b, &st) != 0 && (mkdir(b, (mode_t)0700) != 0 && errno != EEXIST)) return -1;
-    if (lstat(b, &st) != 0 || !S_ISDIR(st.st_mode)) return -1;
-    return chmod(b, (mode_t)0700) == 0 ? 0 : -1;
+    int dfd = open(b, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return -1;
+    int ok = fstat(dfd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && fchmod(dfd, (mode_t)0700) == 0;
+    close(dfd);
+    return ok ? 0 : -1;
 }
 
 int32_t tv_px_lstat(const uint8_t *p, size_t n, int64_t *m, size_t mn) {
@@ -168,9 +171,46 @@ int64_t tv_px_read_file_nofollow(const uint8_t *p, size_t n, size_t max_b, int32
 int32_t tv_px_write_atomic_0600(const uint8_t *p, size_t n, const uint8_t *d, size_t dn, int32_t excl) {
     char b[4096], dir[4096]; const char *leaf = NULL;
     if (dup_p(p, n, b, sizeof b) != 0 || split_parent_file(b, dir, sizeof dir, &leaf) != 0 || !leaf[0]) return -1;
-    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd < 0) return -1;
     int rc = write_at_0600(dfd, leaf, d, dn, excl); close(dfd); return rc;
+}
+int32_t tv_px_atomic_open_0600(const uint8_t *p, size_t n, int32_t *out_fds, size_t fds_n, uint8_t *tmp_out, size_t tmp_cap) {
+    char b[4096], dir[4096], tmp[64]; const char *leaf = NULL; uint64_t rnd = 0;
+    if (!out_fds || fds_n < 2 || !tmp_out) return -1;
+    out_fds[0] = -1; out_fds[1] = -1;
+    if (dup_p(p, n, b, sizeof b) != 0 || split_parent_file(b, dir, sizeof dir, &leaf) != 0 || !leaf[0]) return -1;
+    if (rand_u64(&rnd) != 0) return -1;
+    int tn = snprintf(tmp, sizeof tmp, ".tmp.%016llx", (unsigned long long)rnd);
+    if (tn <= 0 || (size_t)tn >= tmp_cap) return -1;
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return -1;
+    int fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)0600);
+    if (fd < 0) { close(dfd); return -1; }
+    if (fchmod(fd, (mode_t)0600) != 0) { close(fd); (void)unlinkat(dfd, tmp, 0); close(dfd); return -1; }
+    memcpy(tmp_out, tmp, (size_t)tn);
+    out_fds[0] = (int32_t)fd; out_fds[1] = (int32_t)dfd;
+    return (int32_t)tn;
+}
+int32_t tv_px_write_fd(int32_t fd, const uint8_t *d, size_t n) {
+    return (fd >= 0 && (n == 0 || write_all((int)fd, d, n) == 0)) ? 0 : -1;
+}
+int32_t tv_px_atomic_commit_0600(int32_t fd, int32_t dfd, const uint8_t *p, size_t n, const uint8_t *tmp, size_t tn) {
+    char b[4096], dir[4096], tb[64]; const char *leaf = NULL;
+    if (fd < 0 || dfd < 0) { if (fd >= 0) close(fd); if (dfd >= 0) close(dfd); return -1; }
+    if (dup_p(tmp, tn, tb, sizeof tb) != 0) { close(fd); close(dfd); return -1; }
+    int ok = dup_p(p, n, b, sizeof b) == 0 && split_parent_file(b, dir, sizeof dir, &leaf) == 0 && leaf[0] && fsync(fd) == 0;
+    if (close(fd) != 0) ok = 0;
+    if (ok && renameat(dfd, tb, dfd, leaf) != 0) ok = 0;
+    if (!ok) (void)unlinkat(dfd, tb, 0);
+    else if (fsync(dfd) != 0) ok = 0;
+    close(dfd);
+    return ok ? 0 : -1;
+}
+void tv_px_atomic_abort(int32_t fd, int32_t dfd, const uint8_t *tmp, size_t tn) {
+    char tb[64];
+    if (fd >= 0) close((int)fd);
+    if (dfd >= 0) { if (dup_p(tmp, tn, tb, sizeof tb) == 0) (void)unlinkat((int)dfd, tb, 0); close((int)dfd); }
 }
 int64_t tv_px_openat_read(const uint8_t *dir, size_t dn, const uint8_t *rel, size_t rn, size_t max_b, uint8_t *out, size_t cap) {
     char db[4096], rb[1024]; const char *leaf = NULL;
@@ -226,7 +266,7 @@ int32_t tv_px_rename(const uint8_t *s, size_t sn, const uint8_t *d, size_t dn) {
     char sb[4096], db[4096], pdir[4096]; const char *leaf = NULL;
     if (dup_p(s, sn, sb, sizeof sb) != 0 || dup_p(d, dn, db, sizeof db) != 0 || rename(sb, db) != 0) return -1;
     if (split_parent_file(db, pdir, sizeof pdir, &leaf) != 0) return -1;
-    int dfd = open(pdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int dfd = open(pdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dfd < 0) return -1;
     int rc = fsync(dfd); close(dfd); return rc == 0 ? 0 : -1;
 }
@@ -249,10 +289,11 @@ int32_t tv_px_flock_open(const uint8_t *p, size_t n, int32_t excl) {
     if (dup_p(p, n, b, sizeof b) != 0) return -1;
     int fd = open(b, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, (mode_t)0600);
     if (fd < 0) return -1;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return -1; }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid()) { close(fd); return -1; }
     if (flock(fd, (excl ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0) {
         int e = errno; close(fd); return (e == EWOULDBLOCK || e == EAGAIN) ? -2 : -1;
     }
+    if (fchmod(fd, (mode_t)0600) != 0) { (void)flock(fd, LOCK_UN); close(fd); return -1; }
     return (int32_t)fd;
 }
 void tv_px_flock_close(int32_t fd) { if (fd >= 0) { (void)flock((int)fd, LOCK_UN); close((int)fd); } }

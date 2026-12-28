@@ -107,6 +107,18 @@ pub fn sql_col_opt_str(st: u64, col: i32) -> Option<str> needs { tv.native.TvSys
     else { .Some(sql_col_str(st, col)) }
 }
 
+pub fn sql_col_copy_into(st: u64, col: i32, mut scratch: Vec<u8>) -> u64 needs { tv.native.TvSys } {
+    if tv.native.TvSys.sql_col_type(st, col) == tv.domain.SQL_NULL { return 0 }
+    let nb = tv.native.TvSys.sql_col_bytes(st, col)
+    if nb <= 0 { return 0 }
+    let n = nb.to_u64()
+    if n > scratch.len() {
+        scratch = Vec.filled<u8>(n, 0u8)
+    }
+    let got = tv.native.TvSys.sql_col_copy(st, col, mut scratch.items.slice_mut(0, n))
+    if got <= 0 { 0 } else { got.to_u64() }
+}
+
 pub fn sql_scalar_i64(db: u64, sql: str) -> i64 needs { tv.native.TvSys } fails { tv.domain.TvError } {
     let st = sql_prepare(db, sql)?
     let res = try {
@@ -243,6 +255,52 @@ pub fn px_write_atomic_0600(path: str, data: [u8], create_excl: bool) needs { tv
     if rc != 0 { fail tv.domain.TvError.Io("atomic write failed: ${path}") }
 }
 
+pub struct AtomicWriter {
+    fd: i32,
+    dfd: i32,
+    path: str,
+    tmp: Vec<u8>,
+    tmp_len: u64,
+    open: bool,
+}
+
+pub fn atomic_open_0600(path: str) -> AtomicWriter needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let pb: [u8] = path
+    let fds = Vec.filled<i32>(2, -1i32)
+    let tmp = Vec.filled<u8>(64, 0u8)
+    let tn = tv.native.TvSys.px_atomic_open_0600(pb, mut fds.items.slice_mut(0, 2), mut tmp.items.slice_mut(0, 64))
+    if tn <= 0 || fds[0] < 0 || fds[1] < 0 {
+        fail tv.domain.TvError.Io("atomic temp open failed: ${path}")
+    }
+    AtomicWriter { fd: fds[0], dfd: fds[1], path: path.clone(), tmp, tmp_len: tn.to_u64(), open: true }
+}
+
+pub fn atomic_write(w: AtomicWriter, data: [u8]) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    if !w.open { fail tv.domain.TvError.Io("atomic writer already closed: ${w.path}") }
+    if data.len() == 0 { return }
+    if tv.native.TvSys.px_write_fd(w.fd, data) != 0 {
+        fail tv.domain.TvError.Io("atomic temp write failed: ${w.path}")
+    }
+}
+
+pub fn atomic_commit(mut w: AtomicWriter) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    if !w.open { fail tv.domain.TvError.Io("atomic writer already closed: ${w.path}") }
+    w.open = false
+    let pb: [u8] = w.path
+    let rc = tv.native.TvSys.px_atomic_commit_0600(w.fd, w.dfd, pb, w.tmp.view_of()[0..w.tmp_len])
+    w.fd = -1
+    w.dfd = -1
+    if rc != 0 { fail tv.domain.TvError.Io("atomic commit failed: ${w.path}") }
+}
+
+pub fn atomic_abort(mut w: AtomicWriter) needs { tv.native.TvSys } {
+    if !w.open { return }
+    w.open = false
+    tv.native.TvSys.px_atomic_abort(w.fd, w.dfd, w.tmp.view_of()[0..w.tmp_len])
+    w.fd = -1
+    w.dfd = -1
+}
+
 pub fn px_openat_read(dir: str, rel: str, max_bytes: u64) -> Vec<u8> needs { tv.native.TvSys } fails { tv.domain.TvError } {
     let db: [u8] = dir
     let rb: [u8] = rel
@@ -376,10 +434,14 @@ pub fn load_master_key_opt(vault_dir: str) -> Option<Vec<u8>> needs { std.sys.En
     let kp = key_file_path(vault_dir)
     if !px_exists(kp) { return .None }
     let raw = px_read_nofollow(kp, 4096, true)?
-    let key = parse_master_key_bytes(raw.view_of())?
-    let r = raw
-    tv.native.TvSys.crypto_cleanse(mut r.items.slice_mut(0, r.len()))
-    .Some(key)
+    let parsed: std.Result<Vec<u8>, tv.domain.TvError> = try {
+        .Ok(parse_master_key_bytes(raw.view_of())?)
+    } catch { e => .Err(e) }
+    tv.native.TvSys.crypto_cleanse(mut raw.items.slice_mut(0, raw.len()))
+    match parsed {
+        .Ok(key) => .Some(key),
+        .Err(e) => fail e,
+    }
 }
 
 pub fn make_aad(vault_id: str, obj_id: str, content_hash: str, alg: str) -> str {
@@ -405,6 +467,161 @@ pub fn aead_decrypt(key: [u8], aad: str, ct: [u8]) -> Vec<u8> needs { tv.native.
     out
 }
 
+// ---- Per-connection 64-slot prepared-statement LRU cache (pure Blood, 0 C LOC) ----
+
+pub const STMT_CACHE_CAP: u64 = 64
+const STMT_HASH_SEED: u64 = 0x74765f73746d7431u64
+
+struct StmtSlot {
+    sql: str,
+    hash: u64,
+    st: u64,
+    prev: i32,
+    next: i32,
+    occupied: bool,
+}
+
+pub struct StmtCache {
+    slots: Vec<StmtSlot>,
+    head: i32,
+    tail: i32,
+    live: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+pub fn new_stmt_cache() -> StmtCache {
+    let slots = Vec.with_capacity<StmtSlot>(STMT_CACHE_CAP)
+    let i: u64 = 0
+    while i < STMT_CACHE_CAP {
+        slots.push(StmtSlot { sql: "", hash: 0, st: 0, prev: -1, next: -1, occupied: false })
+        i += 1
+    }
+    StmtCache { slots, head: -1, tail: -1, live: 0, hits: 0, misses: 0, evictions: 0 }
+}
+
+fn stmt_unlink(mut c: StmtCache, idx: i32) {
+    let ui = idx.to_u64()
+    let p = c.slots[ui].prev
+    let n = c.slots[ui].next
+    if p >= 0 { c.slots[p.to_u64()].next = n } else { c.head = n }
+    if n >= 0 { c.slots[n.to_u64()].prev = p } else { c.tail = p }
+    c.slots[ui].prev = -1
+    c.slots[ui].next = -1
+}
+
+pub fn stmt_cache_close_all(mut c: StmtCache) needs { tv.native.TvSys } {
+    let i: u64 = 0
+    while i < c.slots.len() {
+        if c.slots[i].occupied && c.slots[i].st != 0 {
+            sql_fin(c.slots[i].st)
+        }
+        c.slots[i].st = 0
+        c.slots[i].sql = ""
+        c.slots[i].hash = 0
+        c.slots[i].prev = -1
+        c.slots[i].next = -1
+        c.slots[i].occupied = false
+        i += 1
+    }
+    c.head = -1
+    c.tail = -1
+    c.live = 0
+}
+
+pub fn stmt_checkout(db: u64, mut c: StmtCache, sql: str) -> u64 needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let sb: [u8] = sql
+    let h = std.hash.wyhash(sb, STMT_HASH_SEED)
+    let cur = c.head
+    while cur >= 0 {
+        let ui = cur.to_u64()
+        if c.slots[ui].occupied && c.slots[ui].hash == h && c.slots[ui].sql == sql {
+            stmt_unlink(mut c, cur)
+            let st = c.slots[ui].st
+            c.slots[ui].st = 0
+            c.slots[ui].sql = ""
+            c.slots[ui].hash = 0
+            c.slots[ui].occupied = false
+            if c.live > 0 { c.live -= 1 }
+            c.hits += 1
+            return st
+        }
+        cur = c.slots[ui].next
+    }
+    c.misses += 1
+    sql_prepare(db, sql)?
+}
+
+pub fn stmt_checkin(mut c: StmtCache, sql: str, st: u64, ok: bool, poisoned: bool) needs { tv.native.TvSys } {
+    if st == 0 { return }
+    if !ok || poisoned {
+        sql_fin(st)
+        return
+    }
+    if tv.native.TvSys.sql_reset(st) != 0 {
+        sql_fin(st)
+        return
+    }
+    let sb: [u8] = sql
+    let h = std.hash.wyhash(sb, STMT_HASH_SEED)
+    // Deduplicate if the same SQL was already checked back in by a nested caller
+    let cur = c.head
+    while cur >= 0 {
+        let ui = cur.to_u64()
+        if c.slots[ui].occupied && c.slots[ui].hash == h && c.slots[ui].sql == sql {
+            sql_fin(st)
+            return
+        }
+        cur = c.slots[ui].next
+    }
+    let free_idx: i32 = -1
+    if c.live >= STMT_CACHE_CAP && c.tail >= 0 {
+        let t = c.tail
+        stmt_unlink(mut c, t)
+        let tu = t.to_u64()
+        if c.slots[tu].st != 0 { sql_fin(c.slots[tu].st) }
+        c.slots[tu].st = 0
+        c.slots[tu].sql = ""
+        c.slots[tu].occupied = false
+        if c.live > 0 { c.live -= 1 }
+        c.evictions += 1
+        free_idx = t
+    } else {
+        let i: u64 = 0
+        while i < c.slots.len() {
+            if !c.slots[i].occupied { free_idx = i.to_i32(); break }
+            i += 1
+        }
+    }
+    if free_idx < 0 {
+        sql_fin(st)
+        return
+    }
+    let fu = free_idx.to_u64()
+    c.slots[fu].sql = sql.clone()
+    c.slots[fu].hash = h
+    c.slots[fu].st = st
+    c.slots[fu].prev = -1
+    c.slots[fu].next = c.head
+    c.slots[fu].occupied = true
+    if c.head >= 0 {
+        c.slots[c.head.to_u64()].prev = free_idx
+    } else {
+        c.tail = free_idx
+    }
+    c.head = free_idx
+    c.live += 1
+}
+
+// ---- CommitUnknown / Poisoned durability guard ----
+
+pub enum CommitOutcome {
+    Committed,
+    RolledBack,
+    CommitUnknown(str),
+}
+
 // ---- Vault handle ----
 
 pub struct Vault {
@@ -417,6 +634,141 @@ pub struct Vault {
     pub enc_alg: str,
     pub allow_plaintext_fts: bool,
     pub key: Vec<u8>,
+    pub poisoned: bool,
+    pub commit_unknown: bool,
+    pub stmts: StmtCache,
+}
+
+pub fn ensure_not_poisoned(v: Vault) fails { tv.domain.TvError } {
+    if v.poisoned {
+        fail tv.domain.TvError.Db("vault handle poisoned after ambiguous commit/rollback failure; close and reopen")
+    }
+}
+
+pub fn begin_immediate(mut v: Vault) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    ensure_not_poisoned(v)?
+    sql_exec(v.db, "BEGIN IMMEDIATE;")?
+}
+
+pub fn rollback_checked(mut v: Vault) -> bool needs { tv.native.TvSys } {
+    if tv.native.TvSys.sql_in_tx(v.db) == 0 { return true }
+    let rb: [u8] = "ROLLBACK;"
+    if tv.native.TvSys.sql_exec(v.db, rb) == 0 {
+        return true
+    }
+    v.poisoned = true
+    v.commit_unknown = true
+    stmt_cache_close_all(mut v.stmts)
+    false
+}
+
+pub fn commit_checked(mut v: Vault) -> CommitOutcome needs { tv.native.TvSys } {
+    if v.poisoned {
+        return .CommitUnknown("vault handle already poisoned")
+    }
+    let cb: [u8] = "COMMIT;"
+    let rc = tv.native.TvSys.sql_exec(v.db, cb)
+    if rc == 0 { return .Committed }
+    let msg = sql_errmsg(v.db)
+    if tv.native.TvSys.sql_in_tx(v.db) == 1 {
+        let rb: [u8] = "ROLLBACK;"
+        if tv.native.TvSys.sql_exec(v.db, rb) == 0 {
+            return .RolledBack
+        }
+        let rb_msg = sql_errmsg(v.db)
+        v.poisoned = true
+        v.commit_unknown = true
+        stmt_cache_close_all(mut v.stmts)
+        return .CommitUnknown("COMMIT failed (${msg}) and ROLLBACK failed (${rb_msg})")
+    }
+    v.poisoned = true
+    v.commit_unknown = true
+    stmt_cache_close_all(mut v.stmts)
+    .CommitUnknown("COMMIT exited transaction ambiguously (${msg})")
+}
+
+pub fn commit_or_fail(mut v: Vault) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    match commit_checked(mut v) {
+        .Committed => (),
+        .RolledBack => fail tv.domain.TvError.Db("commit failed and rolled back cleanly"),
+        .CommitUnknown(m) => fail tv.domain.TvError.Db("commit unknown (vault poisoned): ${m}"),
+    }
+}
+
+pub fn v_prepare(mut v: Vault, sql: str) -> u64 needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    ensure_not_poisoned(v)?
+    stmt_checkout(v.db, mut v.stmts, sql)?
+}
+
+pub fn v_fin(mut v: Vault, sql: str, st: u64, ok: bool) needs { tv.native.TvSys } {
+    stmt_checkin(mut v.stmts, sql, st, ok, v.poisoned)
+}
+
+pub fn v_scalar_i64(mut v: Vault, sql: str) -> i64 needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let st = v_prepare(mut v, sql)?
+    let res = try {
+        if sql_step(v.db, st)? { tv.native.TvSys.sql_col_i64(st, 0) } else { 0i64 }
+    } catch { e => { v_fin(mut v, sql, st, false); fail e } }
+    v_fin(mut v, sql, st, true)
+    res
+}
+
+pub fn v_scalar_str_p1(mut v: Vault, sql: str, p1: str) -> Option<str> needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let st = v_prepare(mut v, sql)?
+    let res = try {
+        sql_bind_text(st, 1, p1)?
+        if sql_step(v.db, st)? { sql_col_opt_str(st, 0) } else { .None }
+    } catch { e => { v_fin(mut v, sql, st, false); fail e } }
+    v_fin(mut v, sql, st, true)
+    res
+}
+
+pub fn v_exec_del_p1(mut v: Vault, sql: str, p1: str) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let st = v_prepare(mut v, sql)?
+    try { sql_bind_text(st, 1, p1)?; sql_step_done(v.db, st)? } catch { e => { v_fin(mut v, sql, st, false); fail e } }
+    v_fin(mut v, sql, st, true)
+}
+
+pub fn v_meta_get(mut v: Vault, tbl: str, key: str) -> Option<str> needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    if tbl != "meta" && tbl != "vault_config" && tbl != "encryption_meta" {
+        fail tv.domain.TvError.Db("invalid metadata table")
+    }
+    let sql = "SELECT value FROM ${tbl} WHERE key = ?1"
+    let st = v_prepare(mut v, sql)?
+    let res = try {
+        sql_bind_text(st, 1, key)?
+        if sql_step(v.db, st)? { sql_col_opt_str(st, 0) } else { .None }
+    } catch { e => { v_fin(mut v, sql, st, false); fail e } }
+    v_fin(mut v, sql, st, true)
+    res
+}
+
+pub fn v_meta_set(mut v: Vault, tbl: str, key: str, val: str) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    if tbl != "meta" && tbl != "vault_config" && tbl != "encryption_meta" {
+        fail tv.domain.TvError.Db("invalid metadata table")
+    }
+    let sql = "INSERT OR REPLACE INTO ${tbl}(key, value) VALUES(?1, ?2)"
+    let st = v_prepare(mut v, sql)?
+    try {
+        sql_bind_text(st, 1, key)?
+        sql_bind_text(st, 2, val)?
+        sql_step_done(v.db, st)?
+    } catch { e => { v_fin(mut v, sql, st, false); fail e } }
+    v_fin(mut v, sql, st, true)
+}
+
+pub fn v_audit(mut v: Vault, action: str, details_json: str) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let now = tv.domain.now_rfc3339_ms()
+    let red = tv.redact.redact_text(details_json, false, 4096)
+    let sql = "INSERT INTO audit_log(at, action, actor, details_json, redacted) VALUES(?1, ?2, 'local', ?3, 1)"
+    let st = v_prepare(mut v, sql)?
+    try {
+        sql_bind_text(st, 1, now)?
+        sql_bind_text(st, 2, action)?
+        sql_bind_text(st, 3, red)?
+        sql_step_done(v.db, st)?
+    } catch { e => { v_fin(mut v, sql, st, false); fail e } }
+    v_fin(mut v, sql, st, true)
 }
 
 pub fn db_meta_get(db: u64, tbl: str, key: str) -> Option<str> needs { tv.native.TvSys } fails { tv.domain.TvError } {
@@ -473,21 +825,31 @@ fn migrate_db(db: u64) needs { tv.native.TvSys } fails { tv.domain.TvError } {
         if ver < 5 { sql_exec(db, MIGRATION_V5)? }
         sql_exec(db, "PRAGMA user_version=5; COMMIT;")?
     } catch { e => {
-        let _ = try { sql_exec(db, "ROLLBACK;")? } catch { _ => () }
+        if tv.native.TvSys.sql_in_tx(db) == 1 {
+            let rb: [u8] = "ROLLBACK;"
+            if tv.native.TvSys.sql_exec(db, rb) != 0 {
+                let rbm = sql_errmsg(db)
+                fail tv.domain.TvError.Db("${tv.domain.error_message(e)} (ROLLBACK failed: ${rbm})")
+            }
+        }
         fail e
     } }
 }
 
-pub fn drain_blob_outbox(v: Vault) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+pub fn drain_blob_outbox(mut v: Vault) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    ensure_not_poisoned(v)?
     let blobs_dir = "${v.vault_dir}/blobs"
     let pending = Vec.new<OutboxRow>()
-    let st = sql_prepare(v.db, "SELECT hash_hex, path FROM blob_delete_outbox WHERE state='pending'")?
+    let q_sql = "SELECT hash_hex, path FROM blob_delete_outbox WHERE state='pending'"
+    let st = v_prepare(mut v, q_sql)?
     try {
         while sql_step(v.db, st)? {
             pending.push(OutboxRow { hash_hex: sql_col_str(st, 0), rel_path: sql_col_str(st, 1) })
         }
-    } catch { e => { sql_fin(st); fail e } }
-    sql_fin(st)
+    } catch { e => { v_fin(mut v, q_sql, st, false); fail e } }
+    v_fin(mut v, q_sql, st, true)
+    let del_sql = "DELETE FROM blob_delete_outbox WHERE hash_hex=?1"
+    let upd_sql = "UPDATE blob_delete_outbox SET state='failed', last_error='unlink failed or invalid rel path' WHERE hash_hex=?1"
     let i: u64 = 0
     while i < pending.len() {
         let row = pending[i]
@@ -499,13 +861,13 @@ pub fn drain_blob_outbox(v: Vault) needs { tv.native.TvSys } fails { tv.domain.T
             false
         }
         if ok {
-            let ds = sql_prepare(v.db, "DELETE FROM blob_delete_outbox WHERE hash_hex=?1")?
-            try { sql_bind_text(ds, 1, row.hash_hex)?; sql_step_done(v.db, ds)? } catch { e => { sql_fin(ds); fail e } }
-            sql_fin(ds)
+            let ds = v_prepare(mut v, del_sql)?
+            try { sql_bind_text(ds, 1, row.hash_hex)?; sql_step_done(v.db, ds)? } catch { e => { v_fin(mut v, del_sql, ds, false); fail e } }
+            v_fin(mut v, del_sql, ds, true)
         } else {
-            let us = sql_prepare(v.db, "UPDATE blob_delete_outbox SET state='failed', last_error='unlink failed or invalid rel path' WHERE hash_hex=?1")?
-            try { sql_bind_text(us, 1, row.hash_hex)?; sql_step_done(v.db, us)? } catch { e => { sql_fin(us); fail e } }
-            sql_fin(us)
+            let us = v_prepare(mut v, upd_sql)?
+            try { sql_bind_text(us, 1, row.hash_hex)?; sql_step_done(v.db, us)? } catch { e => { v_fin(mut v, upd_sql, us, false); fail e } }
+            v_fin(mut v, upd_sql, us, true)
         }
         i += 1
     }
@@ -517,6 +879,7 @@ struct OutboxRow {
 }
 
 pub fn vault_close(mut v: Vault) needs { tv.native.TvSys } {
+    stmt_cache_close_all(mut v.stmts)
     if v.db != 0 {
         let _ = tv.native.TvSys.sql_close(v.db)
         v.db = 0
@@ -632,16 +995,17 @@ pub fn vault_open(vault_dir: str, read_only: bool) -> Vault needs { std.sys.Env,
         .Some(v) => v == "1" || v == "true",
         .None => false,
     }
-    let v = Vault { db, vault_dir: vault_dir.clone(), db_path, lock_fd, vault_id: vid, encrypted, enc_alg, allow_plaintext_fts: allow_fts, key }
+    let v = Vault { db, vault_dir: vault_dir.clone(), db_path, lock_fd, vault_id: vid, encrypted, enc_alg, allow_plaintext_fts: allow_fts, key, poisoned: false, commit_unknown: false, stmts: new_stmt_cache() }
     if !read_only {
-        try { drain_blob_outbox(v)? } catch { e => { vault_close(mut v); fail e } }
+        try { drain_blob_outbox(mut v)? } catch { e => { vault_close(mut v); fail e } }
     }
     v
 }
 
 // ---- Relative-path blob store (<hh>/<sha256>) ----
 
-pub fn store_blob(v: Vault, hash_hex: str, aad_obj_id: str, data: [u8], allow_zstd: bool) -> str needs { tv.native.TvSys } fails { tv.domain.TvError } {
+pub fn store_blob(mut v: Vault, hash_hex: str, aad_obj_id: str, data: [u8], allow_zstd: bool) -> str needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    ensure_not_poisoned(v)?
     let rel = tv.domain.rel_blob_path(hash_hex)?
     let blobs_dir = "${v.vault_dir}/blobs"
     let comp: Option<str> = .None
@@ -667,7 +1031,8 @@ pub fn store_blob(v: Vault, hash_hex: str, aad_obj_id: str, data: [u8], allow_zs
     let wrc = px_openat_write_0600(blobs_dir, rel, write_bytes, true)?
     let _ = wrc
     let now = tv.domain.now_rfc3339_ms()
-    let st = sql_prepare(v.db, "INSERT OR IGNORE INTO blobs(hash_algo,hash_hex,size_bytes,compression,path,created_at) VALUES('sha256',?1,?2,?3,?4,?5)")?
+    let ins_sql = "INSERT OR IGNORE INTO blobs(hash_algo,hash_hex,size_bytes,compression,path,created_at) VALUES('sha256',?1,?2,?3,?4,?5)"
+    let st = v_prepare(mut v, ins_sql)?
     try {
         sql_bind_text(st, 1, hash_hex)?
         sql_bind_i64(st, 2, data.len().to_i64())?
@@ -675,8 +1040,8 @@ pub fn store_blob(v: Vault, hash_hex: str, aad_obj_id: str, data: [u8], allow_zs
         sql_bind_text(st, 4, rel)?
         sql_bind_text(st, 5, now)?
         sql_step_done(v.db, st)?
-    } catch { e => { sql_fin(st); fail e } }
-    sql_fin(st)
+    } catch { e => { v_fin(mut v, ins_sql, st, false); fail e } }
+    v_fin(mut v, ins_sql, st, true)
     rel
 }
 
@@ -710,10 +1075,10 @@ pub fn read_blob_plain(v: Vault, hash_hex: str, rel: str, comp: Option<str>, aad
 
 // Store an event payload: encrypted blob ref when vault.encrypted (zero plaintext in SQLite!), else verbatim.
 // Note: when encrypted, uses blob hash_hex as aad_obj_id so read_blob_plain with hash_hex matches deterministically.
-pub fn encode_event_payload(v: Vault, payload_json: str, content_hash: str) -> str needs { tv.native.TvSys } fails { tv.domain.TvError } {
+pub fn encode_event_payload(mut v: Vault, payload_json: str, content_hash: str) -> str needs { tv.native.TvSys } fails { tv.domain.TvError } {
     if !v.encrypted { return payload_json.clone() }
     let pb: [u8] = payload_json
-    let rel = store_blob(v, content_hash, content_hash, pb, false)?
+    let rel = store_blob(mut v, content_hash, content_hash, pb, false)?
     "{\"alg\":\"aes-256-gcm-v2\",\"blob_ref\":${tv.domain.json_quote(rel)},\"bytes\":${pb.len()},\"hash_hex\":${tv.domain.json_quote(content_hash)}}"
 }
 
@@ -797,20 +1162,21 @@ pub struct BatchStats {
     pub tombstoned: i64,
 }
 
-fn is_tombstoned(db: u64, kind: str, entity_id: str) -> bool needs { tv.native.TvSys } fails { tv.domain.TvError } {
-    let st = sql_prepare(db, "SELECT 1 FROM tombstones WHERE entity_kind=?1 AND entity_id=?2 LIMIT 1")?
+fn v_is_tombstoned(mut v: Vault, kind: str, entity_id: str) -> bool needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let sql = "SELECT 1 FROM tombstones WHERE entity_kind=?1 AND entity_id=?2 LIMIT 1"
+    let st = v_prepare(mut v, sql)?
     let hit = try {
         sql_bind_text(st, 1, kind)?
         sql_bind_text(st, 2, entity_id)?
-        sql_step(db, st)?
-    } catch { e => { sql_fin(st); fail e } }
-    sql_fin(st)
+        sql_step(v.db, st)?
+    } catch { e => { v_fin(mut v, sql, st, false); fail e } }
+    v_fin(mut v, sql, st, true)
     hit
 }
 
-fn merge_session_logical_id(db: u64, sess_id: str, logical_id: str) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+fn v_merge_session_logical_id(mut v: Vault, sess_id: str, logical_id: str) needs { tv.native.TvSys } fails { tv.domain.TvError } {
     if logical_id.len() == 0 { return }
-    let cur = sql_scalar_str_p1(db, "SELECT metadata_json FROM sessions WHERE id=?1", sess_id)? ?? "{}"
+    let cur = v_scalar_str_p1(mut v, "SELECT metadata_json FROM sessions WHERE id=?1", sess_id)? ?? "{}"
     let cur_obj = if cur.len() > 0 { cur } else { "{}" }
     let merged = try {
         let doc = std.json.Value.parse(cur_obj)?
@@ -822,13 +1188,14 @@ fn merge_session_logical_id(db: u64, sess_id: str, logical_id: str) needs { tv.n
             .None => set_json_str_field(cur_obj, "logical_session_id", logical_id),
         }
     } catch { _ => "{\"logical_session_id\":${tv.domain.json_quote(logical_id)}}" }
-    let us = sql_prepare(db, "UPDATE sessions SET metadata_json=?1 WHERE id=?2")?
+    let us_sql = "UPDATE sessions SET metadata_json=?1 WHERE id=?2"
+    let us = v_prepare(mut v, us_sql)?
     try {
         sql_bind_text(us, 1, merged)?
         sql_bind_text(us, 2, sess_id)?
-        sql_step_done(db, us)?
-    } catch { e => { sql_fin(us); fail e } }
-    sql_fin(us)
+        sql_step_done(v.db, us)?
+    } catch { e => { v_fin(mut v, us_sql, us, false); fail e } }
+    v_fin(mut v, us_sql, us, true)
 }
 
 pub fn sql_scalar_str_p1(db: u64, sql: str, p1: str) -> Option<str> needs { tv.native.TvSys } fails { tv.domain.TvError } {
@@ -856,7 +1223,7 @@ fn set_json_str_field(obj_json: str, k: str, v: str) -> str {
 // Atomic batch + optional source_cursor update inside ONE BEGIN IMMEDIATE ... COMMIT!
 // If ANY statement fails, rolls back completely and cursor NEVER advances (fixes TV-02!).
 pub fn commit_raw_batch(
-    v: Vault,
+    mut v: Vault,
     run_id: str,
     source_id: str,
     cursor_before: str,
@@ -870,12 +1237,25 @@ pub fn commit_raw_batch(
     pfx_key: str,
     pfx_val: str,
 ) -> BatchStats needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    ensure_not_poisoned(v)?
     let now = tv.domain.now_rfc3339_ms()
     let ins: i64 = 0
     let quar: i64 = 0
     let unk: i64 = 0
     let tomb: i64 = 0
-    sql_exec(v.db, "BEGIN IMMEDIATE;")?
+    let q_raw = "INSERT OR IGNORE INTO raw_records(id,installation_id,source_id,coordinate,content_hash_algo,content_hash_hex,native_type,parse_state,parse_reason,snapshot_id,native_id,schema_fingerprint,parser_version,ingest_run_id,observed_at,payload_kind,payload_json,native_json) VALUES(?1,?2,?3,?4,'sha256',?5,?6,?7,?8,NULL,?9,NULL,?10,?11,?12,?13,?14,?15)"
+    let q_sess = "INSERT OR IGNORE INTO sessions(id,provider,native_session_id,parent_session_id,started_at,ended_at,metadata_json,raw_record_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
+    let q_ev = "INSERT OR IGNORE INTO events(id,session_id,sequence,event_type,native_type,occurred_at,content_hash_algo,content_hash_hex,payload_json,parent_event_id,raw_record_id) VALUES(?1,?2,?3,?4,?5,?6,'sha256',?7,?8,?9,?10)"
+    let q_edge = "INSERT OR IGNORE INTO edges(id,from_id,to_id,edge_type,evidence_json,raw_record_id) VALUES(?1,?2,?3,?4,?5,?6)"
+    let q_tool = "INSERT OR IGNORE INTO tool_executions(id,session_id,call_event_id,result_event_id,tool_name,status,metadata_json,raw_record_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
+    let q_occ = "INSERT OR IGNORE INTO occurrences(id,canonical_event_id,raw_record_id,context,is_copied_ancestry) VALUES(?1,?2,?3,?4,?5)"
+    let q_q = "INSERT OR IGNORE INTO quarantine(raw_record_id,reason,details_json,created_at) VALUES(?1,?2,?3,?4)"
+    let q_chk = "SELECT COUNT(*) FROM occurrences WHERE canonical_event_id=?1"
+    let q_batch = "INSERT OR REPLACE INTO ingest_batches(id,run_id,source_id,batch_index,cursor_before,cursor_after,stats_json,committed_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)"
+    let q_cur = "INSERT OR REPLACE INTO source_cursors(source_id,position,generation,content_fingerprint,updated_at) VALUES(?1,?2,?3,?4,?5)"
+    let q_tp = "UPDATE tool_executions SET result_event_id=?1, status='completed' WHERE id=?2"
+
+    begin_immediate(mut v)?
     let st_raw: u64 = 0
     let st_sess: u64 = 0
     let st_ev: u64 = 0
@@ -884,29 +1264,22 @@ pub fn commit_raw_batch(
     let st_occ: u64 = 0
     let st_q: u64 = 0
     let st_chk: u64 = 0
+    let committed = false
     try {
-        st_raw = sql_prepare(v.db,
-            "INSERT OR IGNORE INTO raw_records(id,installation_id,source_id,coordinate,content_hash_algo,content_hash_hex,native_type,parse_state,parse_reason,snapshot_id,native_id,schema_fingerprint,parser_version,ingest_run_id,observed_at,payload_kind,payload_json,native_json) VALUES(?1,?2,?3,?4,'sha256',?5,?6,?7,?8,NULL,?9,NULL,?10,?11,?12,?13,?14,?15)")?
-        st_sess = sql_prepare(v.db,
-            "INSERT OR IGNORE INTO sessions(id,provider,native_session_id,parent_session_id,started_at,ended_at,metadata_json,raw_record_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?
-        st_ev = sql_prepare(v.db,
-            "INSERT OR IGNORE INTO events(id,session_id,sequence,event_type,native_type,occurred_at,content_hash_algo,content_hash_hex,payload_json,parent_event_id,raw_record_id) VALUES(?1,?2,?3,?4,?5,?6,'sha256',?7,?8,?9,?10)")?
-        st_edge = sql_prepare(v.db,
-            "INSERT OR IGNORE INTO edges(id,from_id,to_id,edge_type,evidence_json,raw_record_id) VALUES(?1,?2,?3,?4,?5,?6)")?
-        st_tool = sql_prepare(v.db,
-            "INSERT OR IGNORE INTO tool_executions(id,session_id,call_event_id,result_event_id,tool_name,status,metadata_json,raw_record_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?
-        st_occ = sql_prepare(v.db,
-            "INSERT OR IGNORE INTO occurrences(id,canonical_event_id,raw_record_id,context,is_copied_ancestry) VALUES(?1,?2,?3,?4,?5)")?
-        st_q = sql_prepare(v.db,
-            "INSERT OR IGNORE INTO quarantine(raw_record_id,reason,details_json,created_at) VALUES(?1,?2,?3,?4)")?
-        st_chk = sql_prepare(v.db,
-            "SELECT COUNT(*) FROM occurrences WHERE canonical_event_id=?1")?
+        st_raw = v_prepare(mut v, q_raw)?
+        st_sess = v_prepare(mut v, q_sess)?
+        st_ev = v_prepare(mut v, q_ev)?
+        st_edge = v_prepare(mut v, q_edge)?
+        st_tool = v_prepare(mut v, q_tool)?
+        st_occ = v_prepare(mut v, q_occ)?
+        st_q = v_prepare(mut v, q_q)?
+        st_chk = v_prepare(mut v, q_chk)?
 
-        let has_tombs = sql_scalar_i64(v.db, "SELECT 1 FROM tombstones LIMIT 1;")? > 0
+        let has_tombs = v_scalar_i64(mut v, "SELECT 1 FROM tombstones LIMIT 1;")? > 0
         let i: u64 = 0
         while i < recs.len() {
             let r = recs[i]
-            if has_tombs && (is_tombstoned(v.db, "raw_record", r.id)? || is_tombstoned(v.db, "source_object", source_id)?) {
+            if has_tombs && (v_is_tombstoned(mut v, "raw_record", r.id)? || v_is_tombstoned(mut v, "source_object", source_id)?) {
                 tomb += 1
                 i += 1
                 continue
@@ -915,7 +1288,7 @@ pub fn commit_raw_batch(
             let pjson = ""
             let njson: Option<str> = .None
             if r.raw_bytes.len() > tv.domain.TV_INLINE_THRESHOLD || v.encrypted {
-                let rel = store_blob(v, r.content_hash, r.content_hash, r.raw_bytes.view_of(), false)?
+                let rel = store_blob(mut v, r.content_hash, r.content_hash, r.raw_bytes.view_of(), false)?
                 pkind = "blob_ref"
                 let alg_fld = if v.encrypted { ",\"alg\":\"aes-256-gcm-v2\"" } else { "" }
                 pjson = "{\"blob\":${tv.domain.json_quote(rel)},\"hash_algo\":\"sha256\",\"hash_hex\":${tv.domain.json_quote(r.content_hash)},\"size_bytes\":${r.raw_bytes.len()}${alg_fld}}"
@@ -985,7 +1358,7 @@ pub fn commit_raw_batch(
                     sql_bind_text(st_sess, 8, r.id)?
                     sql_step_done(v.db, st_sess)?
 
-                    let stored_pj = encode_event_payload(v, if em.payload_json.len() > 0 { em.payload_json } else { "{}" }, em.content_hash)?
+                    let stored_pj = encode_event_payload(mut v, if em.payload_json.len() > 0 { em.payload_json } else { "{}" }, em.content_hash)?
                     sql_reset(st_ev)?
                     sql_bind_text(st_ev, 1, em.id)?
                     sql_bind_text(st_ev, 2, em.session_id)?
@@ -1024,7 +1397,7 @@ pub fn commit_raw_batch(
                         let evc = std.json.Cursor.new(em.evidence_json)
                         let lsid = try { evc.opt_str("logical_session_id")? } catch { _ => .None }
                         match lsid {
-                            .Some(ls) => merge_session_logical_id(v.db, em.to_id, ls)?,
+                            .Some(ls) => v_merge_session_logical_id(mut v, em.to_id, ls)?,
                             .None => (),
                         }
                     }
@@ -1048,8 +1421,7 @@ pub fn commit_raw_batch(
         if recs.len() > 0 {
             let bid = tv.domain.id_from_parts("batch", [run_id.clone(), source_id.clone(), "${batch_index}"])?
             let bs = "{\"inserted\":${ins},\"quarantined\":${quar},\"unknown\":${unk},\"tombstoned\":${tomb}}"
-            let sb = sql_prepare(v.db,
-                "INSERT OR REPLACE INTO ingest_batches(id,run_id,source_id,batch_index,cursor_before,cursor_after,stats_json,committed_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?
+            let sb = v_prepare(mut v, q_batch)?
             try {
                 sql_bind_text(sb, 1, bid)?
                 sql_bind_text(sb, 2, run_id)?
@@ -1060,13 +1432,12 @@ pub fn commit_raw_batch(
                 sql_bind_text(sb, 7, bs)?
                 sql_bind_text(sb, 8, now)?
                 sql_step_done(v.db, sb)?
-            } catch { e => { sql_fin(sb); fail e } }
-            sql_fin(sb)
+            } catch { e => { v_fin(mut v, q_batch, sb, false); fail e } }
+            v_fin(mut v, q_batch, sb, true)
         }
 
         if update_cursor {
-            let cs = sql_prepare(v.db,
-                "INSERT OR REPLACE INTO source_cursors(source_id,position,generation,content_fingerprint,updated_at) VALUES(?1,?2,?3,?4,?5)")?
+            let cs = v_prepare(mut v, q_cur)?
             try {
                 sql_bind_text(cs, 1, source_id)?
                 sql_bind_text(cs, 2, cursor_after)?
@@ -1074,12 +1445,12 @@ pub fn commit_raw_batch(
                 sql_bind_text(cs, 4, cur_fp)?
                 sql_bind_text(cs, 5, now)?
                 sql_step_done(v.db, cs)?
-            } catch { e => { sql_fin(cs); fail e } }
-            sql_fin(cs)
+            } catch { e => { v_fin(mut v, q_cur, cs, false); fail e } }
+            v_fin(mut v, q_cur, cs, true)
         }
 
         if tool_pairs.len() > 0 {
-            let tp = sql_prepare(v.db, "UPDATE tool_executions SET result_event_id=?1, status='completed' WHERE id=?2")?
+            let tp = v_prepare(mut v, q_tp)?
             try {
                 let pi: u64 = 0
                 while pi < tool_pairs.len() {
@@ -1089,23 +1460,41 @@ pub fn commit_raw_batch(
                     sql_step_done(v.db, tp)?
                     pi += 1
                 }
-            } catch { e => { sql_fin(tp); fail e } }
-            sql_fin(tp)
+            } catch { e => { v_fin(mut v, q_tp, tp, false); fail e } }
+            v_fin(mut v, q_tp, tp, true)
         }
 
         if pfx_key.len() > 0 {
-            db_meta_set(v.db, "meta", pfx_key, pfx_val)?
+            v_meta_set(mut v, "meta", pfx_key, pfx_val)?
         }
 
-        sql_exec(v.db, "COMMIT;")?
+        v_fin(mut v, q_raw, st_raw, true); st_raw = 0
+        v_fin(mut v, q_sess, st_sess, true); st_sess = 0
+        v_fin(mut v, q_ev, st_ev, true); st_ev = 0
+        v_fin(mut v, q_edge, st_edge, true); st_edge = 0
+        v_fin(mut v, q_tool, st_tool, true); st_tool = 0
+        v_fin(mut v, q_occ, st_occ, true); st_occ = 0
+        v_fin(mut v, q_q, st_q, true); st_q = 0
+        v_fin(mut v, q_chk, st_chk, true); st_chk = 0
+
+        commit_or_fail(mut v)?
+        committed = true
     } catch { e => {
-        sql_fin(st_raw); sql_fin(st_sess); sql_fin(st_ev); sql_fin(st_edge)
-        sql_fin(st_tool); sql_fin(st_occ); sql_fin(st_q); sql_fin(st_chk)
-        let _ = try { sql_exec(v.db, "ROLLBACK;")? } catch { _ => () }
+        if st_raw != 0 { v_fin(mut v, q_raw, st_raw, false) }
+        if st_sess != 0 { v_fin(mut v, q_sess, st_sess, false) }
+        if st_ev != 0 { v_fin(mut v, q_ev, st_ev, false) }
+        if st_edge != 0 { v_fin(mut v, q_edge, st_edge, false) }
+        if st_tool != 0 { v_fin(mut v, q_tool, st_tool, false) }
+        if st_occ != 0 { v_fin(mut v, q_occ, st_occ, false) }
+        if st_q != 0 { v_fin(mut v, q_q, st_q, false) }
+        if st_chk != 0 { v_fin(mut v, q_chk, st_chk, false) }
+        if !committed && !v.poisoned {
+            if !rollback_checked(mut v) {
+                fail tv.domain.TvError.Db("${tv.domain.error_message(e)} (ROLLBACK failed; vault poisoned)")
+            }
+        }
         fail e
     } }
-    sql_fin(st_raw); sql_fin(st_sess); sql_fin(st_ev); sql_fin(st_edge)
-    sql_fin(st_tool); sql_fin(st_occ); sql_fin(st_q); sql_fin(st_chk)
     BatchStats { inserted: ins, quarantined: quar, unknown: unk, tombstoned: tomb }
 }
 
@@ -1344,16 +1733,17 @@ pub fn cmd_encrypt_key(vault_dir: str, migrate: bool, allow_plaintext_fts: bool,
             if !migrate {
                 tv.native.TvSys.crypto_cleanse(mut key_bytes.items.slice_mut(0, key_bytes.len()))
                 try {
-                    sql_exec(v.db, "BEGIN IMMEDIATE;")?
-                    db_meta_set(v.db, "encryption_meta", "algorithm", tv.domain.TV_ENC_ALG_V2)?
-                    db_meta_set(v.db, "encryption_meta", "key_fingerprint", fp)?
-                    db_meta_set(v.db, "encryption_meta", "encryption_scope", "full")?
-                    db_meta_set(v.db, "encryption_meta", "allow_plaintext_fts", "0")?
-                    db_audit(v.db, "encrypt_key", "{\"algorithm\":\"aes-256-gcm-v2\",\"key_fingerprint\":\"${fp}\"}")?
-                    sql_exec(v.db, "COMMIT;")?
+                    begin_immediate(mut v)?
+                    v_meta_set(mut v, "encryption_meta", "algorithm", tv.domain.TV_ENC_ALG_V2)?
+                    v_meta_set(mut v, "encryption_meta", "key_fingerprint", fp)?
+                    v_meta_set(mut v, "encryption_meta", "encryption_scope", "full")?
+                    v_meta_set(mut v, "encryption_meta", "allow_plaintext_fts", "0")?
+                    v_audit(mut v, "encrypt_key", "{\"algorithm\":\"aes-256-gcm-v2\",\"key_fingerprint\":\"${fp}\"}")?
+                    commit_or_fail(mut v)?
                 } catch { e => {
-                    let _ = try { sql_exec(v.db, "ROLLBACK;")? } catch { _ => () }
+                    let rb_ok = if !v.poisoned { rollback_checked(mut v) } else { false }
                     if created { let kb: [u8] = kp; let _ = tv.native.TvSys.px_unlink(kb) }
+                    if !rb_ok { fail tv.domain.TvError.Db("${tv.domain.error_message(e)} (ROLLBACK failed; vault poisoned)") }
                     fail e
                 } }
                 EncKeySummary { migrated: false, blobs_written: 0, events_migrated: 0, raw_migrated: 0, fp, kp }
@@ -1494,7 +1884,7 @@ pub fn cmd_encrypt_key(vault_dir: str, migrate: bool, allow_plaintext_fts: bool,
                     write_pending_swaps_manifest(mig_bak, swaps.view_of())?
 
                     // 3. Commit all DB changes atomically (live blobs are still untouched!)
-                    sql_exec(v.db, "BEGIN IMMEDIATE;")?
+                    begin_immediate(mut v)?
                     try {
                         let st_b = sql_prepare(v.db, "INSERT OR REPLACE INTO blobs(hash_algo,hash_hex,size_bytes,compression,path,created_at) VALUES('sha256',?1,?2,'aes-256-gcm-v2',?3,?4)")?
                         try {
@@ -1549,14 +1939,16 @@ pub fn cmd_encrypt_key(vault_dir: str, migrate: bool, allow_plaintext_fts: bool,
                         }
 
                         let fts_flag = if allow_plaintext_fts { "1" } else { "0" }
-                        db_meta_set(v.db, "encryption_meta", "algorithm", tv.domain.TV_ENC_ALG_V2)?
-                        db_meta_set(v.db, "encryption_meta", "key_fingerprint", fp)?
-                        db_meta_set(v.db, "encryption_meta", "encryption_scope", "full")?
-                        db_meta_set(v.db, "encryption_meta", "allow_plaintext_fts", fts_flag)?
-                        db_audit(v.db, "encrypt_key_migrate", "{\"algorithm\":\"aes-256-gcm-v2\",\"allow_plaintext_fts\":${if allow_plaintext_fts { "true" } else { "false" }},\"blobs_written\":${wrote_blobs.len()},\"events_migrated\":${ev_updates.len()},\"key_fingerprint\":\"${fp}\",\"raw_migrated\":${raw_updates.len()}}")?
-                        sql_exec(v.db, "COMMIT;")?
+                        v_meta_set(mut v, "encryption_meta", "algorithm", tv.domain.TV_ENC_ALG_V2)?
+                        v_meta_set(mut v, "encryption_meta", "key_fingerprint", fp)?
+                        v_meta_set(mut v, "encryption_meta", "encryption_scope", "full")?
+                        v_meta_set(mut v, "encryption_meta", "allow_plaintext_fts", fts_flag)?
+                        v_audit(mut v, "encrypt_key_migrate", "{\"algorithm\":\"aes-256-gcm-v2\",\"allow_plaintext_fts\":${if allow_plaintext_fts { "true" } else { "false" }},\"blobs_written\":${wrote_blobs.len()},\"events_migrated\":${ev_updates.len()},\"key_fingerprint\":\"${fp}\",\"raw_migrated\":${raw_updates.len()}}")?
+                        commit_or_fail(mut v)?
                     } catch { e => {
-                        let _ = try { sql_exec(v.db, "ROLLBACK;")? } catch { _ => () }
+                        if !v.poisoned && !rollback_checked(mut v) {
+                            fail tv.domain.TvError.Db("${tv.domain.error_message(e)} (ROLLBACK failed; vault poisoned)")
+                        }
                         fail e
                     } }
                     std.Result.Ok(())
@@ -1589,6 +1981,7 @@ pub fn cmd_encrypt_key(vault_dir: str, migrate: bool, allow_plaintext_fts: bool,
 
                 // Clean backup staging, VACUUM to scrub freed plaintext pages, and truncate WAL!
                 cleanup_tree(mig_bak)
+                stmt_cache_close_all(mut v.stmts)
                 sql_exec(v.db, "VACUUM;")?
                 if tv.native.TvSys.sql_wal_checkpoint_truncate(v.db) != 0 {
                     fail tv.domain.TvError.Db("WAL checkpoint truncate failed after encrypt-key --migrate")
@@ -1642,27 +2035,34 @@ pub fn cmd_gc(vault_dir: str, dry_run: bool, as_json: bool) -> tv.domain.CmdResu
             removed = orphans.len().to_i64()
             if !dry_run && orphans.len() > 0 {
                 let now = tv.domain.now_rfc3339_ms()
-                sql_exec(v.db, "BEGIN IMMEDIATE;")?
+                let ins_sql = "INSERT OR IGNORE INTO blob_delete_outbox(hash_hex,path,state,enqueued_at) VALUES(?1,?2,'pending',?3)"
+                let dl_sql = "DELETE FROM blobs WHERE hash_hex=?1"
+                begin_immediate(mut v)?
                 try {
                     let i: u64 = 0
                     while i < orphans.len() {
                         let o = orphans[i]
-                        let ins = sql_prepare(v.db, "INSERT OR IGNORE INTO blob_delete_outbox(hash_hex,path,state,enqueued_at) VALUES(?1,?2,'pending',?3)")?
+                        let ins = v_prepare(mut v, ins_sql)?
                         try {
                             sql_bind_text(ins, 1, o.hash_hex)?
                             sql_bind_text(ins, 2, o.rel_path)?
                             sql_bind_text(ins, 3, now)?
                             sql_step_done(v.db, ins)?
-                        } catch { e => { sql_fin(ins); fail e } }
-                        sql_fin(ins)
-                        let dl = sql_prepare(v.db, "DELETE FROM blobs WHERE hash_hex=?1")?
-                        try { sql_bind_text(dl, 1, o.hash_hex)?; sql_step_done(v.db, dl)? } catch { e => { sql_fin(dl); fail e } }
-                        sql_fin(dl)
+                        } catch { e => { v_fin(mut v, ins_sql, ins, false); fail e } }
+                        v_fin(mut v, ins_sql, ins, true)
+                        let dl = v_prepare(mut v, dl_sql)?
+                        try { sql_bind_text(dl, 1, o.hash_hex)?; sql_step_done(v.db, dl)? } catch { e => { v_fin(mut v, dl_sql, dl, false); fail e } }
+                        v_fin(mut v, dl_sql, dl, true)
                         i += 1
                     }
-                    sql_exec(v.db, "COMMIT;")?
-                } catch { e => { let _ = try { sql_exec(v.db, "ROLLBACK;")? } catch { _ => () }; fail e } }
-                drain_blob_outbox(v)?
+                    commit_or_fail(mut v)?
+                } catch { e => {
+                    if !v.poisoned && !rollback_checked(mut v) {
+                        fail tv.domain.TvError.Db("${tv.domain.error_message(e)} (ROLLBACK failed; vault poisoned)")
+                    }
+                    fail e
+                } }
+                drain_blob_outbox(mut v)?
             }
         } catch { e => { vault_close(mut v); fail e } }
         vault_close(mut v)
@@ -1687,7 +2087,7 @@ pub fn cmd_retention(vault_dir: str, older_days: i64, dry_run: bool, as_json: bo
                 try { sql_bind_text(s2, 1, cut)?; if sql_step(v.db, s2)? { pruned_runs = tv.native.TvSys.sql_col_i64(s2, 0) } } catch { e => { sql_fin(s2); fail e } }
                 sql_fin(s2)
             } else {
-                sql_exec(v.db, "BEGIN IMMEDIATE;")?
+                begin_immediate(mut v)?
                 try {
                     // Only prune unreferenced ingest_runs and mark pruned quarantine raw_records consistently
                     let u1 = sql_prepare(v.db, "UPDATE raw_records SET parse_state='excluded', parse_reason='retention_pruned' WHERE id IN (SELECT raw_record_id FROM quarantine WHERE created_at < ?1)")?
@@ -1702,8 +2102,13 @@ pub fn cmd_retention(vault_dir: str, older_days: i64, dry_run: bool, as_json: bo
                     let d3 = sql_prepare(v.db, "DELETE FROM ingest_runs WHERE finished_at IS NOT NULL AND finished_at < ?1 AND id NOT IN (SELECT DISTINCT ingest_run_id FROM raw_records)")?
                     try { sql_bind_text(d3, 1, cut)?; sql_step_done(v.db, d3)?; pruned_runs = tv.native.TvSys.sql_changes(v.db) } catch { e => { sql_fin(d3); fail e } }
                     sql_fin(d3)
-                    sql_exec(v.db, "COMMIT;")?
-                } catch { e => { let _ = try { sql_exec(v.db, "ROLLBACK;")? } catch { _ => () }; fail e } }
+                    commit_or_fail(mut v)?
+                } catch { e => {
+                    if !v.poisoned && !rollback_checked(mut v) {
+                        fail tv.domain.TvError.Db("${tv.domain.error_message(e)} (ROLLBACK failed; vault poisoned)")
+                    }
+                    fail e
+                } }
             }
         } catch { e => { vault_close(mut v); fail e } }
         vault_close(mut v)
@@ -1737,17 +2142,23 @@ pub fn cmd_tombstones(vault_dir: str, purge_expired: bool, as_json: bool) -> tv.
                 } catch { e => { sql_fin(ps); fail e } }
                 sql_fin(ps)
                 if del_ids.len() > 0 {
-                    sql_exec(v.db, "BEGIN IMMEDIATE;")?
+                    let ds_sql = "DELETE FROM tombstones WHERE id=?1"
+                    begin_immediate(mut v)?
                     try {
                         let i: u64 = 0
                         while i < del_ids.len() {
-                            let ds = sql_prepare(v.db, "DELETE FROM tombstones WHERE id=?1")?
-                            try { sql_bind_text(ds, 1, del_ids[i])?; sql_step_done(v.db, ds)? } catch { e => { sql_fin(ds); fail e } }
-                            sql_fin(ds)
+                            let ds = v_prepare(mut v, ds_sql)?
+                            try { sql_bind_text(ds, 1, del_ids[i])?; sql_step_done(v.db, ds)? } catch { e => { v_fin(mut v, ds_sql, ds, false); fail e } }
+                            v_fin(mut v, ds_sql, ds, true)
                             i += 1
                         }
-                        sql_exec(v.db, "COMMIT;")?
-                    } catch { e => { let _ = try { sql_exec(v.db, "ROLLBACK;")? } catch { _ => () }; fail e } }
+                        commit_or_fail(mut v)?
+                    } catch { e => {
+                        if !v.poisoned && !rollback_checked(mut v) {
+                            fail tv.domain.TvError.Db("${tv.domain.error_message(e)} (ROLLBACK failed; vault poisoned)")
+                        }
+                        fail e
+                    } }
                 }
             }
             let st = sql_prepare(v.db, "SELECT id, entity_kind, entity_id, reason, deleted_at, provenance_json FROM tombstones ORDER BY deleted_at DESC")?
