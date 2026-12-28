@@ -289,6 +289,15 @@ def prepare_vault(name: str, bin_path: str, corpus: Path, work: Path) -> tuple[P
 def run_single_workload(wname: str, name: str, bin_path: str, corpus: Path, vault: Path, env: dict, pick_id: str, work: Path, idx: int) -> dict:
     if wname == "version":
         return run_timed(bin_path, ["--version"], env)
+    if wname == "init":
+        ivault = work / f"init-{name}-{idx}"
+        if ivault.exists():
+            shutil.rmtree(ivault)
+        ienv = dict(env)
+        ienv["TRACE_VAULT_DIR"] = str(ivault)
+        r = run_timed(bin_path, ["init"], ienv)
+        shutil.rmtree(ivault, ignore_errors=True)
+        return r
     if wname == "ingest_noop":
         r = run_timed(bin_path, ["--json", "ingest", "--root", str(corpus)], env, allow_codes=(0,))
         j = json.loads(r["stdout"])
@@ -428,7 +437,7 @@ def main() -> None:
     if mode in ("blood", "both"):
         targets.append(("blood", args.blood))
 
-    workloads = ["version", "ingest_noop", "rebuild", "search", "sessions", "lineage", "usage", "context_pack", "verify", "export", "backup"]
+    workloads = ["version", "init", "ingest_noop", "rebuild", "search", "sessions", "lineage", "usage", "context_pack", "verify", "export", "backup"]
     with tempfile.TemporaryDirectory(prefix="tv-bench-") as td:
         work = Path(td)
         corpus = work / "corpus"

@@ -37,7 +37,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: linux-x64
           - os: macos-latest
             target: macos-arm64
@@ -108,6 +108,7 @@ jobs:
       - name: Build, seal-check, package, and smoke-test release archive
         env:
           TARGET: ${{ matrix.target }}
+          BLOOD_CPU: generic
         run: |
           if [ "${RUNNER_OS}" = "Linux" ]; then
             echo "ld.lld: $(command -v ld.lld)"
