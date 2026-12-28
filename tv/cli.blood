@@ -306,7 +306,7 @@ pub fn run_args(raw_args: [str]) -> tv.domain.CmdResult needs { std.sys.Env, std
                 else { fail tv.domain.TvError.Usage("unknown flag for rebuild: ${r[j]}") }
             }
             let v = tv.store.vault_open(vdir, dry_run)?
-            let out = tv.ops.rebuild_derived(v, dry_run, allow_fts, as_json)
+            let out = tv.ops.rebuild_derived(mut v, dry_run, allow_fts, as_json)
             tv.store.vault_close(mut v)
             return out
         }

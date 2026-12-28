@@ -76,54 +76,100 @@ fn key_suffix_possible(kb: [u8]) -> bool {
     last == 100 || last == 101 || last == 108 || last == 110 || last == 115 || last == 116 || last == 121
 }
 
-// Match credential-like key name (handles DB_PASSWORD, OPENAI_API_KEY, spring.datasource.password,
-// x-api-key, auth_token, refresh_token, session_token, access_token, secret_key, passwd, password, etc.)
-pub fn secret_key_rule(key: str) -> Option<str> {
-    let kb: [u8] = key
-    if !key_suffix_possible(kb) { return .None }
-    let kn = kb.len()
-    let low = std.bytes.Bytes.with_capacity(kn)
+fn norm_key_byte(b: u8) -> u8 {
+    let c = to_lower(b)
+    if c == 45 || c == 46 { 95u8 } else { c }
+}
+
+fn norm_eq(kb: [u8], lit: str) -> bool {
+    let lb: [u8] = lit
+    if kb.len() != lb.len() { return false }
     let i: u64 = 0
-    while i < kn {
-        let c = to_lower(kb[i])
-        // normalize '-' and '.' to '_'
-        if c == 45 || c == 46 { low.push_byte(95) }
-        else { low.push_byte(c) }
+    while i < kb.len() {
+        if norm_key_byte(kb[i]) != lb[i] { return false }
         i += 1
     }
-    let s = try { low.to_str()? } catch { _ => return .None }
-    // Explicit benign exclusions
-    if s == "max_tokens" || s == "input_tokens" || s == "output_tokens" ||
-       s == "cache_read_tokens" || s == "cache_write_tokens" || s == "reasoning_tokens" ||
-       s == "token_count" || s == "token_estimate" || s == "token_estimator" ||
-       s == "budget_tokens" || s == "auth_mode" || s == "password_policy" ||
-       s == "secret_count" || s == "key_fingerprint" || s == "key_id" ||
-       s == "hash_hex" || s == "content_hash_hex" || s == "primary_key" ||
-       s == "foreign_key" || s == "sort_key" || s == "cache_key" || s == "thread_key" {
+    true
+}
+
+fn norm_ends_with(kb: [u8], sfx: str) -> bool {
+    let sb: [u8] = sfx
+    if kb.len() < sb.len() { return false }
+    let off = kb.len() - sb.len()
+    let i: u64 = 0
+    while i < sb.len() {
+        if norm_key_byte(kb[off + i]) != sb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+// Match credential-like key name with ZERO allocations (handles DB_PASSWORD, OPENAI_API_KEY,
+// spring.datasource.password, x-api-key, auth_token, refresh_token, session_token, etc.)
+fn secret_key_rule_bytes(kb: [u8]) -> Option<str> {
+    if !key_suffix_possible(kb) { return .None }
+    let last = to_lower(kb[kb.len() - 1])
+    // Quick dispatch on last byte: d(100), e(101), l(108), n(110), s(115), t(116), y(121)
+    if last == 121 { // 'y' -> *_key / apikey
+        if norm_eq(kb, "key_fingerprint") || norm_eq(kb, "key_id") || norm_eq(kb, "primary_key") ||
+           norm_eq(kb, "foreign_key") || norm_eq(kb, "sort_key") || norm_eq(kb, "cache_key") ||
+           norm_eq(kb, "thread_key") {
+            return .None
+        }
+        if norm_eq(kb, "api_key") || norm_eq(kb, "apikey") || norm_eq(kb, "x_api_key") ||
+           norm_eq(kb, "secret_key") || norm_eq(kb, "private_key") || norm_eq(kb, "access_key") ||
+           norm_eq(kb, "master_key") || norm_eq(kb, "signing_key") || norm_eq(kb, "encryption_key") ||
+           norm_ends_with(kb, "_api_key") || norm_ends_with(kb, "_apikey") ||
+           norm_ends_with(kb, "_secret_key") || norm_ends_with(kb, "_private_key") ||
+           norm_ends_with(kb, "_access_key") || norm_ends_with(kb, "_signing_key") ||
+           norm_ends_with(kb, "_encryption_key") || norm_ends_with(kb, "_master_key") {
+            return .Some("secret")
+        }
         return .None
     }
-    if s == "authorization" || s.ends_with("_authorization") { return .Some("auth-header") }
-    if s == "cookie" || s == "set_cookie" || s.ends_with("_cookie") { return .Some("cookie") }
-    if s == "password" || s == "passwd" || s == "passphrase" || s == "pwd" ||
-       s.ends_with("_password") || s.ends_with("_passwd") || s.ends_with("_passphrase") || s.ends_with("_pwd") {
-        return .Some("password")
+    if last == 110 { // 'n' -> authorization / token
+        if norm_eq(kb, "authorization") || norm_ends_with(kb, "_authorization") { return .Some("auth-header") }
+        if norm_eq(kb, "token") || norm_eq(kb, "auth_token") || norm_eq(kb, "refresh_token") ||
+           norm_eq(kb, "session_token") || norm_eq(kb, "access_token") || norm_eq(kb, "id_token") ||
+           norm_eq(kb, "bearer_token") || norm_eq(kb, "bot_token") || norm_eq(kb, "csrf_token") ||
+           norm_ends_with(kb, "_token") {
+            return .Some("token")
+        }
+        return .None
     }
-    if s == "api_key" || s == "apikey" || s == "x_api_key" || s == "secret_key" ||
-       s == "private_key" || s == "client_secret" || s == "access_key" || s == "master_key" ||
-       s == "signing_key" || s == "encryption_key" || s == "secret" || s == "credential" ||
-       s == "credentials" || s.ends_with("_api_key") || s.ends_with("_apikey") ||
-       s.ends_with("_secret_key") || s.ends_with("_private_key") || s.ends_with("_client_secret") ||
-       s.ends_with("_access_key") || s.ends_with("_secret") || s.ends_with("_credential") ||
-       s.ends_with("_credentials") || s.ends_with("_signing_key") || s.ends_with("_encryption_key") ||
-       s.ends_with("_master_key") {
-        return .Some("secret")
+    if last == 100 { // 'd' -> password / passwd / pwd
+        if norm_eq(kb, "password") || norm_eq(kb, "passwd") || norm_eq(kb, "pwd") ||
+           norm_ends_with(kb, "_password") || norm_ends_with(kb, "_passwd") || norm_ends_with(kb, "_pwd") {
+            return .Some("password")
+        }
+        return .None
     }
-    if s == "token" || s == "auth_token" || s == "refresh_token" || s == "session_token" ||
-       s == "access_token" || s == "id_token" || s == "bearer_token" || s == "bot_token" ||
-       s == "csrf_token" || s.ends_with("_token") {
-        return .Some("token")
+    if last == 101 { // 'e' -> cookie / passphrase
+        if norm_eq(kb, "cookie") || norm_eq(kb, "set_cookie") || norm_ends_with(kb, "_cookie") { return .Some("cookie") }
+        if norm_eq(kb, "passphrase") || norm_ends_with(kb, "_passphrase") { return .Some("password") }
+        return .None
+    }
+    if last == 116 { // 't' -> secret / client_secret
+        if norm_eq(kb, "secret") || norm_eq(kb, "client_secret") ||
+           norm_ends_with(kb, "_secret") || norm_ends_with(kb, "_client_secret") {
+            return .Some("secret")
+        }
+        return .None
+    }
+    if last == 108 { // 'l' -> credential
+        if norm_eq(kb, "credential") || norm_ends_with(kb, "_credential") { return .Some("secret") }
+        return .None
+    }
+    if last == 115 { // 's' -> credentials
+        if norm_eq(kb, "credentials") || norm_ends_with(kb, "_credentials") { return .Some("secret") }
+        return .None
     }
     .None
+}
+
+pub fn secret_key_rule(key: str) -> Option<str> {
+    let kb: [u8] = key
+    secret_key_rule_bytes(kb)
 }
 
 // Returns (end_pos, rule_id) if a known token prefix starts at pos.
@@ -970,11 +1016,17 @@ fn redact_json_pull(mut p: std.json.Pull, strict: bool, force_rule: Option<str>,
                     }
                 },
                 .None => {
-                    let ch = false
-                    let red = redact_inner_chk(s, strict, depth + 1, mut ch)
-                    if ch { changed = true }
-                    let rb: [u8] = red
-                    tv.domain.json_push_escaped(mut out, rb)
+                    match redact_inner_opt(s, strict, depth + 1) {
+                        .Some(red) => {
+                            changed = true
+                            let rb: [u8] = red
+                            tv.domain.json_push_escaped(mut out, rb)
+                        },
+                        .None => {
+                            let sb: [u8] = s
+                            tv.domain.json_push_escaped(mut out, sb)
+                        },
+                    }
                 },
             }
         },
@@ -1007,12 +1059,7 @@ fn redact_json_pull(mut p: std.json.Pull, strict: bool, force_rule: Option<str>,
                         out.push_byte(58)
                         let child_rule: Option<str> = match force_rule {
                             .Some(r) => .Some(r.clone()),
-                            .None => {
-                                if key_suffix_possible(raw_k) {
-                                    let key = try { std.text.from_utf8_slice(raw_k)? } catch { _ => "" }
-                                    secret_key_rule(key)
-                                } else { .None }
-                            },
+                            .None => secret_key_rule_bytes(raw_k),
                         }
                         redact_json_pull(mut p, strict, child_rule, depth + 1, mut out, mut changed)?
                     },
@@ -1024,13 +1071,70 @@ fn redact_json_pull(mut p: std.json.Pull, strict: bool, force_rule: Option<str>,
     }
 }
 
-fn redact_inner_chk(text: str, strict: bool, depth: u64, mut changed: bool) -> str {
+fn json_pull_is_clean(mut p: std.json.Pull, strict: bool, depth: u64, mut scratch: std.bytes.Bytes) -> bool fails { std.json.Bad } {
+    if depth > 4 { return false }
+    let k = p.peek_kind()?
+    match k {
+        .Null => { p.read_null()?; true },
+        .Bool => { let _ = p.read_bool()?; true },
+        .Number => { let _ = p.read_raw()?; true },
+        .Str => {
+            scratch.clear()
+            let sb = p.read_str_bytes(mut scratch)?
+            if sb.len() == 0 { return true }
+            let ts: u64 = 0
+            let te = sb.len()
+            while ts < te && (sb[ts] == 32 || sb[ts] == 9 || sb[ts] == 10 || sb[ts] == 13) { ts += 1 }
+            while te > ts && (sb[te - 1] == 32 || sb[te - 1] == 9 || sb[te - 1] == 10 || sb[te - 1] == 13) { te -= 1 }
+            if te > ts && (sb[ts] == 123 || sb[ts] == 91) { return false }
+            if !might_contain_plain_secret(sb, strict) { return true }
+            let tmp = std.bytes.Bytes.new()
+            !redact_plain(sb, strict, depth + 1, mut tmp)
+        },
+        .Array => {
+            p.enter_array()?
+            while true {
+                match p.next_elem_kind()? {
+                    .Some(_) => {
+                        if !json_pull_is_clean(mut p, strict, depth + 1, mut scratch)? { return false }
+                    },
+                    .None => break,
+                }
+            }
+            true
+        },
+        .Object => {
+            p.enter_object()?
+            while true {
+                match p.next_field_key()? {
+                    .Some(raw_k) => {
+                        if secret_key_rule_bytes(raw_k).is_some() { return false }
+                        if !json_pull_is_clean(mut p, strict, depth + 1, mut scratch)? { return false }
+                    },
+                    .None => break,
+                }
+            }
+            true
+        },
+    }
+}
+
+fn redact_inner_opt(text: str, strict: bool, depth: u64) -> Option<str> {
     let b: [u8] = text
-    if b.len() == 0 { return "" }
-    if depth > 4 { changed = true; return "[REDACTED:scan-limit]" }
-    let trimmed = text.trim()
-    let tb: [u8] = trimmed
+    if b.len() == 0 { return .None }
+    if depth > 4 { return .Some("[REDACTED:scan-limit]") }
+    let ts: u64 = 0
+    let te = b.len()
+    while ts < te && (b[ts] == 32 || b[ts] == 9 || b[ts] == 10 || b[ts] == 13) { ts += 1 }
+    while te > ts && (b[te - 1] == 32 || b[te - 1] == 9 || b[te - 1] == 10 || b[te - 1] == 13) { te -= 1 }
+    let tb = b[ts..te]
     if tb.len() > 0 && (tb[0] == 123 || tb[0] == 91) {
+        let p_chk = std.json.Pull.new(tb)
+        let scratch = std.bytes.Bytes.new()
+        let clean = try {
+            json_pull_is_clean(mut p_chk, strict, depth, mut scratch)? && p_chk.at_end()
+        } catch { _ => false }
+        if clean { return .None }
         let p = std.json.Pull.new(tb)
         let jout = std.bytes.Bytes.with_capacity(tb.len())
         let jch = false
@@ -1039,56 +1143,65 @@ fn redact_inner_chk(text: str, strict: bool, depth: u64, mut changed: bool) -> s
             p.at_end()
         } catch { _ => false }
         if ok {
-            if jch { changed = true }
-            return if jch {
-                try { jout.to_str()? } catch { _ => { changed = true; "[REDACTED:scan-limit]" } }
-            } else {
-                // Keep exact original text when JSON had no secret mutations
-                text.clone()
-            }
+            if !jch { return .None }
+            return .Some(try { jout.to_str()? } catch { _ => "[REDACTED:scan-limit]" })
         }
     }
     if !might_contain_plain_secret(b, strict) {
-        return text.clone()
+        return .None
     }
-    let out = std.bytes.Bytes.with_capacity(b.len())
+    let out = std.bytes.Bytes.new()
     let pch = redact_plain(b, strict, depth, mut out)
     if !pch {
-        return text.clone()
+        return .None
     }
-    changed = true
-    try { out.to_str()? } catch { _ => "[REDACTED:scan-limit]" }
+    .Some(try { out.to_str()? } catch { _ => "[REDACTED:scan-limit]" })
+}
+
+pub fn redact_text_opt(input: str, strict: bool, max_bytes: u64) -> Option<str> {
+    let cap = if max_bytes == 0 { 16777216u64 } else { max_bytes }
+    let ib: [u8] = input
+    if ib.len() <= cap {
+        let first = redact_inner_opt(input, strict, 0)
+        match first {
+            .None => return .None,
+            .Some(mut_cur) => {
+                let cur = mut_cur
+                let pass: u64 = 0
+                while pass < 2 {
+                    match redact_inner_opt(cur, strict, 0) {
+                        .None => break,
+                        .Some(nxt) => {
+                            if nxt == cur { break }
+                            cur = nxt
+                        },
+                    }
+                    pass += 1
+                }
+                return .Some(cur)
+            },
+        }
+    }
+    let safe = input.floor_char_boundary(cap)
+    let slice = input[0..safe].clone()
+    let cur = redact_inner_opt(slice, strict, 0) ?? slice
+    let pass: u64 = 0
+    while pass < 2 {
+        match redact_inner_opt(cur, strict, 0) {
+            .None => break,
+            .Some(nxt) => {
+                if nxt == cur { break }
+                cur = nxt
+            },
+        }
+        pass += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(cur.len() + 24)
+    out.push_str(cur)
+    out.push_str("[REDACTED:scan-limit]")
+    .Some(try { out.to_str()? } catch { _ => "[REDACTED:scan-limit]" })
 }
 
 pub fn redact_text(input: str, strict: bool, max_bytes: u64) -> str {
-    let cap = if max_bytes == 0 { 16777216u64 } else { max_bytes }
-    let ib: [u8] = input
-    let truncated = ib.len() > cap
-    let slice = if truncated {
-        let safe = input.floor_char_boundary(cap)
-        input[0..safe].clone()
-    } else {
-        input.clone()
-    }
-    let changed = false
-    let cur = redact_inner_chk(slice, strict, 0, mut changed)
-    // Up to 2 more passes ONLY if pass 1 actually modified the input!
-    if changed {
-        let pass: u64 = 0
-        while pass < 2 {
-            let ch2 = false
-            let nxt = redact_inner_chk(cur, strict, 0, mut ch2)
-            if !ch2 || nxt == cur { break }
-            cur = nxt
-            pass += 1
-        }
-    }
-    if truncated {
-        let out = std.bytes.Bytes.with_capacity(cur.len() + 24)
-        out.push_str(cur)
-        out.push_str("[REDACTED:scan-limit]")
-        try { out.to_str()? } catch { _ => "[REDACTED:scan-limit]" }
-    } else {
-        cur
-    }
+    redact_text_opt(input, strict, max_bytes) ?? input.clone()
 }

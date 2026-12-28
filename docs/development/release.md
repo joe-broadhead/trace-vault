@@ -47,7 +47,11 @@ A release candidate is only shippable when the documented gates pass:
 
 ## After approval
 
-Once a release is authorized, tag the reviewed commit and keep `RELEASE_NOTES.md`
+Once a release is authorized, tag the reviewed commit (`vX.Y.Z`) to trigger
+[`.github/workflows/release.yml`](https://github.com/joe-broadhead/trace-vault/blob/master/.github/workflows/release.yml)
+(secretless `build` matrix with `lld` LTO, `check_seal.sh`, `clean-install-smoke.sh`,
+then `publish` job generating `SHA256SUMS.txt`, running `actions/attest-build-provenance`,
+and creating the GitHub Release without `--clobber`). Keep `RELEASE_NOTES.md`
 and `CHANGELOG.md` updated. `.github/workflows/docs.yml` deploys the MkDocs site
 on every push to `master`. Historical Rust `1.0.0` release evidence remains on
 branch `rust-archive` (tag `rust-archive-9431342`).

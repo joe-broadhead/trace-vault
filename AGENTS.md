@@ -5,7 +5,7 @@
 ## Layout
 - `workspace.blood` — Blood `0.0.25` workspace (`toolchain: "0.0.25"`)
 - `tv/` — Blood `0.0.25` modules:
-  - `package.blood` — Manifest (`caps: [.Env, .Fs, .Stdio, .Clock, .Random, .Process]`, no `.Net`, strict `-Werror` `c_flags`)
+  - `package.blood` — Manifest (`caps: [.Env, .Stdio, .Process]`, `test_caps: [.Env, .Stdio, .Process]`, no `.Net`, strict `-Werror` `c_flags`)
   - `native.blood` — `extern service TvSys` declarations
   - `main.blood` — Direct `std.os.args()` entrypoint with `SIGPIPE` handling
   - `cli.blood` — Strict typed subcommand parser including `banner` (rejects unknown/wrong-subcommand flags with exit `2`)

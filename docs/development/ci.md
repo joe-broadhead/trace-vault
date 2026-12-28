@@ -10,7 +10,7 @@ requests only `contents: read`.
 
 | Job | Runner | What it proves |
 |-----|--------|----------------|
-| `blood (ubuntu-latest)` | ubuntu | Pinned Blood `0.0.25` install (SHA-256 verified), `tv/c/` LOC `< 1,000` gate, strict `clang -Werror`, `blood check --all-errors`, native tests, `ASan + UBSan`, `--release --opt z --lto full --strip-blame` build, zero-network symbol seal (`nm -u`), `--version`, conformance, and CLI smoke |
+| `blood (ubuntu-latest)` | ubuntu | `lld` + `binutils` (enables `--lto full` per Blood `#3422`), pinned Blood `0.0.25` install (SHA-256 verified), `tv/c/` LOC `< 1,000` gate, strict `clang -Werror`, `blood check --all-errors`, native tests, `ASan + UBSan + TSan`, `--release --opt z --lto full --strip-blame` build, zero-network symbol seal (`scripts/check_seal.sh` using `nm -Du` / `readelf --dyn-syms`), `--version`, conformance, and strict `scripts/check_verify_json.py` CLI smoke |
 | `blood (macos-latest)` | macos | Same full Blood `0.0.25` gate suite on macOS (`aarch64-apple-darwin`) |
 | `docs & hygiene` | ubuntu | `scripts/check_action_pins.sh`, `scripts/version_check.sh`, and `mkdocs build --strict` |
 
@@ -19,7 +19,9 @@ Required branch-protection checks on `master` are `blood (ubuntu-latest)` and
 
 The documentation is **also** deployed by
 [`.github/workflows/docs.yml`](https://github.com/joe-broadhead/trace-vault/blob/master/.github/workflows/docs.yml)
-to GitHub Pages on every push to `master`.
+to GitHub Pages on every push to `master`. Tag-triggered releases (`v*`) run via
+[`.github/workflows/release.yml`](https://github.com/joe-broadhead/trace-vault/blob/master/.github/workflows/release.yml)
+with `SHA256SUMS.txt` and `actions/attest-build-provenance`.
 
 ## Local equivalents
 

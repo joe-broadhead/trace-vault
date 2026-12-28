@@ -349,7 +349,7 @@ test "tv02 failed batch does not advance cursor" {
         let arr = [bad_rec]
         let no_tps = Vec.new<tv.store.ToolPairUpdate>()
         let failed = try {
-            let _ = tv.store.commit_raw_batch(v, "r1", "s1", "0", "999", 0, arr, true, 0, "fp_new", no_tps.view_of(), "", "")?
+            let _ = tv.store.commit_raw_batch(mut v, "r1", "s1", "0", "999", 0, arr, true, 0, "fp_new", no_tps.view_of(), "", "")?
             false
         } catch { _ => true }
         assert failed
@@ -1138,6 +1138,250 @@ test "audit regression enroll control chars systemd dollar corrupt attempts sync
         let ents = tv.store.px_listdir(td)?
         let ei: u64 = 0
         while ei < ents.len() { assert !ents[ei].contains(".staging."); ei += 1 }
+        cleanup_tree(td)
+    }
+}
+
+// Regression: malformed 40-byte key file returns Crypto error cleanly (cleansed buffer); poisoned handle fails closed;
+// 64-slot StmtCache hits/evicts/closes cleanly; RO query_only=ON blocks writes; context-pack rejects impossible max_pack_bytes;
+// verify detects bidirectional cursor_mismatch.
+test "hardening key cleanse poisoned handle stmt cache ro query_only and pack budget" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("harden")?
+        let vdir = "${td}/v"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let data: [u8] = "{\"type\":\"session\",\"id\":\"h-s1\",\"timestamp\":\"2026-10-01T00:00:00.000Z\"}\n{\"type\":\"message\",\"id\":\"hm1\",\"role\":\"user\",\"content\":\"first turn payload for hardening\"}\n{\"type\":\"message\",\"id\":\"hm2\",\"role\":\"assistant\",\"content\":\"second turn payload for hardening\"}\n"
+        tv.store.px_write_atomic_0600("${src}/h.jsonl", data, true)?
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+
+        // 1. Malformed 40-byte master key file fails cleanly with Crypto error (cleansing raw buffer)
+        let bad_key = Vec.filled<u8>(40, 65u8)
+        tv.store.px_write_atomic_0600("${vdir}/keys/master.key", bad_key.view_of(), true)?
+        let bad_k_res = try {
+            let _ = tv.store.load_master_key_opt(vdir)?
+            false
+        } catch { tv.domain.TvError.Crypto(_) => true, _ => false }
+        assert bad_k_res
+        let kb_rm: [u8] = "${vdir}/keys/master.key"
+        let _ = tv.native.TvSys.px_unlink(kb_rm)
+
+        // 2. RO open enforces PRAGMA query_only=ON (write fails even on normal WAL vault)
+        let vro = tv.store.vault_open(vdir.clone(), true)?
+        let ro_write_blocked = try {
+            tv.store.sql_exec(vro.db, "INSERT INTO meta(key,value) VALUES('ro_test','bad');")?
+            false
+        } catch { _ => true }
+        assert ro_write_blocked
+        tv.store.vault_close(mut vro)
+
+        // 3. 64-slot StmtCache hits on reuse and evicts when >64 distinct SQL statements run
+        let vc = tv.store.vault_open(vdir.clone(), false)?
+        let qi: u64 = 0
+        while qi < 70 {
+            let sql = "SELECT ${qi} FROM meta LIMIT 1"
+            let _ = tv.store.v_scalar_i64(mut vc, sql)?
+            let _ = tv.store.v_scalar_i64(mut vc, sql)?
+            qi += 1
+        }
+        assert vc.stmts.hits >= 70
+        assert vc.stmts.evictions >= 6
+
+        // 4. Poisoned handle fails closed on subsequent write attempts
+        vc.poisoned = true
+        let poisoned_blocked = try {
+            tv.store.v_meta_set(mut vc, "meta", "after_poison", "nope")?
+            false
+        } catch { tv.domain.TvError.Db(_) => true, _ => false }
+        assert poisoned_blocked
+        let poisoned_begin = try {
+            tv.store.begin_immediate(mut vc)?
+            false
+        } catch { tv.domain.TvError.Db(_) => true, _ => false }
+        assert poisoned_begin
+        assert match tv.store.commit_checked(mut vc) { .CommitUnknown(_) => true, _ => false }
+        tv.store.vault_close(mut vc)
+
+        // 5. context-pack rejects impossible max_pack_bytes loudly with exit 2 (zero overshoot!)
+        let tiny = run_cli(["--vault", vdir.clone(), "context-pack", "--native-session", "pi:latest", "--max-pack-bytes", "64", "--format", "json"])
+        assert tiny.code == 2
+
+        // 6. verify catches missing source_cursors row when ingest_batches exists (bidirectional cursor_mismatch!)
+        let vm = tv.store.vault_open(vdir.clone(), false)?
+        tv.store.sql_exec(vm.db, "DELETE FROM source_cursors;")?
+        tv.store.vault_close(mut vm)
+        let vr = run_cli(["--vault", vdir.clone(), "--json", "verify"])
+        assert vr.code == 3
+        assert !vr.output.contains("\"cursor_mismatch\":0")
+        cleanup_tree(td)
+    }
+}
+
+fn prop_make_secret(mut t: std.Tape, idx: u64) -> str {
+    let kind = idx % 8
+    let b = std.bytes.Bytes.new()
+    if kind == 0 { b.push_str("sk-proj-") }
+    else if kind == 1 { b.push_str("sk-ant-api03-") }
+    else if kind == 2 { b.push_str("github_pat_") }
+    else if kind == 3 { b.push_str("ghp_") }
+    else if kind == 4 { b.push_str("xoxb-") }
+    else if kind == 5 { b.push_str("rk_test_") }
+    else if kind == 6 { b.push_str("glpat-") }
+    else { b.push_str("AKIA") }
+    let alpha: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let n: u64 = if kind == 7 { 16 } else { 24 + t.pick(12) }
+    let i: u64 = 0
+    while i < n {
+        if kind == 7 {
+            let c = alpha[t.pick(36)]
+            b.push_byte(if c >= 97 && c <= 122 { c - 32 } else { c })
+        } else {
+            b.push_byte(alpha[t.pick(alpha.len())])
+        }
+        i += 1
+    }
+    try { b.to_str()? } catch { _ => "sk-proj-fallback0123456789abcdef" }
+}
+
+// Deterministic seeded property test for tv.redact.redact_text (idempotence + secret stripping + no trap)
+test "prop redact_text idempotence and secret invariance" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let trial: u64 = 0
+    while trial < 24 {
+        let sec = prop_make_secret(mut t, trial + seed)
+        let wrap = (trial + seed) % 5
+        let payload = if wrap == 0 {
+            "{\"api_key\":${tv.domain.json_quote(sec)},\"n\":${trial}}"
+        } else if wrap == 1 {
+            "Authorization: Bearer ${sec}\nX-Ok: true"
+        } else if wrap == 2 {
+            "TOKEN=${sec} trailing=${trial}"
+        } else if wrap == 3 {
+            "https://user:${sec}@example.com/api"
+        } else {
+            "password:\n  ${sec}\nok: yes"
+        }
+        let strict = t.bool()
+        let once = tv.redact.redact_text(payload, strict, 16384)
+        let twice = tv.redact.redact_text(once, strict, 16384)
+        assert once == twice
+        assert !once.contains(sec)
+        assert once.contains("[REDACTED:")
+        if wrap == 0 {
+            let parsed = std.json.Value.parse(once)?
+            assert parsed.is_object()
+        }
+        trial += 1
+    }
+    // Truncation / random UTF-8 fuzz never traps
+    let fuzz_in = t.utf8(64)
+    let cap = 8 + t.pick(80)
+    let f1 = tv.redact.redact_text(fuzz_in, t.bool(), cap)
+    let f2 = tv.redact.redact_text(f1, false, cap)
+    assert f2.len() <= f1.len() + 64
+}
+
+// Deterministic seeded property test for tv.domain (json_quote round-trip, hex round-trip, validate_rel_blob_path)
+test "prop domain json_quote hex and validate_rel_blob_path" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let trial: u64 = 0
+    while trial < 24 {
+        let raw_b = t.bytes(40)
+        // json_quote round-trip over ASCII + all control bytes 0x00..0x1f + quotes + backslashes
+        let sb = std.bytes.Bytes.new()
+        let bi: u64 = 0
+        while bi < raw_b.len() {
+            let c = raw_b[bi] % 128
+            sb.push_byte(c)
+            bi += 1
+        }
+        if trial == 0 {
+            let c: u8 = 0
+            while c < 32 { sb.push_byte(c); c += 1 }
+            sb.push_byte(34); sb.push_byte(92)
+        }
+        let s = std.text.from_utf8_slice(sb.view_of())?
+        let q = tv.domain.json_quote(s)
+        let parsed = std.json.Value.parse(q)?
+        assert (parsed.as_str() ?? "__BAD__") == s
+
+        // hex_decode(hex_encode(b)) == b
+        let hx = tv.domain.hex_encode(raw_b.view_of())
+        let dec = tv.domain.hex_decode(hx)?
+        assert dec.len() == raw_b.len()
+        let di: u64 = 0
+        while di < raw_b.len() {
+            assert dec[di] == raw_b[di]
+            di += 1
+        }
+
+        // validate_rel_blob_path accepts exact <hh>/<sha256>, rejects uppercase, traversal, wrong prefix/len
+        let hbytes = Vec.with_capacity<u8>(32)
+        let hi: u64 = 0
+        while hi < 32 { hbytes.push(t.pick(256).to_u8()); hi += 1 }
+        let hh = tv.domain.hex_encode(hbytes.view_of())
+        let rel = tv.domain.rel_blob_path(hh)?
+        assert tv.domain.validate_rel_blob_path(hh, rel)
+        assert !tv.domain.validate_rel_blob_path(hh, "../${rel}")
+        assert !tv.domain.validate_rel_blob_path(hh, "ff/${hh}") || hh.starts_with("ff")
+        assert !tv.domain.validate_rel_blob_path(hh, "${hh[0..2]}/${hh[0..63]}")
+        assert !tv.domain.validate_rel_blob_path("A${hh[1..64]}", "A${hh[1..2]}/A${hh[1..64]}")
+        trial += 1
+    }
+}
+
+// Deterministic seeded property test for context-pack.v1 (canonical SHA-256 pack_id, integrity.hex, max_pack_bytes, redaction)
+test "prop context pack v1 hash budget and redaction invariants" (seed: u64) {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let t = std.tape.fresh(seed)
+        let td = mk_tmp("propcp-${seed}")?
+        let vdir = "${td}/v"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let sec = prop_make_secret(mut t, seed)
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"type\":\"session\",\"id\":\"pcp-${seed}\",\"timestamp\":\"2026-10-01T00:00:00.000Z\"}\n")
+        let n_turns = 3 + t.pick(8)
+        let ti: u64 = 0
+        while ti < n_turns {
+            let role = if (ti % 2) == 0 { "user" } else { "assistant" }
+            let extra = if ti == 1 { " ${sec}" } else { "" }
+            let txt = tv.domain.json_quote("turn ${ti} payload ${t.ascii(40)}${extra}")
+            buf.push_str("{\"type\":\"message\",\"id\":\"pm-${ti}\",\"timestamp\":\"2026-10-01T00:00:0${ti % 10}.000Z\",\"role\":\"${role}\",\"content\":${txt}}\n")
+            ti += 1
+        }
+        tv.store.px_write_atomic_0600("${src}/pcp.jsonl", buf.view_of(), true)?
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+
+        let max_b = 700 + t.pick(2000)
+        let cp = run_cli(["--vault", vdir.clone(), "context-pack", "--native-session", "pi:latest", "--max-pack-bytes", "${max_b}", "--format", "json"])
+        if cp.code == 0 {
+            assert cp.output.len() <= max_b
+            assert !cp.output.contains(sec)
+            let doc = std.json.Value.parse(cp.output)?
+            let pid = doc.get_view("pack_id").map({ move x => x.as_str() ?? "" }) ?? ""
+            let got_hex = doc.get_view("integrity").map({ move iv => iv.get_view("hex").map({ move x => x.as_str() ?? "" }) ?? "" }) ?? ""
+            let gen_at = doc.get_view("generated_at").map({ move x => x.as_str() ?? "" }) ?? ""
+            assert pid.starts_with("cp_") && pid.len() == 35
+            assert got_hex.len() == 64
+            // Recompute canonical SHA-256 of body without integrity!
+            let full_canon = tv.domain.json_canon_str(cp.output.trim())?
+            let needle_integ = ",\"integrity\":{\"algo\":\"sha256\",\"hex\":${tv.domain.json_quote(got_hex)}}"
+            let body_no_integ = full_canon.replace(needle_integ, "")
+            assert body_no_integ != full_canon
+            assert tv.domain.sha256_hex(body_no_integ)? == got_hex
+            // Recompute canonical SHA-256 of body without generated_at, integrity, and pack_id!
+            let body_no_meta = body_no_integ
+                .replace(",\"generated_at\":${tv.domain.json_quote(gen_at)}", "")
+                .replace(",\"pack_id\":${tv.domain.json_quote(pid)}", "")
+            let want_pid = "cp_${tv.domain.sha256_hex(body_no_meta)?[0..32]}"
+            assert pid == want_pid
+        } else {
+            // Only allowed non-zero exit when minimum envelope exceeds max_pack_bytes!
+            assert cp.code == 2
+        }
         cleanup_tree(td)
     }
 }

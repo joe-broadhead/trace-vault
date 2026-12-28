@@ -113,6 +113,25 @@ pub fn hex_decode(hex: [u8]) -> Vec<u8> fails { TvError } {
     out
 }
 
+pub fn hex_decode_into(hex: [u8], mut out: Vec<u8>) -> u64 fails { TvError } {
+    if (hex.len() & 1) != 0 { fail TvError.Runtime("invalid hex length") }
+    let need = hex.len() / 2
+    if need > out.len() {
+        out = Vec.filled<u8>(need, 0u8)
+    }
+    let i: u64 = 0
+    let o: u64 = 0
+    while i < hex.len() {
+        let hi = hex_nibble(hex[i])
+        let lo = hex_nibble(hex[i + 1])
+        if hi < 0 || lo < 0 { fail TvError.Runtime("invalid hex character") }
+        out[o] = ((hi << 4) | lo).to_u8()
+        i += 2
+        o += 1
+    }
+    need
+}
+
 pub fn is_lower_hex(s: [u8]) -> bool {
     let i: u64 = 0
     while i < s.len() {
@@ -157,6 +176,20 @@ pub fn sha256_bytes(data: [u8]) -> Vec<u8> needs { tv.native.TvSys } fails { TvE
     out
 }
 
+pub fn sha256_matches_hex(data: [u8], hex: [u8], mut dig: Vec<u8>) -> bool needs { tv.native.TvSys } {
+    if hex.len() != 64 || dig.len() < 32 { return false }
+    if tv.native.TvSys.sha256_once(data, mut dig.items.slice_mut(0, 32)) != 0 { return false }
+    let digits: [u8] = "0123456789abcdef"
+    let i: u64 = 0
+    while i < 32 {
+        let b = dig[i].to_u64()
+        let o = i * 2
+        if hex[o] != digits[(b >> 4) & 15] || hex[o + 1] != digits[b & 15] { return false }
+        i += 1
+    }
+    true
+}
+
 pub fn sha256_hex(data: [u8]) -> str needs { tv.native.TvSys } fails { TvError } {
     let dig = sha256_bytes(data)?
     hex_encode(dig.view_of())
@@ -178,6 +211,22 @@ pub fn uuid_v4() -> str needs { tv.native.TvSys } fails { TvError } {
     buf[8] = (buf[8] & 63u8) | 128u8
     let hx = hex_encode(buf.view_of())
     "${hx[0..8]}-${hx[8..12]}-${hx[12..16]}-${hx[16..20]}-${hx[20..32]}"
+}
+
+pub fn random_sip_key() -> std.crypto.SipKey needs { tv.native.TvSys } fails { TvError } {
+    let buf = Vec.filled<u8>(16, 0u8)
+    if tv.native.TvSys.crypto_random(mut buf.items.slice_mut(0, 16)) != 0 {
+        fail TvError.Crypto("csprng failed for sip key")
+    }
+    let arr: [u8; 16] = [
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]
+    std.crypto.SipKey.from_bytes(arr)
+}
+
+pub fn new_secure_map<K, V>() -> std.SecureMap<K, V> needs { tv.native.TvSys } fails { TvError } {
+    std.SecureMap.with_key<K, V>(random_sip_key()?)
 }
 
 // ---- Strict RFC 8259 JSON escaping (escapes ALL 0x00..0x1f control bytes) ----

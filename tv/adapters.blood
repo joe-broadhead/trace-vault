@@ -126,16 +126,16 @@ fn push_tool(mut r: tv.store.RawRec, sess_id: str, call_ev_id: str, result_ev_id
 
 // Track pending tool calls within a file/DB for universal result_event_id pairing!
 pub struct ToolTracker {
-    pub pending_call_ev: std.Map<str, str>, // call_id -> call_event_id
-    pub pending_name: std.Map<str, str>,    // call_id -> tool_name
-    pub pending_tid: std.Map<str, str>,     // call_id -> tool_execution id
+    pub pending_call_ev: std.SecureMap<str, str>, // call_id -> call_event_id
+    pub pending_name: std.SecureMap<str, str>,    // call_id -> tool_name
+    pub pending_tid: std.SecureMap<str, str>,     // call_id -> tool_execution id
 }
 
-pub fn new_tool_tracker() -> ToolTracker {
+pub fn new_tool_tracker() -> ToolTracker needs { tv.native.TvSys } fails { tv.domain.TvError } {
     ToolTracker {
-        pending_call_ev: std.Map.new<str, str>(),
-        pending_name: std.Map.new<str, str>(),
-        pending_tid: std.Map.new<str, str>(),
+        pending_call_ev: tv.domain.new_secure_map<str, str>()?,
+        pending_name: tv.domain.new_secure_map<str, str>()?,
+        pending_tid: tv.domain.new_secure_map<str, str>()?,
     }
 }
 
@@ -493,8 +493,8 @@ fn col_exists(db: u64, tbl: str, col: str) -> bool needs { tv.native.TvSys } {
     hit
 }
 
-fn parse_hwm_map(cursor_before: str) -> std.Map<str, i64> {
-    let m = std.Map.new<str, i64>()
+fn parse_hwm_map(cursor_before: str) -> std.SecureMap<str, i64> needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let m = tv.domain.new_secure_map<str, i64>()?
     let t = cursor_before.trim()
     if !t.starts_with("{") { return m }
     let p = std.json.Pull.new(t)
@@ -514,7 +514,7 @@ fn parse_hwm_map(cursor_before: str) -> std.Map<str, i64> {
     m
 }
 
-fn serialize_hwm_map(m: std.Map<str, i64>) -> str {
+fn serialize_hwm_map(m: std.SecureMap<str, i64>) -> str {
     let keys = m.keys_view()
     let sorted = Vec.new<str>()
     let i: u64 = 0
@@ -560,7 +560,7 @@ pub struct SqliteIngestResult {
 }
 
 fn flush_sq_batch(
-    v: tv.store.Vault,
+    mut v: tv.store.Vault,
     run_id: str,
     source_id: str,
     cursor_before: str,
@@ -579,7 +579,7 @@ fn flush_sq_batch(
     let bi: u64 = 0
     while bi < batch.len() { tot_em += batch[bi].ems.len().to_i64(); bi += 1 }
     let tps = resolve_tool_pairs(tt, pairs.view_of())
-    let st = tv.store.commit_raw_batch(v, run_id, source_id, cursor_before, cursor_after, batch_idx, batch.view_of(), false, 0, "", tps.view_of(), "", "")?
+    let st = tv.store.commit_raw_batch(mut v, run_id, source_id, cursor_before, cursor_after, batch_idx, batch.view_of(), false, 0, "", tps.view_of(), "", "")?
     pairs.clear()
     tot_ins += st.inserted
     tot_q += st.quarantined
@@ -590,7 +590,7 @@ fn flush_sq_batch(
 }
 
 pub fn ingest_sqlite_provider(
-    v: tv.store.Vault,
+    mut v: tv.store.Vault,
     provider: str,
     snap_path: str,
     install_id: str,
@@ -601,7 +601,7 @@ pub fn ingest_sqlite_provider(
     observed_at: str,
 ) -> SqliteIngestResult needs { tv.native.TvSys } fails { tv.domain.TvError } {
     let src = tv.store.sql_open_checked(snap_path, true, 4096, 67108864, 5000)?
-    let hwm = parse_hwm_map(cursor_before)
+    let hwm = parse_hwm_map(cursor_before)?
     let is_ref = provider == "reference-sqlite"
     let batch = Vec.new<tv.store.RawRec>()
     let batch_idx: i64 = 0
@@ -610,13 +610,14 @@ pub fn ingest_sqlite_provider(
     let tot_u: i64 = 0
     let tot_t: i64 = 0
     let tot_em: i64 = 0
-    let tt = new_tool_tracker()
+    let tt = new_tool_tracker()?
     let pairs = Vec.new<PairUpdate>()
 
     try {
         if provider == "goose" {
             if table_exists(src, "sessions") {
                 let prev = hwm.get_view("sessions").map({ move x => x }) ?? 0i64
+                let cur_max = prev
                 let st = tv.store.sql_prepare(src, "SELECT rowid, id, working_dir, created_at FROM sessions WHERE rowid > ?1 ORDER BY rowid")?
                 try {
                     tv.store.sql_bind_i64(st, 1, prev)?
@@ -625,18 +626,23 @@ pub fn ingest_sqlite_provider(
                         let id = tv.store.sql_col_str(st, 1)
                         let cwd = tv.store.sql_col_str(st, 2)
                         let ca = tv.store.sql_col_str(st, 3)
-                        if rid > (hwm.get_view("sessions").map({ move x => x }) ?? 0i64) { hwm.insert("sessions", rid) }
+                        if rid > cur_max { cur_max = rid }
                         let pl = "{\"cwd\":${tv.domain.json_quote(cwd)},\"id\":${tv.domain.json_quote(id)}}"
                         let rec = mk_sq_raw(install_id, source_id, "sessions:rowid:${rid}", "session", "complete", observed_at, pl)?
                         push_session(mut rec, provider, mk_sess_id(provider, install_id, id, false)?, id, "", ca, cwd)
                         batch.push(rec)
-                        if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("sessions", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
                     }
+                    if cur_max > prev { hwm.insert("sessions", cur_max) }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
                 tv.store.sql_fin(st)
             }
             if table_exists(src, "messages") {
                 let prev = hwm.get_view("messages").map({ move x => x }) ?? 0i64
+                let cur_max = prev
                 let st = tv.store.sql_prepare(src, "SELECT rowid, id, session_id, role, content_json, created_timestamp FROM messages WHERE rowid > ?1 ORDER BY rowid")?
                 try {
                     tv.store.sql_bind_i64(st, 1, prev)?
@@ -647,7 +653,7 @@ pub fn ingest_sqlite_provider(
                         let role = tv.store.sql_col_str(st, 3)
                         let cj = tv.store.sql_col_str(st, 4)
                         let ct = tv.native.TvSys.sql_col_i64(st, 5)
-                        if rwid > (hwm.get_view("messages").map({ move x => x }) ?? 0i64) { hwm.insert("messages", rwid) }
+                        if rwid > cur_max { cur_max = rwid }
                         let ts = tv.domain.normalize_ts_i64(ct) ?? ""
                         let pj = if cj.len() > 0 { cj } else { "[]" }
                         let rec = mk_sq_raw(install_id, source_id, "messages:rowid:${rwid}", role, "complete", observed_at, pj)?
@@ -683,14 +689,19 @@ pub fn ingest_sqlite_provider(
                             .None => (),
                         }
                         batch.push(rec)
-                        if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("messages", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
                     }
+                    if cur_max > prev { hwm.insert("messages", cur_max) }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
                 tv.store.sql_fin(st)
             }
         } else if provider == "hermes" {
             if table_exists(src, "sessions") {
                 let prev = hwm.get_view("sessions").map({ move x => x }) ?? 0i64
+                let cur_max = prev
                 let st = tv.store.sql_prepare(src, "SELECT rowid, id, cwd, started_at, parent_session_id FROM sessions WHERE rowid > ?1 ORDER BY rowid")?
                 try {
                     tv.store.sql_bind_i64(st, 1, prev)?
@@ -700,18 +711,23 @@ pub fn ingest_sqlite_provider(
                         let cwd = tv.store.sql_col_str(st, 2)
                         let sa = tv.store.sql_col_str(st, 3)
                         let pa = tv.store.sql_col_str(st, 4)
-                        if rwid > (hwm.get_view("sessions").map({ move x => x }) ?? 0i64) { hwm.insert("sessions", rwid) }
+                        if rwid > cur_max { cur_max = rwid }
                         let rec = mk_sq_raw(install_id, source_id, "sessions:rowid:${rwid}", "session", "complete", observed_at, "{\"id\":${tv.domain.json_quote(id)}}")?
                         let psid = if pa.len() > 0 { mk_sess_id(provider, install_id, pa, false)? } else { "" }
                         push_session(mut rec, provider, mk_sess_id(provider, install_id, id, false)?, id, psid, sa, cwd)
                         batch.push(rec)
-                        if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("sessions", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
                     }
+                    if cur_max > prev { hwm.insert("sessions", cur_max) }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
                 tv.store.sql_fin(st)
             }
             if table_exists(src, "messages") {
                 let prev = hwm.get_view("messages").map({ move x => x }) ?? 0i64
+                let cur_max = prev
                 let st = tv.store.sql_prepare(src, "SELECT rowid, id, session_id, role, content, tool_call_id, tool_name, timestamp FROM messages WHERE rowid > ?1 ORDER BY rowid")?
                 try {
                     tv.store.sql_bind_i64(st, 1, prev)?
@@ -724,7 +740,7 @@ pub fn ingest_sqlite_provider(
                         let tcid = tv.store.sql_col_str(st, 5)
                         let tn = tv.store.sql_col_str(st, 6)
                         let ts = tv.store.sql_col_str(st, 7)
-                        if rwid > (hwm.get_view("messages").map({ move x => x }) ?? 0i64) { hwm.insert("messages", rwid) }
+                        if rwid > cur_max { cur_max = rwid }
                         let pl = "{\"content\":${tv.domain.json_quote(cnt)}}"
                         let rec = mk_sq_raw(install_id, source_id, "messages:rowid:${rwid}", role, "complete", observed_at, pl)?
                         let sid = mk_sess_id(provider, install_id, nsid, false)?
@@ -733,16 +749,21 @@ pub fn ingest_sqlite_provider(
                         if tn.len() > 0 { record_tool_call(mut tt, mut rec, sid, eid, tcid, tn)? }
                         if role == "tool" && tcid.len() > 0 { pairs.push(PairUpdate { call_id: tcid, result_ev_id: eid }) }
                         batch.push(rec)
-                        if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("messages", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
                     }
+                    if cur_max > prev { hwm.insert("messages", cur_max) }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
                 tv.store.sql_fin(st)
             }
         } else if provider == "opencode" {
-            let msg_roles = std.Map.new<str, str>()
+            let msg_roles = tv.domain.new_secure_map<str, str>()?
             // v1 session
             if table_exists(src, "session") {
                 let prev = hwm.get_view("session").map({ move x => x }) ?? 0i64
+                let cur_max = prev
                 let st = tv.store.sql_prepare(src, "SELECT rowid, id, directory, parent_id, time_created FROM session WHERE rowid > ?1 ORDER BY rowid")?
                 try {
                     tv.store.sql_bind_i64(st, 1, prev)?
@@ -752,20 +773,25 @@ pub fn ingest_sqlite_provider(
                         let dir = tv.store.sql_col_str(st, 2)
                         let pa = tv.store.sql_col_str(st, 3)
                         let tc = tv.native.TvSys.sql_col_i64(st, 4)
-                        if rwid > (hwm.get_view("session").map({ move x => x }) ?? 0i64) { hwm.insert("session", rwid) }
+                        if rwid > cur_max { cur_max = rwid }
                         let ts = tv.domain.normalize_ts_i64(tc) ?? ""
                         let rec = mk_sq_raw(install_id, source_id, "session:rowid:${rwid}", "session", "complete", observed_at, "{\"cwd\":${tv.domain.json_quote(dir)},\"id\":${tv.domain.json_quote(id)}}")?
                         let psid = if pa.len() > 0 { mk_sess_id(provider, install_id, pa, false)? } else { "" }
                         push_session(mut rec, provider, mk_sess_id(provider, install_id, id, false)?, id, psid, ts, dir)
                         batch.push(rec)
-                        if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("session", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
                     }
+                    if cur_max > prev { hwm.insert("session", cur_max) }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
                 tv.store.sql_fin(st)
             }
             // v1 message
             if table_exists(src, "message") {
                 let prev = hwm.get_view("message").map({ move x => x }) ?? 0i64
+                let cur_max = prev
                 let st = tv.store.sql_prepare(src, "SELECT rowid, id, session_id, time_created, data FROM message WHERE rowid > ?1 ORDER BY rowid")?
                 try {
                     tv.store.sql_bind_i64(st, 1, prev)?
@@ -775,7 +801,7 @@ pub fn ingest_sqlite_provider(
                         let nsid = tv.store.sql_col_str(st, 2)
                         let tc = tv.native.TvSys.sql_col_i64(st, 3)
                         let pj = tv.store.sql_col_str(st, 4)
-                        if rwid > (hwm.get_view("message").map({ move x => x }) ?? 0i64) { hwm.insert("message", rwid) }
+                        if rwid > cur_max { cur_max = rwid }
                         let role = try { std.json.Cursor.new(pj).opt_str("role")? } catch { _ => .None } ?? "assistant"
                         msg_roles.insert(id.clone(), role.clone())
                         let ts = tv.domain.normalize_ts_i64(tc) ?? ""
@@ -783,14 +809,19 @@ pub fn ingest_sqlite_provider(
                         let et = if role == "user" { "user_message" } else if role == "system" { "system_message" } else { "assistant_message" }
                         let _ = push_event(mut rec, provider, mk_sess_id(provider, install_id, nsid, false)?, nsid, et, role, ts, rwid, pj, "")?
                         batch.push(rec)
-                        if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("message", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
                     }
+                    if cur_max > prev { hwm.insert("message", cur_max) }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
                 tv.store.sql_fin(st)
             }
             // v1 part (inherits parent message role + classifies tool parts!)
             if table_exists(src, "part") {
                 let prev = hwm.get_view("part").map({ move x => x }) ?? 0i64
+                let cur_max = prev
                 let st = tv.store.sql_prepare(src, "SELECT rowid, id, message_id, session_id, time_created, data FROM part WHERE rowid > ?1 ORDER BY rowid")?
                 try {
                     tv.store.sql_bind_i64(st, 1, prev)?
@@ -800,7 +831,7 @@ pub fn ingest_sqlite_provider(
                         let nsid = tv.store.sql_col_str(st, 3)
                         let tc = tv.native.TvSys.sql_col_i64(st, 4)
                         let pj = tv.store.sql_col_str(st, 5)
-                        if rwid > (hwm.get_view("part").map({ move x => x }) ?? 0i64) { hwm.insert("part", rwid) }
+                        if rwid > cur_max { cur_max = rwid }
                         let ptype = try { std.json.Cursor.new(pj).opt_str("type")? } catch { _ => .None } ?? "text"
                         let mrole = msg_roles.get_view(mid).map({ move x => x.clone() }) ?? "assistant"
                         let et = if ptype == "tool" { "tool_call" }
@@ -817,14 +848,19 @@ pub fn ingest_sqlite_provider(
                             record_tool_call(mut tt, mut rec, sid, eid, cid, tname)?
                         }
                         batch.push(rec)
-                        if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("part", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
                     }
+                    if cur_max > prev { hwm.insert("part", cur_max) }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
                 tv.store.sql_fin(st)
             }
             // v1 event table
             if table_exists(src, "event") {
                 let prev = hwm.get_view("event").map({ move x => x }) ?? 0i64
+                let cur_max = prev
                 let st = tv.store.sql_prepare(src, "SELECT rowid, id, aggregate_id, seq, type, data FROM event WHERE rowid > ?1 ORDER BY rowid")?
                 try {
                     tv.store.sql_bind_i64(st, 1, prev)?
@@ -834,18 +870,23 @@ pub fn ingest_sqlite_provider(
                         let seq = tv.native.TvSys.sql_col_i64(st, 3)
                         let tp = tv.store.sql_col_str(st, 4)
                         let pj = tv.store.sql_col_str(st, 5)
-                        if rwid > (hwm.get_view("event").map({ move x => x }) ?? 0i64) { hwm.insert("event", rwid) }
+                        if rwid > cur_max { cur_max = rwid }
                         let rec = mk_sq_raw(install_id, source_id, "event:rowid:${rwid}", tp, "complete", observed_at, pj)?
                         let _ = push_event(mut rec, provider, mk_sess_id(provider, install_id, agg, false)?, agg, "metadata", tp, "", seq, pj, "")?
                         batch.push(rec)
-                        if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("event", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
                     }
+                    if cur_max > prev { hwm.insert("event", cur_max) }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
                 tv.store.sql_fin(st)
             }
             // v2 session_v2 (OpenCode v2!)
             if table_exists(src, "session_v2") {
                 let prev = hwm.get_view("session_v2").map({ move x => x }) ?? 0i64
+                let cur_max = prev
                 let has_dir = col_exists(src, "session_v2", "directory")
                 let has_par = col_exists(src, "session_v2", "parent_id")
                 let sql = "SELECT rowid, id, ${if has_dir { "COALESCE(directory,'')" } else { "''" }}, ${if has_par { "COALESCE(parent_id,'')" } else { "''" }}, COALESCE(time_created,0) FROM session_v2 WHERE rowid > ?1 ORDER BY rowid"
@@ -858,20 +899,25 @@ pub fn ingest_sqlite_provider(
                         let dir = tv.store.sql_col_str(st, 2)
                         let pa = tv.store.sql_col_str(st, 3)
                         let tc = tv.native.TvSys.sql_col_i64(st, 4)
-                        if rwid > (hwm.get_view("session_v2").map({ move x => x }) ?? 0i64) { hwm.insert("session_v2", rwid) }
+                        if rwid > cur_max { cur_max = rwid }
                         let ts = tv.domain.normalize_ts_i64(tc) ?? ""
                         let rec = mk_sq_raw(install_id, source_id, "session_v2:rowid:${rwid}", "session_v2", "complete", observed_at, "{\"cwd\":${tv.domain.json_quote(dir)},\"id\":${tv.domain.json_quote(id)}}")?
                         let psid = if pa.len() > 0 { mk_sess_id(provider, install_id, pa, false)? } else { "" }
                         push_session(mut rec, provider, mk_sess_id(provider, install_id, id, false)?, id, psid, ts, dir)
                         batch.push(rec)
-                        if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("session_v2", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
                     }
+                    if cur_max > prev { hwm.insert("session_v2", cur_max) }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
                 tv.store.sql_fin(st)
             }
             // v2 session_message (OpenCode v2!)
             if table_exists(src, "session_message") {
                 let prev = hwm.get_view("session_message").map({ move x => x }) ?? 0i64
+                let cur_max = prev
                 let has_data = col_exists(src, "session_message", "data")
                 let has_role = col_exists(src, "session_message", "role")
                 let has_content = col_exists(src, "session_message", "content")
@@ -897,20 +943,25 @@ pub fn ingest_sqlite_provider(
                             let cnt = tv.store.sql_col_str(st, 4)
                             pj = "{\"content\":${tv.domain.json_quote(cnt)},\"role\":${tv.domain.json_quote(role)}}"
                         }
-                        if rwid > (hwm.get_view("session_message").map({ move x => x }) ?? 0i64) { hwm.insert("session_message", rwid) }
+                        if rwid > cur_max { cur_max = rwid }
                         let ts = tv.domain.normalize_ts_i64(tc) ?? ""
                         let et = if role == "user" { "user_message" } else if role == "system" { "system_message" } else { "assistant_message" }
                         let rec = mk_sq_raw(install_id, source_id, "session_message:rowid:${rwid}", role, "complete", observed_at, pj)?
                         let _ = push_event(mut rec, provider, mk_sess_id(provider, install_id, nsid, false)?, nsid, et, "session_message", ts, rwid, pj, "")?
                         batch.push(rec)
-                        if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("session_message", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
                     }
+                    if cur_max > prev { hwm.insert("session_message", cur_max) }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
                 tv.store.sql_fin(st)
             }
         } else if provider == "openclaw" {
             if table_exists(src, "acp_sessions") {
                 let prev = hwm.get_view("acp_sessions").map({ move x => x }) ?? 0i64
+                let cur_max = prev
                 let st = tv.store.sql_prepare(src, "SELECT rowid, id, created_at FROM acp_sessions WHERE rowid > ?1 ORDER BY rowid")?
                 try {
                     tv.store.sql_bind_i64(st, 1, prev)?
@@ -918,17 +969,22 @@ pub fn ingest_sqlite_provider(
                         let rwid = tv.native.TvSys.sql_col_i64(st, 0)
                         let id = tv.store.sql_col_str(st, 1)
                         let ca = tv.store.sql_col_str(st, 2)
-                        if rwid > (hwm.get_view("acp_sessions").map({ move x => x }) ?? 0i64) { hwm.insert("acp_sessions", rwid) }
+                        if rwid > cur_max { cur_max = rwid }
                         let rec = mk_sq_raw(install_id, source_id, "acp_sessions:rowid:${rwid}", "acp_session", "complete", observed_at, "{\"id\":${tv.domain.json_quote(id)}}")?
                         push_session(mut rec, provider, mk_sess_id(provider, install_id, id, false)?, id, "", ca, "")
                         batch.push(rec)
-                        if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("acp_sessions", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
                     }
+                    if cur_max > prev { hwm.insert("acp_sessions", cur_max) }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
                 tv.store.sql_fin(st)
             }
             if table_exists(src, "acp_replay_events") {
                 let prev = hwm.get_view("acp_replay").map({ move x => x }) ?? 0i64
+                let cur_max = prev
                 let st = tv.store.sql_prepare(src, "SELECT rowid, id, session_id, seq, type, payload FROM acp_replay_events WHERE rowid > ?1 ORDER BY rowid")?
                 try {
                     tv.store.sql_bind_i64(st, 1, prev)?
@@ -938,19 +994,24 @@ pub fn ingest_sqlite_provider(
                         let seq = tv.native.TvSys.sql_col_i64(st, 3)
                         let tp = tv.store.sql_col_str(st, 4)
                         let pj = tv.store.sql_col_str(st, 5)
-                        if rwid > (hwm.get_view("acp_replay").map({ move x => x }) ?? 0i64) { hwm.insert("acp_replay", rwid) }
+                        if rwid > cur_max { cur_max = rwid }
                         let rec = mk_sq_raw(install_id, source_id, "acp_replay:rowid:${rwid}", tp, "complete", observed_at, pj)?
                         let et = if tp.contains("user") { "user_message" } else { "assistant_message" }
                         let _ = push_event(mut rec, provider, mk_sess_id(provider, install_id, nsid, false)?, nsid, et, tp, "", seq, pj, "")?
                         batch.push(rec)
-                        if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("acp_replay", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
                     }
+                    if cur_max > prev { hwm.insert("acp_replay", cur_max) }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
                 tv.store.sql_fin(st)
             }
             // OpenClaw subagent_runs!
             if table_exists(src, "subagent_runs") {
                 let prev = hwm.get_view("subagent").map({ move x => x }) ?? 0i64
+                let cur_max = prev
                 let st = tv.store.sql_prepare(src, "SELECT rowid, id, parent_session_id, status, meta_json FROM subagent_runs WHERE rowid > ?1 ORDER BY rowid")?
                 try {
                     tv.store.sql_bind_i64(st, 1, prev)?
@@ -960,20 +1021,25 @@ pub fn ingest_sqlite_provider(
                         let par = tv.store.sql_col_str(st, 2)
                         let status = tv.store.sql_col_str(st, 3)
                         let mj = tv.store.sql_col_str(st, 4)
-                        if rwid > (hwm.get_view("subagent").map({ move x => x }) ?? 0i64) { hwm.insert("subagent", rwid) }
+                        if rwid > cur_max { cur_max = rwid }
                         let pl = "{\"id\":${tv.domain.json_quote(id)},\"meta\":${if mj.len() > 0 { mj } else { "{}" }},\"status\":${tv.domain.json_quote(status)}}"
                         let rec = mk_sq_raw(install_id, source_id, "subagent:rowid:${rwid}", "subagent_run", "complete", observed_at, pl)?
                         let psid = if par.len() > 0 { mk_sess_id(provider, install_id, par, false)? } else { "" }
                         push_session(mut rec, provider, mk_sess_id(provider, install_id, id, false)?, id, psid, "", "")
                         batch.push(rec)
-                        if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("subagent", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
                     }
+                    if cur_max > prev { hwm.insert("subagent", cur_max) }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
                 tv.store.sql_fin(st)
             }
         } else if provider == "pi-durable" {
             if table_exists(src, "conversations") {
                 let prev = hwm.get_view("conversations").map({ move x => x }) ?? 0i64
+                let cur_max = prev
                 let st = tv.store.sql_prepare(src, "SELECT rowid, id, record FROM conversations WHERE rowid > ?1 ORDER BY rowid")?
                 try {
                     tv.store.sql_bind_i64(st, 1, prev)?
@@ -981,7 +1047,7 @@ pub fn ingest_sqlite_provider(
                         let rwid = tv.native.TvSys.sql_col_i64(st, 0)
                         let cid = tv.native.TvSys.sql_col_i64(st, 1)
                         let pj = tv.store.sql_col_str(st, 2)
-                        if rwid > (hwm.get_view("conversations").map({ move x => x }) ?? 0i64) { hwm.insert("conversations", rwid) }
+                        if rwid > cur_max { cur_max = rwid }
                         let nsid = "${cid}"
                         // Parse parent.conversationId from record JSON!
                         let parent_sid = ""
@@ -1002,13 +1068,18 @@ pub fn ingest_sqlite_provider(
                         let rec = mk_sq_raw(install_id, source_id, "conversations:rowid:${rwid}", "conversation", "complete", observed_at, pj)?
                         push_session(mut rec, provider, mk_sess_id(provider, install_id, nsid, false)?, nsid, parent_sid, "", "")
                         batch.push(rec)
-                        if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("conversations", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
                     }
+                    if cur_max > prev { hwm.insert("conversations", cur_max) }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
                 tv.store.sql_fin(st)
             }
             if table_exists(src, "entries") {
                 let prev = hwm.get_view("entries").map({ move x => x }) ?? 0i64
+                let cur_max = prev
                 let st = tv.store.sql_prepare(src, "SELECT rowid, id, conversation_id, commit_seq, record FROM entries WHERE rowid > ?1 ORDER BY rowid")?
                 try {
                     tv.store.sql_bind_i64(st, 1, prev)?
@@ -1017,7 +1088,7 @@ pub fn ingest_sqlite_provider(
                         let cid = tv.native.TvSys.sql_col_i64(st, 2)
                         let cseq = tv.native.TvSys.sql_col_i64(st, 3)
                         let pj = tv.store.sql_col_str(st, 4)
-                        if rwid > (hwm.get_view("entries").map({ move x => x }) ?? 0i64) { hwm.insert("entries", rwid) }
+                        if rwid > cur_max { cur_max = rwid }
                         let nsid = "${cid}"
                         let d_res: Option<std.json.Value> = try { .Some(std.json.Value.parse(pj)?) } catch { _ => .None }
                         match d_res {
@@ -1062,13 +1133,18 @@ pub fn ingest_sqlite_provider(
                                 batch.push(mk_quarantine_raw(install_id, source_id, "entries:rowid:${rwid}", "malformed_json", observed_at, pb)?)
                             },
                         }
-                        if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("entries", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
                     }
+                    if cur_max > prev { hwm.insert("entries", cur_max) }
                 } catch { e => { tv.store.sql_fin(st); fail e } }
                 tv.store.sql_fin(st)
             }
         } else if is_ref && table_exists(src, "events") {
             let prev = hwm.get_view("events").map({ move x => x }) ?? 0i64
+            let cur_max = prev
             let has_sid = col_exists(src, "events", "session_id")
             let body_col = if col_exists(src, "events", "payload") { "payload" } else { "body" }
             let sql = "SELECT rowid, id, ${if has_sid { "COALESCE(session_id,'ref')" } else { "'ref'" }}, type, COALESCE(${body_col},'{}') FROM events WHERE rowid > ?1 ORDER BY rowid"
@@ -1080,12 +1156,16 @@ pub fn ingest_sqlite_provider(
                     let nsid = tv.store.sql_col_str(st, 2)
                     let tp = tv.store.sql_col_str(st, 3)
                     let pj = tv.store.sql_col_str(st, 4)
-                    if rwid > (hwm.get_view("events").map({ move x => x }) ?? 0i64) { hwm.insert("events", rwid) }
+                    if rwid > cur_max { cur_max = rwid }
                     let rec = mk_sq_raw(install_id, source_id, "events:rowid:${rwid}", tp, "complete", observed_at, pj)?
                     let _ = push_event(mut rec, provider, mk_sess_id(provider, install_id, nsid, true)?, nsid, if tp == "user" { "user_message" } else { "assistant_message" }, tp, "", rwid, pj, "")?
                     batch.push(rec)
-                    if batch.len() >= 64 { flush_sq_batch(v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)? }
+                    if batch.len() >= 64 {
+                        if cur_max > prev { hwm.insert("events", cur_max) }
+                        flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                    }
                 }
+                if cur_max > prev { hwm.insert("events", cur_max) }
             } catch { e => { tv.store.sql_fin(st); fail e } }
             tv.store.sql_fin(st)
         } else {
@@ -1093,7 +1173,7 @@ pub fn ingest_sqlite_provider(
         }
 
         let ca = serialize_hwm_map(hwm)
-        flush_sq_batch(v, run_id, source_id, cursor_before, ca, mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+        flush_sq_batch(mut v, run_id, source_id, cursor_before, ca, mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
         let _ = tv.native.TvSys.sql_close(src)
         SqliteIngestResult { cursor_after: ca, inserted: tot_ins, quarantined: tot_q, unknown: tot_u, tombstoned: tot_t, emitted: tot_em }
     } catch { e => {
@@ -1130,7 +1210,11 @@ pub fn cmd_adapters(as_json: bool) -> tv.domain.CmdResult {
 pub fn check_jsonl_conformance(provider: str, content: [u8]) -> Result<i64, str> needs { tv.native.TvSys } {
     if content.len() == 0 { return .Err("empty fixture") }
     let ctx = ""
-    let tt = new_tool_tracker()
+    let tt_res: std.Result<ToolTracker, str> = try { .Ok(new_tool_tracker()?) } catch { e => .Err(tv.domain.error_message(e)) }
+    let tt = match tt_res {
+        .Ok(t) => t,
+        .Err(m) => return .Err(m),
+    }
     let pairs = Vec.new<PairUpdate>()
     let pos: u64 = 0
     let emitted: i64 = 0
@@ -1208,7 +1292,7 @@ pub fn cmd_conformance(fixtures_dir: str, as_json: bool) -> tv.domain.CmdResult 
             let v = tv.store.vault_open(tmp_dir, false)?
             let passed_case = try {
                 tv.store.sql_exec(v.db, "INSERT INTO installations(id,fingerprint,roots_json,created_at) VALUES('inst_conf','conf','[]','2026-10-01T00:00:00.000Z');INSERT INTO source_objects(id,installation_id,provider,kind,path,portable_path) VALUES('src_conf','inst_conf','conf','sqlite','conf','conf');INSERT INTO ingest_runs(id,state,started_at,stats_json,config_json) VALUES('run_conf','running','2026-10-01T00:00:00.000Z','{}','{}');")?
-                let sr = ingest_sqlite_provider(v, prov, path, "inst_conf", "src_conf", 0, "{}", "run_conf", "2026-10-01T00:00:00.000Z")?
+                let sr = ingest_sqlite_provider(mut v, prov, path, "inst_conf", "src_conf", 0, "{}", "run_conf", "2026-10-01T00:00:00.000Z")?
                 let tools = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM tool_executions;")?
                 let parents = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM sessions WHERE parent_session_id IS NOT NULL;")?
                 let sess = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM sessions;")?

@@ -19,15 +19,13 @@ test:
 sanitize:
 	TRACE_VAULT_FIXTURES_DIR=$(PWD)/fixtures/providers blood test --dev --asan --timeout 180
 	TRACE_VAULT_FIXTURES_DIR=$(PWD)/fixtures/providers blood test --dev --ubsan --timeout 180
+	TRACE_VAULT_FIXTURES_DIR=$(PWD)/fixtures/providers blood test --dev --tsan --timeout 180
 
 build:
 	blood build --release --opt z --lto full --strip-blame tv.main -o tv/trace-vault
 
 seal: build
-	@if nm -u tv/trace-vault | grep -E '_(socket|connect|bind|listen|accept|getaddrinfo)$$'; then \
-		echo "ERROR: network symbol found" >&2; exit 1; \
-	fi
-	@echo "Binary seal OK ($$(wc -c < tv/trace-vault | tr -d ' ') bytes, zero network symbols)"
+	@bash scripts/check_seal.sh tv/trace-vault
 
 conformance: build
 	./tv/trace-vault --json conformance fixtures/providers
@@ -36,7 +34,8 @@ smoke: build
 	@work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; \
 	./tv/trace-vault --vault "$$work/v" init; \
 	./tv/trace-vault --vault "$$work/v" --json ingest --root fixtures/providers; \
-	./tv/trace-vault --vault "$$work/v" --json verify || test "$$?" -eq 2; \
+	verify_rc=0; verify_json=$$(./tv/trace-vault --vault "$$work/v" --json verify) || verify_rc=$$?; \
+	printf '%s\n' "$$verify_json" | python3 scripts/check_verify_json.py "$$verify_rc"; \
 	./tv/trace-vault --vault "$$work/v" --json doctor; \
 	./tv/trace-vault --vault "$$work/v" --json search fixture; \
 	./tv/trace-vault --vault "$$work/v" context-pack --native-session pi:latest --format json >/dev/null

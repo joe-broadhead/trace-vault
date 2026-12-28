@@ -30,11 +30,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang libsqlite3-dev libssl-dev libzstd-dev
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang lld binutils libsqlite3-dev libssl-dev libzstd-dev
           CLANG_VER="$(clang --version | head -n1 | grep -oE '[0-9]+' | head -n1 || true)"
           if [ -n "$CLANG_VER" ]; then
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "libclang-rt-${CLANG_VER}-dev" || true
           fi
+          command -v ld.lld
+          ld.lld --version
 
       - name: Install system build deps (macOS)
         if: runner.os == 'macOS'
@@ -86,21 +88,39 @@ jobs:
           blood test --dev --asan --timeout 180
           blood test --dev --ubsan --timeout 180
 
+      - name: Blood test (TSan)
+        env:
+          TRACE_VAULT_FIXTURES_DIR: ${{ github.workspace }}/fixtures/providers
+        run: |
+          # Separate invocation: Blood rejects combining --asan/--ubsan/--tsan.
+          blood test --dev --tsan --timeout 180
+
       - name: Blood release build, seal check & smoke
         run: |
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            echo "ld.lld: $(command -v ld.lld)"
+          fi
           blood build --release --opt z --lto full --strip-blame tv.main -o tv/trace-vault
           ls -lh tv/trace-vault
-          if nm -u tv/trace-vault | grep -E '_(socket|connect|bind|listen|accept|getaddrinfo)$| (socket|connect|bind|listen|accept|getaddrinfo)(@|$)'; then
-            echo "ERROR: unexpected network symbols in trace-vault binary" >&2
-            exit 1
-          fi
+          size_bytes="$(wc -c < tv/trace-vault | tr -d ' ')"
+          size_kib="$(awk -v b="${size_bytes}" 'BEGIN { printf "%.1f KiB", b / 1024 }')"
+          {
+            echo "### Release build (${RUNNER_OS})"
+            echo "- Binary size: \`${size_bytes}\` bytes (\`${size_kib}\`)"
+            if [ "${RUNNER_OS}" = "Linux" ]; then
+              echo "- Linker: \`$(command -v ld.lld)\` (\`$(ld.lld --version | head -n1)\`)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          bash scripts/check_seal.sh tv/trace-vault
           ./tv/trace-vault --version
           ./tv/trace-vault --json conformance fixtures/providers
           work="$(mktemp -d)"
           trap 'rm -rf "$work"' EXIT
           ./tv/trace-vault --vault "$work/v" init
           ./tv/trace-vault --vault "$work/v" --json ingest --root fixtures/providers
-          ./tv/trace-vault --vault "$work/v" --json verify || test "$?" -eq 2
+          verify_rc=0
+          verify_json="$(./tv/trace-vault --vault "$work/v" --json verify)" || verify_rc=$?
+          printf '%s\n' "$verify_json" | python3 scripts/check_verify_json.py "$verify_rc"
           ./tv/trace-vault --vault "$work/v" --json doctor
           ./tv/trace-vault --vault "$work/v" --json search fixture
           ./tv/trace-vault --vault "$work/v" context-pack --native-session pi:latest --format json >/dev/null
