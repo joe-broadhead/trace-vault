@@ -1,0 +1,1334 @@
+namespace tv.adapters
+
+pub fn all_providers() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("claude-code"); v.push("codex"); v.push("dsh"); v.push("goose")
+    v.push("grok"); v.push("hermes"); v.push("openclaw"); v.push("opencode")
+    v.push("pi"); v.push("pi-durable"); v.push("prime"); v.push("reference")
+    v.push("reference-sqlite")
+    v
+}
+
+pub fn canonical_provider(name: str) -> Option<str> {
+    if name == "claude" { return .Some("claude-code") }
+    if name == "opencode2" { return .Some("opencode") }
+    let ps = all_providers()
+    let i: u64 = 0
+    while i < ps.len() {
+        if ps[i] == name { return .Some(ps[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+pub fn provider_is_enrollable(name: str) -> bool {
+    match canonical_provider(name) {
+        .Some(c) => c != "reference" && c != "reference-sqlite",
+        .None => false,
+    }
+}
+
+pub fn empty_emission(kind: str) -> tv.store.Emission {
+    tv.store.Emission {
+        kind: kind.clone(), id: "", session_id: "", provider: "", native_session_id: "",
+        parent_session_id: "", event_type: "", native_type: "", occurred_at: "",
+        started_at: "", ended_at: "", parent_event_id: "", from_id: "", to_id: "",
+        edge_type: "", call_event_id: "", result_event_id: "", tool_name: "",
+        status: "", sequence: 0, has_sequence: false, metadata_json: "{}",
+        payload_json: "{}", evidence_json: "{}", content_hash: "",
+    }
+}
+
+fn mk_sess_id(prov: str, install_id: str, native_sid: str, is_ref: bool) -> str needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    if is_ref { tv.domain.id_from_parts("sess", [prov.clone(), native_sid.clone()])? }
+    else { tv.domain.id_from_parts("sess", [prov.clone(), install_id.clone(), native_sid.clone()])? }
+}
+
+fn mk_ev_id(sess_id: str, coord: str, chash: str) -> str needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    tv.domain.id_from_parts("ev", [sess_id.clone(), coord.clone(), chash.clone()])?
+}
+
+fn push_session(mut r: tv.store.RawRec, prov: str, sess_id: str, native_sid: str, parent_sid: str, started_at: str, cwd: str) {
+    let em = empty_emission("session")
+    em.id = sess_id.clone()
+    em.provider = prov.clone()
+    em.native_session_id = native_sid.clone()
+    em.parent_session_id = parent_sid.clone()
+    em.started_at = started_at.clone()
+    em.metadata_json = if cwd.len() > 0 { "{\"cwd\":${tv.domain.json_quote(cwd)}}" } else { "{}" }
+    r.ems.push(em)
+}
+
+fn push_handoff_if_present(mut r: tv.store.RawRec, sess_id: str, text: str) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    match tv.domain.parse_handoff_marker(text) {
+        .Some(hm) => {
+            let em = empty_emission("edge")
+            em.id = tv.domain.id_from_parts("edge", [hm.origin.clone(), sess_id.clone(), "handoff"])?
+            em.from_id = hm.origin
+            em.to_id = sess_id.clone()
+            em.edge_type = "handoff"
+            em.evidence_json = if hm.logical.len() > 0 {
+                "{\"logical_session_id\":${tv.domain.json_quote(hm.logical)},\"pack_id\":${tv.domain.json_quote(hm.pack_id)}}"
+            } else {
+                "{\"pack_id\":${tv.domain.json_quote(hm.pack_id)}}"
+            }
+            r.ems.push(em)
+        },
+        .None => (),
+    }
+}
+
+fn push_event(mut r: tv.store.RawRec, prov: str, sess_id: str, native_sid: str, etype: str, ntype: str, occurred_at: str, seq: i64, payload_json: str, parent_ev: str) -> str needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let pj = if payload_json.len() > 0 { payload_json } else { "{}" }
+    let pb: [u8] = pj
+    let ch = if pb.len() == r.raw_bytes.len() && tv.native.TvSys.crypto_memcmp(pb, r.raw_bytes.view_of()) == 0 {
+        r.content_hash.clone()
+    } else {
+        tv.domain.sha256_hex(pb)?
+    }
+    let eid = mk_ev_id(sess_id, r.coordinate, ch)?
+    let em = empty_emission("event")
+    em.id = eid.clone()
+    em.session_id = sess_id.clone()
+    em.provider = prov.clone()
+    em.native_session_id = native_sid.clone()
+    em.event_type = etype.clone()
+    em.native_type = ntype.clone()
+    em.occurred_at = occurred_at.clone()
+    em.sequence = seq
+    em.has_sequence = true
+    em.parent_event_id = parent_ev.clone()
+    em.payload_json = pj.clone()
+    em.content_hash = ch
+    r.ems.push(em)
+
+    if etype == "user_message" && pj.contains("trace-vault:handoff") {
+        let txt = tv.domain.json_extract_text(pb)
+        if txt.len() > 0 { push_handoff_if_present(mut r, sess_id, txt)? }
+    }
+    eid
+}
+
+fn push_tool(mut r: tv.store.RawRec, sess_id: str, call_ev_id: str, result_ev_id: str, call_id: str, tool_name: str, status: str) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let tname = if tool_name.len() > 0 { tool_name.clone() } else { "tool" }
+    let key_part = if call_id.len() > 0 { call_id.clone() } else { call_ev_id.clone() }
+    let tid = tv.domain.id_from_parts("tool", [sess_id.clone(), key_part, tname.clone()])?
+    let em = empty_emission("tool")
+    em.id = tid
+    em.session_id = sess_id.clone()
+    em.call_event_id = call_ev_id.clone()
+    em.result_event_id = result_ev_id.clone()
+    em.tool_name = tname
+    em.status = if status.len() > 0 { status.clone() } else { "observed" }
+    em.metadata_json = if call_id.len() > 0 { "{\"call_id\":${tv.domain.json_quote(call_id)}}" } else { "{}" }
+    r.ems.push(em)
+}
+
+// Track pending tool calls within a file/DB for universal result_event_id pairing!
+pub struct ToolTracker {
+    pub pending_call_ev: std.SecureMap<str, str>, // call_id -> call_event_id
+    pub pending_name: std.SecureMap<str, str>,    // call_id -> tool_name
+    pub pending_tid: std.SecureMap<str, str>,     // call_id -> tool_execution id
+}
+
+pub fn new_tool_tracker() -> ToolTracker needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    ToolTracker {
+        pending_call_ev: tv.domain.new_secure_map<str, str>()?,
+        pending_name: tv.domain.new_secure_map<str, str>()?,
+        pending_tid: tv.domain.new_secure_map<str, str>()?,
+    }
+}
+
+pub fn record_tool_call(mut tt: ToolTracker, mut r: tv.store.RawRec, sess_id: str, call_ev_id: str, call_id: str, tname: str) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let use_name = if tname.len() > 0 { tname.clone() } else { "tool" }
+    let kp = if call_id.len() > 0 { call_id.clone() } else { call_ev_id.clone() }
+    let tid = tv.domain.id_from_parts("tool", [sess_id.clone(), kp, use_name.clone()])?
+    push_tool(mut r, sess_id, call_ev_id, "", call_id, use_name, "called")?
+    if call_id.len() > 0 {
+        tt.pending_call_ev.insert(call_id.clone(), call_ev_id.clone())
+        tt.pending_name.insert(call_id.clone(), use_name)
+        tt.pending_tid.insert(call_id.clone(), tid)
+    }
+}
+
+pub fn resolve_tool_pairs(tt: ToolTracker, pairs: [PairUpdate]) -> Vec<tv.store.ToolPairUpdate> {
+    let out = Vec.with_capacity<tv.store.ToolPairUpdate>(pairs.len())
+    let i: u64 = 0
+    while i < pairs.len() {
+        let cid = pairs[i].call_id
+        if cid.len() > 0 {
+            match tt.pending_tid.get_view(cid) {
+                .Some(tid) => out.push(tv.store.ToolPairUpdate { tid: tid.to_owned(), result_ev_id: pairs[i].result_ev_id.clone() }),
+                .None => (),
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn mk_quarantine_raw(install_id: str, source_id: str, coord: str, reason: str, observed_at: str, raw: [u8]) -> tv.store.RawRec needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let ch = tv.domain.sha256_hex(raw)?
+    let rid = tv.domain.id_from_parts("raw", [install_id.clone(), source_id.clone(), coord.clone(), ch.clone()])?
+    let rb = Vec.with_capacity<u8>(raw.len())
+    let i: u64 = 0
+    while i < raw.len() { rb.push(raw[i]); i += 1 }
+    tv.store.RawRec {
+        id: rid, installation_id: install_id.clone(), source_id: source_id.clone(),
+        coordinate: coord.clone(), content_hash: ch, native_type: "invalid_json",
+        parse_state: "quarantined", parse_reason: reason.clone(), native_id: "",
+        parser_version: "0.2.0", observed_at: observed_at.clone(),
+        raw_bytes: rb, native_json: .None, ems: Vec.new<tv.store.Emission>(),
+    }
+}
+
+fn json_ts(doc: std.json.Value) -> str {
+    match doc.get_view("timestamp") { .Some(v) => match v.as_str() { .Some(s) => return s, .None => () }, .None => () }
+    match doc.get_view("ts") { .Some(v) => match v.as_str() { .Some(s) => return s, .None => () }, .None => () }
+    match doc.get_view("time") {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => return tv.domain.normalize_ts_i64(n) ?? "",
+            .None => (),
+        },
+        .None => (),
+    }
+    ""
+}
+
+fn extract_str(doc: std.json.Value, key: str) -> str {
+    match doc.get_view(key) { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+
+pub fn parse_jsonl_line(
+    provider: str,
+    install_id: str,
+    source_id: str,
+    generation: i64,
+    byte_start: i64,
+    line_bytes: [u8],
+    observed_at: str,
+    mut ctx_session: str,
+    mut tt: ToolTracker,
+    mut paired_results: Vec<PairUpdate>,
+) -> tv.store.RawRec needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let byte_end = byte_start + line_bytes.len().to_i64()
+    // Standardized coordinate: byte:{start}-{end}:g{generation} (DATA_MODEL.md:37!)
+    let coord = "byte:${byte_start}-${byte_end}:g${generation}"
+    let ch = tv.domain.sha256_hex(line_bytes)?
+    let rid = tv.domain.id_from_parts("raw", [install_id.clone(), source_id.clone(), coord.clone(), ch.clone()])?
+    let rb = Vec.with_capacity<u8>(line_bytes.len())
+    let bi: u64 = 0
+    while bi < line_bytes.len() { rb.push(line_bytes[bi]); bi += 1 }
+    let r = tv.store.RawRec {
+        id: rid, installation_id: install_id.clone(), source_id: source_id.clone(),
+        coordinate: coord, content_hash: ch, native_type: "unknown",
+        parse_state: "complete", parse_reason: "", native_id: "",
+        parser_version: "0.2.0", observed_at: observed_at.clone(),
+        raw_bytes: rb, native_json: .None, ems: Vec.new<tv.store.Emission>(),
+    }
+
+    // Explicit blank line record (zero silent drops)
+    let trim: u64 = 0
+    while trim < line_bytes.len() && (line_bytes[trim] == 32 || line_bytes[trim] == 9 || line_bytes[trim] == 13) { trim += 1 }
+    if trim == line_bytes.len() {
+        r.native_type = "blank"
+        r.parse_state = "excluded"
+        r.parse_reason = "blank_line"
+        return r
+    }
+
+    let doc_res: Option<std.json.Value> = try { .Some(std.json.Value.parse_bytes(line_bytes)?) } catch { _ => .None }
+    let doc = match doc_res {
+        .Some(d) => d,
+        .None => {
+            r.native_type = "invalid_json"
+            r.parse_state = "quarantined"
+            r.parse_reason = "malformed_json"
+            return r
+        },
+    }
+    if !doc.is_object() {
+        r.native_type = "invalid_json"
+        r.parse_state = "quarantined"
+        r.parse_reason = "json_not_object"
+        return r
+    }
+    let line_str = try { std.text.from_utf8_slice(line_bytes)? } catch { _ => "{}" }
+    r.native_json = .Some(line_str.clone())
+
+    let ntype = extract_str(doc, "type")
+    if ntype.len() == 0 { ntype = extract_str(doc, "event") }
+    if ntype.len() == 0 { ntype = "unknown" }
+    r.native_type = ntype.clone()
+
+    let ts = json_ts(doc)
+    let nsid = extract_str(doc, "sessionId")
+    if nsid.len() == 0 { nsid = extract_str(doc, "session_id") }
+    if nsid.len() == 0 {
+        match doc.get_view("params") {
+            .Some(pv) => { nsid = extract_str(pv, "sessionId") },
+            .None => (),
+        }
+    }
+    if ntype == "session" || ntype == "session_meta" {
+        let id = extract_str(doc, "id")
+        if id.len() == 0 {
+            match doc.get_view("payload") { .Some(pl) => { id = extract_str(pl, "id") }, .None => () }
+        }
+        if id.len() > 0 { nsid = id }
+    }
+    if nsid.len() > 0 { ctx_session = nsid.clone() }
+    let use_nsid = if ctx_session.len() > 0 { ctx_session.clone() } else if nsid.len() > 0 { nsid } else { source_id.clone() }
+    r.native_id = use_nsid.clone()
+
+    let is_ref = provider == "reference"
+    let sess_id = mk_sess_id(provider, install_id, use_nsid, is_ref)?
+    let seq = match doc.get_view("seq") { .Some(v) => v.as_i64() ?? byte_start, .None => byte_start }
+
+    if provider == "claude-code" {
+        if ntype == "user" {
+            let et = "user_message"
+            let tcall_id = ""
+            match doc.get_view("message") {
+                .Some(m) => match m.get_view("content") {
+                    .Some(c) => if c.is_array() && c.len() > 0 {
+                        match c.at_view(0) {
+                            .Some(item) => if extract_str(item, "type") == "tool_result" {
+                                et = "tool_result"
+                                tcall_id = extract_str(item, "tool_use_id")
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+            let eid = push_event(mut r, provider, sess_id, use_nsid, et, ntype, ts, seq, line_str, "")?
+            if tcall_id.len() > 0 { paired_results.push(PairUpdate { call_id: tcall_id, result_ev_id: eid }) }
+        } else if ntype == "assistant" {
+            let eid = push_event(mut r, provider, sess_id, use_nsid, "assistant_message", ntype, ts, seq, line_str, "")?
+            match doc.get_view("message") {
+                .Some(m) => match m.get_view("content") {
+                    .Some(c) => if c.is_array() {
+                        let k: u64 = 0
+                        while k < c.len() {
+                            match c.at_view(k) {
+                                .Some(it) => if extract_str(it, "type") == "tool_use" {
+                                    record_tool_call(mut tt, mut r, sess_id, eid, extract_str(it, "id"), extract_str(it, "name"))?
+                                },
+                                .None => (),
+                            }
+                            k += 1
+                        }
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+        } else if ntype == "mode" || ntype == "queue-operation" {
+            push_session(mut r, provider, sess_id, use_nsid, "", ts, extract_str(doc, "cwd"))
+            r.parse_state = "partial"
+        } else {
+            r.parse_state = "unknown"
+        }
+    } else if provider == "codex" {
+        let pl_opt = doc.get_view("payload")
+        if ntype == "session_meta" {
+            let cwd = match pl_opt { .Some(pl) => extract_str(pl, "cwd"), .None => "" }
+            push_session(mut r, provider, sess_id, use_nsid, "", ts, cwd)
+        } else if ntype == "response_item" {
+            match pl_opt {
+                .Some(pl) => {
+                    let pt = extract_str(pl, "type")
+                    if pt == "message" {
+                        let role = extract_str(pl, "role")
+                        let _ = push_event(mut r, provider, sess_id, use_nsid, if role == "user" { "user_message" } else { "assistant_message" }, ntype, ts, seq, line_str, "")?
+                    } else if pt == "function_call" {
+                        let eid = push_event(mut r, provider, sess_id, use_nsid, "tool_call", ntype, ts, seq, line_str, "")?
+                        record_tool_call(mut tt, mut r, sess_id, eid, extract_str(pl, "call_id"), extract_str(pl, "name"))?
+                    } else if pt == "function_call_output" {
+                        let eid = push_event(mut r, provider, sess_id, use_nsid, "tool_result", ntype, ts, seq, line_str, "")?
+                        let cid = extract_str(pl, "call_id")
+                        if cid.len() > 0 { paired_results.push(PairUpdate { call_id: cid, result_ev_id: eid.clone() }) }
+                    } else { r.parse_state = "unknown" }
+                },
+                .None => { r.parse_state = "unknown" },
+            }
+        } else if ntype == "event_msg" {
+            match pl_opt {
+                .Some(pl) => if extract_str(pl, "type") == "agent_message" {
+                    let _ = push_event(mut r, provider, sess_id, use_nsid, "assistant_message", ntype, ts, seq, line_str, "")?
+                } else { r.parse_state = "partial" },
+                .None => { r.parse_state = "partial" },
+            }
+        } else if ntype == "turn_context" {
+            r.parse_state = "partial"
+        } else { r.parse_state = "unknown" }
+    } else if provider == "dsh" {
+        if ntype == "user/message" { let _ = push_event(mut r, provider, sess_id, use_nsid, "user_message", ntype, ts, seq, line_str, "")? }
+        else if ntype == "assistant/message" { let _ = push_event(mut r, provider, sess_id, use_nsid, "assistant_message", ntype, ts, seq, line_str, "")? }
+        else if ntype == "tool/call" {
+            let eid = push_event(mut r, provider, sess_id, use_nsid, "tool_call", ntype, ts, seq, line_str, "")?
+            match doc.get_view("data") {
+                .Some(d) => record_tool_call(mut tt, mut r, sess_id, eid, extract_str(d, "callId"), extract_str(d, "name"))?,
+                .None => record_tool_call(mut tt, mut r, sess_id, eid, "", "tool")?,
+            }
+        } else if ntype == "tool/result" {
+            let eid = push_event(mut r, provider, sess_id, use_nsid, "tool_result", ntype, ts, seq, line_str, "")?
+            match doc.get_view("data") {
+                .Some(d) => match d.get_view("message") {
+                    .Some(m) => {
+                        let cid = extract_str(m, "toolCallId")
+                        if cid.len() > 0 { paired_results.push(PairUpdate { call_id: cid, result_ev_id: eid.clone() }) }
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+        } else { r.parse_state = "unknown" }
+    } else if provider == "grok" {
+        if ntype == "turn_started" {
+            push_session(mut r, provider, sess_id, use_nsid, "", ts, "")
+        } else if ntype == "user_message" {
+            let _ = push_event(mut r, provider, sess_id, use_nsid, "user_message", ntype, ts, seq, line_str, "")?
+        } else if ntype == "assistant_message" {
+            let _ = push_event(mut r, provider, sess_id, use_nsid, "assistant_message", ntype, ts, seq, line_str, "")?
+        } else if ntype == "tool_call" {
+            let eid = push_event(mut r, provider, sess_id, use_nsid, "tool_call", ntype, ts, seq, line_str, "")?
+            record_tool_call(mut tt, mut r, sess_id, eid, extract_str(doc, "call_id"), extract_str(doc, "name"))?
+        } else if ntype == "tool_result" {
+            let eid = push_event(mut r, provider, sess_id, use_nsid, "tool_result", ntype, ts, seq, line_str, "")?
+            let cid = extract_str(doc, "call_id")
+            if cid.len() > 0 { paired_results.push(PairUpdate { call_id: cid, result_ev_id: eid }) }
+        } else if ntype == "usage" || ntype == "notification" {
+            let _ = push_event(mut r, provider, sess_id, use_nsid, "metadata", ntype, ts, seq, line_str, "")?
+        } else if ntype == "loop_started" || ntype == "phase_changed" || ntype == "turn_completed" {
+            r.parse_state = "partial"
+        } else { r.parse_state = "unknown" }
+    } else if provider == "pi" || provider == "openclaw" || provider == "prime" || provider == "reference" {
+        if ntype == "session" || ntype == "session_start" {
+            push_session(mut r, provider, sess_id, use_nsid, "", ts, extract_str(doc, "cwd"))
+        } else if ntype == "message" || ntype == "user" || ntype == "assistant" {
+            let msg_opt = doc.get_view("message")
+            let role = extract_str(doc, "role")
+            if role.len() == 0 {
+                match msg_opt { .Some(m) => { role = extract_str(m, "role") }, .None => () }
+            }
+            if role.len() == 0 && (ntype == "user" || ntype == "assistant") { role = ntype.clone() }
+            let et = if role == "user" { "user_message" }
+                     else if role == "toolResult" || role == "tool" { "tool_result" }
+                     else if role == "system" { "system_message" }
+                     else { "assistant_message" }
+            let eid = push_event(mut r, provider, sess_id, use_nsid, et, ntype, ts, seq, line_str, extract_str(doc, "parentId"))?
+            if et == "tool_result" {
+                let cid = extract_str(doc, "toolCallId")
+                if cid.len() == 0 { match msg_opt { .Some(m) => { cid = extract_str(m, "toolCallId") }, .None => () } }
+                if cid.len() > 0 { paired_results.push(PairUpdate { call_id: cid, result_ev_id: eid.clone() }) }
+            }
+            match msg_opt {
+                .Some(m) => match m.get_view("content") {
+                    .Some(c) => if c.is_array() {
+                        let k: u64 = 0
+                        while k < c.len() {
+                            match c.at_view(k) {
+                                .Some(it) => {
+                                    let ct = extract_str(it, "type")
+                                    if ct == "toolCall" || ct == "tool_use" {
+                                        record_tool_call(mut tt, mut r, sess_id, eid, extract_str(it, "id"), extract_str(it, "name"))?
+                                    }
+                                },
+                                .None => (),
+                            }
+                            k += 1
+                        }
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+            match doc.get_view("toolCalls") {
+                .Some(tcs) => if tcs.is_array() {
+                    let k: u64 = 0
+                    while k < tcs.len() {
+                        match tcs.at_view(k) {
+                            .Some(it) => record_tool_call(mut tt, mut r, sess_id, eid, extract_str(it, "id"), extract_str(it, "name"))?,
+                            .None => (),
+                        }
+                        k += 1
+                    }
+                },
+                .None => (),
+            }
+        } else if ntype == "model_change" {
+            let _ = push_event(mut r, provider, sess_id, use_nsid, "metadata", ntype, ts, seq, line_str, "")?
+            r.parse_state = "partial"
+        } else { r.parse_state = "unknown" }
+    } else {
+        r.parse_state = "unknown"
+    }
+    r
+}
+
+pub struct PairUpdate {
+    pub call_id: str,
+    pub result_ev_id: str,
+}
+
+// ---- SQLite provider adapters with REAL cursor_before/cursor_after HWM + OpenCode v2 + Goose tools + OpenClaw subagent_runs + Pi-Durable parent links! ----
+
+fn table_exists(db: u64, tbl: str) -> bool needs { tv.native.TvSys } {
+    (try { tv.store.sql_scalar_i64_p1(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1", tbl)? } catch { _ => 0i64 }) > 0
+}
+
+fn col_exists(db: u64, tbl: str, col: str) -> bool needs { tv.native.TvSys } {
+    let st = try { tv.store.sql_prepare(db, "PRAGMA table_info(${tbl});")? } catch { _ => return false }
+    let hit = false
+    let _ = try {
+        while tv.store.sql_step(db, st)? {
+            if tv.store.sql_col_str(st, 1) == col { hit = true; break }
+        }
+    } catch { _ => () }
+    tv.store.sql_fin(st)
+    hit
+}
+
+fn parse_hwm_map(cursor_before: str) -> std.SecureMap<str, i64> needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let m = tv.domain.new_secure_map<str, i64>()?
+    let t = cursor_before.trim()
+    if !t.starts_with("{") { return m }
+    let p = std.json.Pull.new(t)
+    let _ = try {
+        p.enter_object()?
+        while true {
+            match p.next_field_key()? {
+                .Some(rk) => {
+                    let k = try { std.text.from_utf8_slice(rk)? } catch { _ => "" }
+                    let v = try { p.read_i64()? } catch { _ => { let _ = try { p.skip_value()? } catch { _ => () }; 0i64 } }
+                    if k.len() > 0 { m.insert(k, v) }
+                },
+                .None => break,
+            }
+        }
+    } catch { _ => () }
+    m
+}
+
+fn serialize_hwm_map(m: std.SecureMap<str, i64>) -> str {
+    let keys = m.keys_view()
+    let sorted = Vec.new<str>()
+    let i: u64 = 0
+    while i < keys.len() { sorted.push(keys[i].clone()); i += 1 }
+    sorted.sort()
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    i = 0
+    while i < sorted.len() {
+        if i > 0 { b.push_byte(44) }
+        let k = sorted[i]
+        let v = m.get_view(k).map({ move x => x }) ?? 0i64
+        b.push_str("${tv.domain.json_quote(k)}:${v}")
+        i += 1
+    }
+    b.push_byte(125)
+    try { b.to_str()? } catch { _ => "{}" }
+}
+
+fn mk_sq_raw(install_id: str, source_id: str, coord: str, ntype: str, state: str, observed_at: str, payload: str) -> tv.store.RawRec needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let pb: [u8] = payload
+    let ch = tv.domain.sha256_hex(pb)?
+    let rid = tv.domain.id_from_parts("raw", [install_id.clone(), source_id.clone(), coord.clone(), ch.clone()])?
+    let rb = Vec.with_capacity<u8>(pb.len())
+    let i: u64 = 0
+    while i < pb.len() { rb.push(pb[i]); i += 1 }
+    tv.store.RawRec {
+        id: rid, installation_id: install_id.clone(), source_id: source_id.clone(),
+        coordinate: coord.clone(), content_hash: ch, native_type: ntype.clone(), parse_state: state.clone(),
+        parse_reason: "", native_id: "", parser_version: "0.2.0",
+        observed_at: observed_at.clone(), raw_bytes: rb,
+        native_json: .Some(payload.clone()), ems: Vec.new<tv.store.Emission>(),
+    }
+}
+
+pub struct SqliteIngestResult {
+    pub cursor_after: str,
+    pub inserted: i64,
+    pub quarantined: i64,
+    pub unknown: i64,
+    pub tombstoned: i64,
+    pub emitted: i64,
+}
+
+fn flush_sq_batch(
+    mut v: tv.store.Vault,
+    run_id: str,
+    source_id: str,
+    cursor_before: str,
+    cursor_after: str,
+    mut batch_idx: i64,
+    mut batch: Vec<tv.store.RawRec>,
+    mut tt: ToolTracker,
+    mut pairs: Vec<PairUpdate>,
+    mut tot_ins: i64,
+    mut tot_q: i64,
+    mut tot_u: i64,
+    mut tot_t: i64,
+    mut tot_em: i64,
+) needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    if batch.len() == 0 { return }
+    let bi: u64 = 0
+    while bi < batch.len() { tot_em += batch[bi].ems.len().to_i64(); bi += 1 }
+    let tps = resolve_tool_pairs(tt, pairs.view_of())
+    let st = tv.store.commit_raw_batch(mut v, run_id, source_id, cursor_before, cursor_after, batch_idx, batch.view_of(), false, 0, "", tps.view_of(), "", "")?
+    pairs.clear()
+    tot_ins += st.inserted
+    tot_q += st.quarantined
+    tot_u += st.unknown
+    tot_t += st.tombstoned
+    batch_idx += 1
+    batch.clear()
+}
+
+pub fn ingest_sqlite_provider(
+    mut v: tv.store.Vault,
+    provider: str,
+    snap_path: str,
+    install_id: str,
+    source_id: str,
+    generation: i64,
+    cursor_before: str,
+    run_id: str,
+    observed_at: str,
+) -> SqliteIngestResult needs { tv.native.TvSys } fails { tv.domain.TvError } {
+    let src = tv.store.sql_open_checked(snap_path, true, 4096, 67108864, 5000)?
+    let hwm = parse_hwm_map(cursor_before)?
+    let is_ref = provider == "reference-sqlite"
+    let batch = Vec.new<tv.store.RawRec>()
+    let batch_idx: i64 = 0
+    let tot_ins: i64 = 0
+    let tot_q: i64 = 0
+    let tot_u: i64 = 0
+    let tot_t: i64 = 0
+    let tot_em: i64 = 0
+    let tt = new_tool_tracker()?
+    let pairs = Vec.new<PairUpdate>()
+
+    try {
+        if provider == "goose" {
+            if table_exists(src, "sessions") {
+                let prev = hwm.get_view("sessions").map({ move x => x }) ?? 0i64
+                let cur_max = prev
+                let st = tv.store.sql_prepare(src, "SELECT rowid, id, working_dir, created_at FROM sessions WHERE rowid > ?1 ORDER BY rowid")?
+                try {
+                    tv.store.sql_bind_i64(st, 1, prev)?
+                    while tv.store.sql_step(src, st)? {
+                        let rid = tv.native.TvSys.sql_col_i64(st, 0)
+                        let id = tv.store.sql_col_str(st, 1)
+                        let cwd = tv.store.sql_col_str(st, 2)
+                        let ca = tv.store.sql_col_str(st, 3)
+                        if rid > cur_max { cur_max = rid }
+                        let pl = "{\"cwd\":${tv.domain.json_quote(cwd)},\"id\":${tv.domain.json_quote(id)}}"
+                        let rec = mk_sq_raw(install_id, source_id, "sessions:rowid:${rid}", "session", "complete", observed_at, pl)?
+                        push_session(mut rec, provider, mk_sess_id(provider, install_id, id, false)?, id, "", ca, cwd)
+                        batch.push(rec)
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("sessions", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
+                    }
+                    if cur_max > prev { hwm.insert("sessions", cur_max) }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+            if table_exists(src, "messages") {
+                let prev = hwm.get_view("messages").map({ move x => x }) ?? 0i64
+                let cur_max = prev
+                let st = tv.store.sql_prepare(src, "SELECT rowid, id, session_id, role, content_json, created_timestamp FROM messages WHERE rowid > ?1 ORDER BY rowid")?
+                try {
+                    tv.store.sql_bind_i64(st, 1, prev)?
+                    while tv.store.sql_step(src, st)? {
+                        let rwid = tv.native.TvSys.sql_col_i64(st, 0)
+                        let mid = tv.native.TvSys.sql_col_i64(st, 1)
+                        let nsid = tv.store.sql_col_str(st, 2)
+                        let role = tv.store.sql_col_str(st, 3)
+                        let cj = tv.store.sql_col_str(st, 4)
+                        let ct = tv.native.TvSys.sql_col_i64(st, 5)
+                        if rwid > cur_max { cur_max = rwid }
+                        let ts = tv.domain.normalize_ts_i64(ct) ?? ""
+                        let pj = if cj.len() > 0 { cj } else { "[]" }
+                        let rec = mk_sq_raw(install_id, source_id, "messages:rowid:${rwid}", role, "complete", observed_at, pj)?
+                        let sid = mk_sess_id(provider, install_id, nsid, false)?
+                        let et = if role == "user" { "user_message" } else { "assistant_message" }
+                        let eid = push_event(mut rec, provider, sid, nsid, et, role, ts, mid, pj, "")?
+                        // Parse Goose toolRequest / toolResponse items inside content_json!
+                        let doc_res: Option<std.json.Value> = try { .Some(std.json.Value.parse(pj)?) } catch { _ => .None }
+                        match doc_res {
+                            .Some(arr) => if arr.is_array() {
+                                let k: u64 = 0
+                                while k < arr.len() {
+                                    match arr.at_view(k) {
+                                        .Some(it) => {
+                                            let tp = extract_str(it, "type")
+                                            if tp == "toolRequest" {
+                                                let cid = extract_str(it, "id")
+                                                let tname = match it.get_view("toolCall") {
+                                                    .Some(tc) => match tc.get_view("value") { .Some(val) => extract_str(val, "name"), .None => "tool" },
+                                                    .None => "tool",
+                                                }
+                                                record_tool_call(mut tt, mut rec, sid, eid, cid, tname)?
+                                            } else if tp == "toolResponse" {
+                                                let cid = extract_str(it, "id")
+                                                if cid.len() > 0 { pairs.push(PairUpdate { call_id: cid, result_ev_id: eid.clone() }) }
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                    k += 1
+                                }
+                            },
+                            .None => (),
+                        }
+                        batch.push(rec)
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("messages", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
+                    }
+                    if cur_max > prev { hwm.insert("messages", cur_max) }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+        } else if provider == "hermes" {
+            if table_exists(src, "sessions") {
+                let prev = hwm.get_view("sessions").map({ move x => x }) ?? 0i64
+                let cur_max = prev
+                let st = tv.store.sql_prepare(src, "SELECT rowid, id, cwd, started_at, parent_session_id FROM sessions WHERE rowid > ?1 ORDER BY rowid")?
+                try {
+                    tv.store.sql_bind_i64(st, 1, prev)?
+                    while tv.store.sql_step(src, st)? {
+                        let rwid = tv.native.TvSys.sql_col_i64(st, 0)
+                        let id = tv.store.sql_col_str(st, 1)
+                        let cwd = tv.store.sql_col_str(st, 2)
+                        let sa = tv.store.sql_col_str(st, 3)
+                        let pa = tv.store.sql_col_str(st, 4)
+                        if rwid > cur_max { cur_max = rwid }
+                        let rec = mk_sq_raw(install_id, source_id, "sessions:rowid:${rwid}", "session", "complete", observed_at, "{\"id\":${tv.domain.json_quote(id)}}")?
+                        let psid = if pa.len() > 0 { mk_sess_id(provider, install_id, pa, false)? } else { "" }
+                        push_session(mut rec, provider, mk_sess_id(provider, install_id, id, false)?, id, psid, sa, cwd)
+                        batch.push(rec)
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("sessions", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
+                    }
+                    if cur_max > prev { hwm.insert("sessions", cur_max) }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+            if table_exists(src, "messages") {
+                let prev = hwm.get_view("messages").map({ move x => x }) ?? 0i64
+                let cur_max = prev
+                let st = tv.store.sql_prepare(src, "SELECT rowid, id, session_id, role, content, tool_call_id, tool_name, timestamp FROM messages WHERE rowid > ?1 ORDER BY rowid")?
+                try {
+                    tv.store.sql_bind_i64(st, 1, prev)?
+                    while tv.store.sql_step(src, st)? {
+                        let rwid = tv.native.TvSys.sql_col_i64(st, 0)
+                        let mid = tv.native.TvSys.sql_col_i64(st, 1)
+                        let nsid = tv.store.sql_col_str(st, 2)
+                        let role = tv.store.sql_col_str(st, 3)
+                        let cnt = tv.store.sql_col_str(st, 4)
+                        let tcid = tv.store.sql_col_str(st, 5)
+                        let tn = tv.store.sql_col_str(st, 6)
+                        let ts = tv.store.sql_col_str(st, 7)
+                        if rwid > cur_max { cur_max = rwid }
+                        let pl = "{\"content\":${tv.domain.json_quote(cnt)}}"
+                        let rec = mk_sq_raw(install_id, source_id, "messages:rowid:${rwid}", role, "complete", observed_at, pl)?
+                        let sid = mk_sess_id(provider, install_id, nsid, false)?
+                        let et = if role == "user" { "user_message" } else if role == "tool" { "tool_result" } else { "assistant_message" }
+                        let eid = push_event(mut rec, provider, sid, nsid, et, role, ts, mid, pl, "")?
+                        if tn.len() > 0 { record_tool_call(mut tt, mut rec, sid, eid, tcid, tn)? }
+                        if role == "tool" && tcid.len() > 0 { pairs.push(PairUpdate { call_id: tcid, result_ev_id: eid }) }
+                        batch.push(rec)
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("messages", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
+                    }
+                    if cur_max > prev { hwm.insert("messages", cur_max) }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+        } else if provider == "opencode" {
+            let msg_roles = tv.domain.new_secure_map<str, str>()?
+            // v1 session
+            if table_exists(src, "session") {
+                let prev = hwm.get_view("session").map({ move x => x }) ?? 0i64
+                let cur_max = prev
+                let st = tv.store.sql_prepare(src, "SELECT rowid, id, directory, parent_id, time_created FROM session WHERE rowid > ?1 ORDER BY rowid")?
+                try {
+                    tv.store.sql_bind_i64(st, 1, prev)?
+                    while tv.store.sql_step(src, st)? {
+                        let rwid = tv.native.TvSys.sql_col_i64(st, 0)
+                        let id = tv.store.sql_col_str(st, 1)
+                        let dir = tv.store.sql_col_str(st, 2)
+                        let pa = tv.store.sql_col_str(st, 3)
+                        let tc = tv.native.TvSys.sql_col_i64(st, 4)
+                        if rwid > cur_max { cur_max = rwid }
+                        let ts = tv.domain.normalize_ts_i64(tc) ?? ""
+                        let rec = mk_sq_raw(install_id, source_id, "session:rowid:${rwid}", "session", "complete", observed_at, "{\"cwd\":${tv.domain.json_quote(dir)},\"id\":${tv.domain.json_quote(id)}}")?
+                        let psid = if pa.len() > 0 { mk_sess_id(provider, install_id, pa, false)? } else { "" }
+                        push_session(mut rec, provider, mk_sess_id(provider, install_id, id, false)?, id, psid, ts, dir)
+                        batch.push(rec)
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("session", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
+                    }
+                    if cur_max > prev { hwm.insert("session", cur_max) }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+            // v1 message
+            if table_exists(src, "message") {
+                let prev = hwm.get_view("message").map({ move x => x }) ?? 0i64
+                let cur_max = prev
+                let st = tv.store.sql_prepare(src, "SELECT rowid, id, session_id, time_created, data FROM message WHERE rowid > ?1 ORDER BY rowid")?
+                try {
+                    tv.store.sql_bind_i64(st, 1, prev)?
+                    while tv.store.sql_step(src, st)? {
+                        let rwid = tv.native.TvSys.sql_col_i64(st, 0)
+                        let id = tv.store.sql_col_str(st, 1)
+                        let nsid = tv.store.sql_col_str(st, 2)
+                        let tc = tv.native.TvSys.sql_col_i64(st, 3)
+                        let pj = tv.store.sql_col_str(st, 4)
+                        if rwid > cur_max { cur_max = rwid }
+                        let role = try { std.json.Cursor.new(pj).opt_str("role")? } catch { _ => .None } ?? "assistant"
+                        msg_roles.insert(id.clone(), role.clone())
+                        let ts = tv.domain.normalize_ts_i64(tc) ?? ""
+                        let rec = mk_sq_raw(install_id, source_id, "message:rowid:${rwid}", role, "complete", observed_at, pj)?
+                        let et = if role == "user" { "user_message" } else if role == "system" { "system_message" } else { "assistant_message" }
+                        let _ = push_event(mut rec, provider, mk_sess_id(provider, install_id, nsid, false)?, nsid, et, role, ts, rwid, pj, "")?
+                        batch.push(rec)
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("message", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
+                    }
+                    if cur_max > prev { hwm.insert("message", cur_max) }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+            // v1 part (inherits parent message role + classifies tool parts!)
+            if table_exists(src, "part") {
+                let prev = hwm.get_view("part").map({ move x => x }) ?? 0i64
+                let cur_max = prev
+                let st = tv.store.sql_prepare(src, "SELECT rowid, id, message_id, session_id, time_created, data FROM part WHERE rowid > ?1 ORDER BY rowid")?
+                try {
+                    tv.store.sql_bind_i64(st, 1, prev)?
+                    while tv.store.sql_step(src, st)? {
+                        let rwid = tv.native.TvSys.sql_col_i64(st, 0)
+                        let mid = tv.store.sql_col_str(st, 2)
+                        let nsid = tv.store.sql_col_str(st, 3)
+                        let tc = tv.native.TvSys.sql_col_i64(st, 4)
+                        let pj = tv.store.sql_col_str(st, 5)
+                        if rwid > cur_max { cur_max = rwid }
+                        let ptype = try { std.json.Cursor.new(pj).opt_str("type")? } catch { _ => .None } ?? "text"
+                        let mrole = msg_roles.get_view(mid).map({ move x => x.clone() }) ?? "assistant"
+                        let et = if ptype == "tool" { "tool_call" }
+                                 else if mrole == "user" { "user_message" }
+                                 else if mrole == "system" { "system_message" }
+                                 else { "assistant_message" }
+                        let ts = tv.domain.normalize_ts_i64(tc) ?? ""
+                        let rec = mk_sq_raw(install_id, source_id, "part:rowid:${rwid}", ptype, "complete", observed_at, pj)?
+                        let sid = mk_sess_id(provider, install_id, nsid, false)?
+                        let eid = push_event(mut rec, provider, sid, nsid, et, "part:${ptype}", ts, rwid, pj, "")?
+                        if ptype == "tool" {
+                            let tname = try { std.json.Cursor.new(pj).opt_str("tool")? } catch { _ => .None } ?? "tool"
+                            let cid = try { std.json.Cursor.new(pj).opt_str("callID")? } catch { _ => .None } ?? ""
+                            record_tool_call(mut tt, mut rec, sid, eid, cid, tname)?
+                        }
+                        batch.push(rec)
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("part", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
+                    }
+                    if cur_max > prev { hwm.insert("part", cur_max) }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+            // v1 event table
+            if table_exists(src, "event") {
+                let prev = hwm.get_view("event").map({ move x => x }) ?? 0i64
+                let cur_max = prev
+                let st = tv.store.sql_prepare(src, "SELECT rowid, id, aggregate_id, seq, type, data FROM event WHERE rowid > ?1 ORDER BY rowid")?
+                try {
+                    tv.store.sql_bind_i64(st, 1, prev)?
+                    while tv.store.sql_step(src, st)? {
+                        let rwid = tv.native.TvSys.sql_col_i64(st, 0)
+                        let agg = tv.store.sql_col_str(st, 2)
+                        let seq = tv.native.TvSys.sql_col_i64(st, 3)
+                        let tp = tv.store.sql_col_str(st, 4)
+                        let pj = tv.store.sql_col_str(st, 5)
+                        if rwid > cur_max { cur_max = rwid }
+                        let rec = mk_sq_raw(install_id, source_id, "event:rowid:${rwid}", tp, "complete", observed_at, pj)?
+                        let _ = push_event(mut rec, provider, mk_sess_id(provider, install_id, agg, false)?, agg, "metadata", tp, "", seq, pj, "")?
+                        batch.push(rec)
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("event", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
+                    }
+                    if cur_max > prev { hwm.insert("event", cur_max) }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+            // v2 session_v2 (OpenCode v2!)
+            if table_exists(src, "session_v2") {
+                let prev = hwm.get_view("session_v2").map({ move x => x }) ?? 0i64
+                let cur_max = prev
+                let has_dir = col_exists(src, "session_v2", "directory")
+                let has_par = col_exists(src, "session_v2", "parent_id")
+                let sql = "SELECT rowid, id, ${if has_dir { "COALESCE(directory,'')" } else { "''" }}, ${if has_par { "COALESCE(parent_id,'')" } else { "''" }}, COALESCE(time_created,0) FROM session_v2 WHERE rowid > ?1 ORDER BY rowid"
+                let st = tv.store.sql_prepare(src, sql)?
+                try {
+                    tv.store.sql_bind_i64(st, 1, prev)?
+                    while tv.store.sql_step(src, st)? {
+                        let rwid = tv.native.TvSys.sql_col_i64(st, 0)
+                        let id = tv.store.sql_col_str(st, 1)
+                        let dir = tv.store.sql_col_str(st, 2)
+                        let pa = tv.store.sql_col_str(st, 3)
+                        let tc = tv.native.TvSys.sql_col_i64(st, 4)
+                        if rwid > cur_max { cur_max = rwid }
+                        let ts = tv.domain.normalize_ts_i64(tc) ?? ""
+                        let rec = mk_sq_raw(install_id, source_id, "session_v2:rowid:${rwid}", "session_v2", "complete", observed_at, "{\"cwd\":${tv.domain.json_quote(dir)},\"id\":${tv.domain.json_quote(id)}}")?
+                        let psid = if pa.len() > 0 { mk_sess_id(provider, install_id, pa, false)? } else { "" }
+                        push_session(mut rec, provider, mk_sess_id(provider, install_id, id, false)?, id, psid, ts, dir)
+                        batch.push(rec)
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("session_v2", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
+                    }
+                    if cur_max > prev { hwm.insert("session_v2", cur_max) }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+            // v2 session_message (OpenCode v2!)
+            if table_exists(src, "session_message") {
+                let prev = hwm.get_view("session_message").map({ move x => x }) ?? 0i64
+                let cur_max = prev
+                let has_data = col_exists(src, "session_message", "data")
+                let has_role = col_exists(src, "session_message", "role")
+                let has_content = col_exists(src, "session_message", "content")
+                let sql = if has_data {
+                    "SELECT rowid, session_id, COALESCE(time_created,0), data FROM session_message WHERE rowid > ?1 ORDER BY rowid"
+                } else {
+                    "SELECT rowid, session_id, COALESCE(time_created,0), ${if has_role { "COALESCE(role,'assistant')" } else { "'assistant'" }}, ${if has_content { "COALESCE(content,'')" } else { "''" }} FROM session_message WHERE rowid > ?1 ORDER BY rowid"
+                }
+                let st = tv.store.sql_prepare(src, sql)?
+                try {
+                    tv.store.sql_bind_i64(st, 1, prev)?
+                    while tv.store.sql_step(src, st)? {
+                        let rwid = tv.native.TvSys.sql_col_i64(st, 0)
+                        let nsid = tv.store.sql_col_str(st, 1)
+                        let tc = tv.native.TvSys.sql_col_i64(st, 2)
+                        let role = ""
+                        let pj = ""
+                        if has_data {
+                            pj = tv.store.sql_col_str(st, 3)
+                            role = try { std.json.Cursor.new(pj).opt_str("role")? } catch { _ => .None } ?? "assistant"
+                        } else {
+                            role = tv.store.sql_col_str(st, 3)
+                            let cnt = tv.store.sql_col_str(st, 4)
+                            pj = "{\"content\":${tv.domain.json_quote(cnt)},\"role\":${tv.domain.json_quote(role)}}"
+                        }
+                        if rwid > cur_max { cur_max = rwid }
+                        let ts = tv.domain.normalize_ts_i64(tc) ?? ""
+                        let et = if role == "user" { "user_message" } else if role == "system" { "system_message" } else { "assistant_message" }
+                        let rec = mk_sq_raw(install_id, source_id, "session_message:rowid:${rwid}", role, "complete", observed_at, pj)?
+                        let _ = push_event(mut rec, provider, mk_sess_id(provider, install_id, nsid, false)?, nsid, et, "session_message", ts, rwid, pj, "")?
+                        batch.push(rec)
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("session_message", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
+                    }
+                    if cur_max > prev { hwm.insert("session_message", cur_max) }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+        } else if provider == "openclaw" {
+            if table_exists(src, "acp_sessions") {
+                let prev = hwm.get_view("acp_sessions").map({ move x => x }) ?? 0i64
+                let cur_max = prev
+                let st = tv.store.sql_prepare(src, "SELECT rowid, id, created_at FROM acp_sessions WHERE rowid > ?1 ORDER BY rowid")?
+                try {
+                    tv.store.sql_bind_i64(st, 1, prev)?
+                    while tv.store.sql_step(src, st)? {
+                        let rwid = tv.native.TvSys.sql_col_i64(st, 0)
+                        let id = tv.store.sql_col_str(st, 1)
+                        let ca = tv.store.sql_col_str(st, 2)
+                        if rwid > cur_max { cur_max = rwid }
+                        let rec = mk_sq_raw(install_id, source_id, "acp_sessions:rowid:${rwid}", "acp_session", "complete", observed_at, "{\"id\":${tv.domain.json_quote(id)}}")?
+                        push_session(mut rec, provider, mk_sess_id(provider, install_id, id, false)?, id, "", ca, "")
+                        batch.push(rec)
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("acp_sessions", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
+                    }
+                    if cur_max > prev { hwm.insert("acp_sessions", cur_max) }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+            if table_exists(src, "acp_replay_events") {
+                let prev = hwm.get_view("acp_replay").map({ move x => x }) ?? 0i64
+                let cur_max = prev
+                let st = tv.store.sql_prepare(src, "SELECT rowid, id, session_id, seq, type, payload FROM acp_replay_events WHERE rowid > ?1 ORDER BY rowid")?
+                try {
+                    tv.store.sql_bind_i64(st, 1, prev)?
+                    while tv.store.sql_step(src, st)? {
+                        let rwid = tv.native.TvSys.sql_col_i64(st, 0)
+                        let nsid = tv.store.sql_col_str(st, 2)
+                        let seq = tv.native.TvSys.sql_col_i64(st, 3)
+                        let tp = tv.store.sql_col_str(st, 4)
+                        let pj = tv.store.sql_col_str(st, 5)
+                        if rwid > cur_max { cur_max = rwid }
+                        let rec = mk_sq_raw(install_id, source_id, "acp_replay:rowid:${rwid}", tp, "complete", observed_at, pj)?
+                        let et = if tp.contains("user") { "user_message" } else { "assistant_message" }
+                        let _ = push_event(mut rec, provider, mk_sess_id(provider, install_id, nsid, false)?, nsid, et, tp, "", seq, pj, "")?
+                        batch.push(rec)
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("acp_replay", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
+                    }
+                    if cur_max > prev { hwm.insert("acp_replay", cur_max) }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+            // OpenClaw subagent_runs!
+            if table_exists(src, "subagent_runs") {
+                let prev = hwm.get_view("subagent").map({ move x => x }) ?? 0i64
+                let cur_max = prev
+                let st = tv.store.sql_prepare(src, "SELECT rowid, id, parent_session_id, status, meta_json FROM subagent_runs WHERE rowid > ?1 ORDER BY rowid")?
+                try {
+                    tv.store.sql_bind_i64(st, 1, prev)?
+                    while tv.store.sql_step(src, st)? {
+                        let rwid = tv.native.TvSys.sql_col_i64(st, 0)
+                        let id = tv.store.sql_col_str(st, 1)
+                        let par = tv.store.sql_col_str(st, 2)
+                        let status = tv.store.sql_col_str(st, 3)
+                        let mj = tv.store.sql_col_str(st, 4)
+                        if rwid > cur_max { cur_max = rwid }
+                        let pl = "{\"id\":${tv.domain.json_quote(id)},\"meta\":${if mj.len() > 0 { mj } else { "{}" }},\"status\":${tv.domain.json_quote(status)}}"
+                        let rec = mk_sq_raw(install_id, source_id, "subagent:rowid:${rwid}", "subagent_run", "complete", observed_at, pl)?
+                        let psid = if par.len() > 0 { mk_sess_id(provider, install_id, par, false)? } else { "" }
+                        push_session(mut rec, provider, mk_sess_id(provider, install_id, id, false)?, id, psid, "", "")
+                        batch.push(rec)
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("subagent", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
+                    }
+                    if cur_max > prev { hwm.insert("subagent", cur_max) }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+        } else if provider == "pi-durable" {
+            if table_exists(src, "conversations") {
+                let prev = hwm.get_view("conversations").map({ move x => x }) ?? 0i64
+                let cur_max = prev
+                let st = tv.store.sql_prepare(src, "SELECT rowid, id, record FROM conversations WHERE rowid > ?1 ORDER BY rowid")?
+                try {
+                    tv.store.sql_bind_i64(st, 1, prev)?
+                    while tv.store.sql_step(src, st)? {
+                        let rwid = tv.native.TvSys.sql_col_i64(st, 0)
+                        let cid = tv.native.TvSys.sql_col_i64(st, 1)
+                        let pj = tv.store.sql_col_str(st, 2)
+                        if rwid > cur_max { cur_max = rwid }
+                        let nsid = "${cid}"
+                        // Parse parent.conversationId from record JSON!
+                        let parent_sid = ""
+                        let d_res: Option<std.json.Value> = try { .Some(std.json.Value.parse(pj)?) } catch { _ => .None }
+                        match d_res {
+                            .Some(d) => match d.get_view("parent") {
+                                .Some(pv) => match pv.get_view("conversationId") {
+                                    .Some(cv) => match cv.as_i64() {
+                                        .Some(pid) => { parent_sid = mk_sess_id(provider, install_id, "${pid}", false)? },
+                                        .None => (),
+                                    },
+                                    .None => (),
+                                },
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                        let rec = mk_sq_raw(install_id, source_id, "conversations:rowid:${rwid}", "conversation", "complete", observed_at, pj)?
+                        push_session(mut rec, provider, mk_sess_id(provider, install_id, nsid, false)?, nsid, parent_sid, "", "")
+                        batch.push(rec)
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("conversations", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
+                    }
+                    if cur_max > prev { hwm.insert("conversations", cur_max) }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+            if table_exists(src, "entries") {
+                let prev = hwm.get_view("entries").map({ move x => x }) ?? 0i64
+                let cur_max = prev
+                let st = tv.store.sql_prepare(src, "SELECT rowid, id, conversation_id, commit_seq, record FROM entries WHERE rowid > ?1 ORDER BY rowid")?
+                try {
+                    tv.store.sql_bind_i64(st, 1, prev)?
+                    while tv.store.sql_step(src, st)? {
+                        let rwid = tv.native.TvSys.sql_col_i64(st, 0)
+                        let cid = tv.native.TvSys.sql_col_i64(st, 2)
+                        let cseq = tv.native.TvSys.sql_col_i64(st, 3)
+                        let pj = tv.store.sql_col_str(st, 4)
+                        if rwid > cur_max { cur_max = rwid }
+                        let nsid = "${cid}"
+                        let d_res: Option<std.json.Value> = try { .Some(std.json.Value.parse(pj)?) } catch { _ => .None }
+                        match d_res {
+                            .Some(d) => {
+                                let role = extract_str(d, "role")
+                                if role.len() == 0 { role = extract_str(d, "kind") }
+                                let rec = mk_sq_raw(install_id, source_id, "entries:rowid:${rwid}", if role.len() > 0 { role.clone() } else { "entry" }, "complete", observed_at, pj)?
+                                let sid = mk_sess_id(provider, install_id, nsid, false)?
+                                let et = if role == "user" { "user_message" } else if role == "tool" || role == "toolResult" { "tool_result" } else { "assistant_message" }
+                                let eid = push_event(mut rec, provider, sid, nsid, et, if role.len() > 0 { role } else { "entry" }, "", cseq, pj, "")?
+                                match d.get_view("model") {
+                                    .Some(mv) => if mv.is_array() && mv.len() > 0 {
+                                        match mv.at_view(0) {
+                                            .Some(m0) => {
+                                                let tcid = extract_str(m0, "toolCallId")
+                                                if tcid.len() > 0 { pairs.push(PairUpdate { call_id: tcid, result_ev_id: eid.clone() }) }
+                                                match m0.get_view("content") {
+                                                    .Some(carr) => if carr.is_array() {
+                                                        let ci: u64 = 0
+                                                        while ci < carr.len() {
+                                                            match carr.at_view(ci) {
+                                                                .Some(citem) => if extract_str(citem, "type") == "toolCall" {
+                                                                    record_tool_call(mut tt, mut rec, sid, eid, extract_str(citem, "id"), extract_str(citem, "name"))?
+                                                                },
+                                                                .None => (),
+                                                            }
+                                                            ci += 1
+                                                        }
+                                                    },
+                                                    .None => (),
+                                                }
+                                            },
+                                            .None => (),
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                                batch.push(rec)
+                            },
+                            .None => {
+                                let pb: [u8] = pj
+                                batch.push(mk_quarantine_raw(install_id, source_id, "entries:rowid:${rwid}", "malformed_json", observed_at, pb)?)
+                            },
+                        }
+                        if batch.len() >= 64 {
+                            if cur_max > prev { hwm.insert("entries", cur_max) }
+                            flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                        }
+                    }
+                    if cur_max > prev { hwm.insert("entries", cur_max) }
+                } catch { e => { tv.store.sql_fin(st); fail e } }
+                tv.store.sql_fin(st)
+            }
+        } else if is_ref && table_exists(src, "events") {
+            let prev = hwm.get_view("events").map({ move x => x }) ?? 0i64
+            let cur_max = prev
+            let has_sid = col_exists(src, "events", "session_id")
+            let body_col = if col_exists(src, "events", "payload") { "payload" } else { "body" }
+            let sql = "SELECT rowid, id, ${if has_sid { "COALESCE(session_id,'ref')" } else { "'ref'" }}, type, COALESCE(${body_col},'{}') FROM events WHERE rowid > ?1 ORDER BY rowid"
+            let st = tv.store.sql_prepare(src, sql)?
+            try {
+                tv.store.sql_bind_i64(st, 1, prev)?
+                while tv.store.sql_step(src, st)? {
+                    let rwid = tv.native.TvSys.sql_col_i64(st, 0)
+                    let nsid = tv.store.sql_col_str(st, 2)
+                    let tp = tv.store.sql_col_str(st, 3)
+                    let pj = tv.store.sql_col_str(st, 4)
+                    if rwid > cur_max { cur_max = rwid }
+                    let rec = mk_sq_raw(install_id, source_id, "events:rowid:${rwid}", tp, "complete", observed_at, pj)?
+                    let _ = push_event(mut rec, provider, mk_sess_id(provider, install_id, nsid, true)?, nsid, if tp == "user" { "user_message" } else { "assistant_message" }, tp, "", rwid, pj, "")?
+                    batch.push(rec)
+                    if batch.len() >= 64 {
+                        if cur_max > prev { hwm.insert("events", cur_max) }
+                        flush_sq_batch(mut v, run_id, source_id, cursor_before, serialize_hwm_map(hwm), mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+                    }
+                }
+                if cur_max > prev { hwm.insert("events", cur_max) }
+            } catch { e => { tv.store.sql_fin(st); fail e } }
+            tv.store.sql_fin(st)
+        } else {
+            fail tv.domain.TvError.Db("unsupported or unrecognized sqlite schema for provider ${provider}")
+        }
+
+        let ca = serialize_hwm_map(hwm)
+        flush_sq_batch(mut v, run_id, source_id, cursor_before, ca, mut batch_idx, mut batch, mut tt, mut pairs, mut tot_ins, mut tot_q, mut tot_u, mut tot_t, mut tot_em)?
+        let _ = tv.native.TvSys.sql_close(src)
+        SqliteIngestResult { cursor_after: ca, inserted: tot_ins, quarantined: tot_q, unknown: tot_u, tombstoned: tot_t, emitted: tot_em }
+    } catch { e => {
+        let _ = tv.native.TvSys.sql_close(src)
+        fail e
+    } }
+}
+
+pub fn cmd_adapters(as_json: bool) -> tv.domain.CmdResult {
+    let ps = all_providers()
+    let b = std.bytes.Bytes.new()
+    if as_json {
+        b.push_byte(91)
+        let i: u64 = 0
+        while i < ps.len() {
+            if i > 0 { b.push_byte(44) }
+            let p = ps[i]
+            let en = provider_is_enrollable(p)
+            b.push_str("{\"api_version\":\"0.1.0\",\"enrollable\":${if en { "true" } else { "false" }},\"id\":${tv.domain.json_quote(p)}}")
+            i += 1
+        }
+        b.push_str("]\n")
+    } else {
+        let i: u64 = 0
+        while i < ps.len() {
+            b.push_str("${ps[i]} api=0.1.0\n")
+            i += 1
+        }
+    }
+    tv.domain.ok_out(try { b.to_str()? } catch { _ => "[]\n" })
+}
+
+// Honest conformance runner: FAILS if any fixture emits 0 items, is 100% unknown, or misses required adapter contracts!
+pub fn check_jsonl_conformance(provider: str, content: [u8]) -> Result<i64, str> needs { tv.native.TvSys } {
+    if content.len() == 0 { return .Err("empty fixture") }
+    let ctx = ""
+    let tt_res: std.Result<ToolTracker, str> = try { .Ok(new_tool_tracker()?) } catch { e => .Err(tv.domain.error_message(e)) }
+    let tt = match tt_res {
+        .Ok(t) => t,
+        .Err(m) => return .Err(m),
+    }
+    let pairs = Vec.new<PairUpdate>()
+    let pos: u64 = 0
+    let emitted: i64 = 0
+    let unknown: i64 = 0
+    let failed: i64 = 0
+    let ok_lines: i64 = 0
+    while pos < content.len() {
+        let start = pos
+        while pos < content.len() && content[pos] != 10 { pos += 1 }
+        let line = content[start..pos]
+        if line.len() > 0 {
+            let rec = try { parse_jsonl_line(provider, "inst_conf", "src_conf", 0, start.to_i64(), line, "2026-10-01T00:00:00.000Z", mut ctx, mut tt, mut pairs)? } catch { e => return .Err(tv.domain.error_message(e)) }
+            if rec.parse_state == "failed" || rec.parse_state == "quarantined" { failed += 1 }
+            else if rec.parse_state == "unknown" { unknown += 1 }
+            else if rec.parse_state == "complete" || rec.parse_state == "partial" { ok_lines += 1 }
+            emitted += rec.ems.len().to_i64()
+        }
+        if pos < content.len() { pos += 1 }
+    }
+    if failed > 0 { return .Err("${provider}: ${failed} failed/quarantined lines") }
+    if ok_lines == 0 || emitted == 0 { return .Err("${provider}: zero emitted items (unknown=${unknown})") }
+    .Ok(emitted)
+}
+
+pub fn cmd_conformance(fixtures_dir: str, as_json: bool) -> tv.domain.CmdResult needs { std.sys.Env, tv.native.TvSys } {
+    let base = if fixtures_dir.len() > 0 { fixtures_dir } else { "fixtures/providers" }
+    let passed: i64 = 0
+    let failed: i64 = 0
+    let details = Vec.new<str>()
+
+    let jcases = [
+        ("claude-code", "claude-code/session.jsonl"),
+        ("codex", "codex/rollout.jsonl"),
+        ("dsh", "dsh/sess-dsh-1/session.v3.jsonl"),
+        ("grok", "grok/events.jsonl"),
+        ("openclaw", "openclaw/sessions/sess.jsonl"),
+        ("pi", "pi/session.jsonl"),
+        ("prime", "prime/sess-prime-1.jsonl"),
+    ]
+    let i: u64 = 0
+    while i < jcases.len() {
+        let (prov, rel) = jcases[i]
+        let path = "${base}/${rel}"
+        let cres: Option<Vec<u8>> = try { .Some(tv.store.px_read_nofollow(path, 4194304, false)?) } catch { _ => .None }
+        match cres {
+            .Some(bytes) => match check_jsonl_conformance(prov, bytes.view_of()) {
+                .Ok(em) => { passed += 1; details.push("{\"emitted\":${em},\"ok\":true,\"provider\":${tv.domain.json_quote(prov)}}") },
+                .Err(msg) => { failed += 1; details.push("{\"error\":${tv.domain.json_quote(msg)},\"ok\":false,\"provider\":${tv.domain.json_quote(prov)}}") },
+            },
+            .None => { failed += 1; details.push("{\"error\":\"fixture missing\",\"ok\":false,\"provider\":${tv.domain.json_quote(prov)}}") },
+        }
+        i += 1
+    }
+
+    let scases = [
+        ("goose", "goose/sessions.db"),
+        ("hermes", "hermes/state.db"),
+        ("openclaw", "openclaw/openclaw.sqlite"),
+        ("opencode", "opencode/opencode.db"),
+        ("pi-durable", "pi-durable/hr-fixture.sqlite"),
+    ]
+    i = 0
+    while i < scases.len() {
+        let (prov, rel) = scases[i]
+        let path = "${base}/${rel}"
+        if !tv.store.px_is_reg(path) {
+            failed += 1
+            details.push("{\"error\":\"fixture missing\",\"ok\":false,\"provider\":${tv.domain.json_quote(prov)}}")
+            i += 1
+            continue
+        }
+        let ok = try {
+            let tmp_dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/tv-conf-${tv.domain.uuid_v4()?}"
+            let _ = tv.store.cmd_init(tmp_dir, false)
+            let v = tv.store.vault_open(tmp_dir, false)?
+            let passed_case = try {
+                tv.store.sql_exec(v.db, "INSERT INTO installations(id,fingerprint,roots_json,created_at) VALUES('inst_conf','conf','[]','2026-10-01T00:00:00.000Z');INSERT INTO source_objects(id,installation_id,provider,kind,path,portable_path) VALUES('src_conf','inst_conf','conf','sqlite','conf','conf');INSERT INTO ingest_runs(id,state,started_at,stats_json,config_json) VALUES('run_conf','running','2026-10-01T00:00:00.000Z','{}','{}');")?
+                let sr = ingest_sqlite_provider(mut v, prov, path, "inst_conf", "src_conf", 0, "{}", "run_conf", "2026-10-01T00:00:00.000Z")?
+                let tools = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM tool_executions;")?
+                let parents = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM sessions WHERE parent_session_id IS NOT NULL;")?
+                let sess = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM sessions;")?
+                let user_evs = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM events WHERE event_type='user_message';")?
+                let ok_c = sr.inserted > 0 && sr.emitted > 0 && sr.quarantined == 0 && sr.unknown == 0
+                if prov == "goose" && tools < 1 { ok_c = false }
+                if prov == "pi-durable" && parents < 1 { ok_c = false }
+                if prov == "openclaw" && sess < 2 { ok_c = false }
+                if prov == "opencode" && user_evs < 2 { ok_c = false }
+                ok_c
+            } catch { _ => false }
+            tv.store.vault_close(mut v)
+            cleanup_tmp_vault(tmp_dir)
+            passed_case
+        } catch { _ => false }
+        if ok { passed += 1; details.push("{\"ok\":true,\"provider\":${tv.domain.json_quote(prov)}}") }
+        else { failed += 1; details.push("{\"error\":\"contract assertion failed\",\"ok\":false,\"provider\":${tv.domain.json_quote(prov)}}") }
+        i += 1
+    }
+
+    let rc: u8 = if failed > 0 { 4 } else { 0 }
+    if as_json {
+        let joined = std.text.join(details, ",")
+        tv.domain.code_out(rc, "{\"details\":[${joined}],\"failed\":${failed},\"passed\":${passed}}\n")
+    } else {
+        tv.domain.code_out(rc, "conformance: passed=${passed} failed=${failed}\n")
+    }
+}
+
+fn cleanup_tmp_vault(dir: str) needs { tv.native.TvSys } {
+    let files = ["vault.sqlite3", "vault.sqlite3-wal", "vault.sqlite3-shm", "vault.lock"]
+    let i: u64 = 0
+    while i < files.len() { let pb: [u8] = "${dir}/${files[i]}"; let _ = tv.native.TvSys.px_unlink(pb); i += 1 }
+    let dirs = ["blobs", "snapshots", "keys"]
+    i = 0
+    while i < dirs.len() { let db: [u8] = "${dir}/${dirs[i]}"; let _ = tv.native.TvSys.px_rmdir(db); i += 1 }
+    let rb: [u8] = dir
+    let _ = tv.native.TvSys.px_rmdir(rb)
+}

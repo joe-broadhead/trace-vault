@@ -1,0 +1,638 @@
+namespace tv.domain
+
+pub const TV_VERSION: str = "0.0.0"
+pub const TV_SCHEMA_VERSION: i64 = 5
+pub const TV_INLINE_THRESHOLD: u64 = 65536
+pub const TV_MAX_RECORD_BYTES: u64 = 16777216
+pub const TV_MAX_ZSTD_OUT_BYTES: u64 = 67108864
+pub const TV_MAX_BLOB_READ_BYTES: u64 = 67108864
+pub const TV_DEFAULT_BATCH_SIZE: u64 = 64
+pub const TV_MAX_BATCH_SIZE: u64 = 4096
+pub const TV_ENC_ALG_V2: str = "aes-256-gcm-v2"
+
+pub const SQL_ROW: i32 = 100
+pub const SQL_DONE: i32 = 101
+pub const SQL_NULL: i32 = 5
+
+pub const S_IFMT: i64 = 61440
+pub const S_IFDIR: i64 = 16384
+pub const S_IFREG: i64 = 32768
+pub const S_IFLNK: i64 = 40960
+
+pub enum TvError {
+    Usage(str),
+    Runtime(str),
+    Crypto(str),
+    Io(str),
+    Db(str),
+    Locked(str),
+    SchemaTooNew(str),
+    VerifyFail(str),
+    ConformanceFail(str),
+    NotFound(str),
+}
+
+pub fn error_message(e: TvError) -> str {
+    match e {
+        .Usage(m) => m.clone(),
+        .Runtime(m) => m.clone(),
+        .Crypto(m) => m.clone(),
+        .Io(m) => m.clone(),
+        .Db(m) => m.clone(),
+        .Locked(m) => m.clone(),
+        .SchemaTooNew(m) => m.clone(),
+        .VerifyFail(m) => m.clone(),
+        .ConformanceFail(m) => m.clone(),
+        .NotFound(m) => m.clone(),
+    }
+}
+
+pub fn error_exit_code(e: TvError) -> u8 {
+    match e {
+        .Usage(_) => 2,
+        .VerifyFail(_) => 3,
+        .ConformanceFail(_) => 4,
+        .NotFound(_) => 5,
+        _ => 1,
+    }
+}
+
+pub struct CmdResult {
+    pub code: u8,
+    pub output: str,
+    pub err_output: str,
+}
+
+pub fn ok_out(s: str) -> CmdResult {
+    CmdResult { code: 0, output: s.clone(), err_output: "" }
+}
+
+pub fn code_out(code: u8, s: str) -> CmdResult {
+    CmdResult { code, output: s.clone(), err_output: "" }
+}
+
+pub fn err_out(e: TvError) -> CmdResult {
+    let msg = error_message(e)
+    let line = if msg.ends_with("\n") { "error: ${msg}" } else { "error: ${msg}\n" }
+    CmdResult { code: error_exit_code(e), output: "", err_output: line }
+}
+
+// ---- Hex helpers ----
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i].to_u64()
+        out.push_byte(digits[(b >> 4) & 15])
+        out.push_byte(digits[b & 15])
+        i += 1
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+fn hex_nibble(b: u8) -> i32 {
+    if b >= 48 && b <= 57 { (b - 48).to_i32() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i32() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i32() }
+    else { -1 }
+}
+
+pub fn hex_decode(hex: [u8]) -> Vec<u8> fails { TvError } {
+    if (hex.len() & 1) != 0 { fail TvError.Runtime("invalid hex length") }
+    let out = Vec.with_capacity<u8>(hex.len() / 2)
+    let i: u64 = 0
+    while i < hex.len() {
+        let hi = hex_nibble(hex[i])
+        let lo = hex_nibble(hex[i + 1])
+        if hi < 0 || lo < 0 { fail TvError.Runtime("invalid hex character") }
+        out.push(((hi << 4) | lo).to_u8())
+        i += 2
+    }
+    out
+}
+
+pub fn hex_decode_into(hex: [u8], mut out: Vec<u8>) -> u64 fails { TvError } {
+    if (hex.len() & 1) != 0 { fail TvError.Runtime("invalid hex length") }
+    let need = hex.len() / 2
+    if need > out.len() {
+        out = Vec.filled<u8>(need, 0u8)
+    }
+    let i: u64 = 0
+    let o: u64 = 0
+    while i < hex.len() {
+        let hi = hex_nibble(hex[i])
+        let lo = hex_nibble(hex[i + 1])
+        if hi < 0 || lo < 0 { fail TvError.Runtime("invalid hex character") }
+        out[o] = ((hi << 4) | lo).to_u8()
+        i += 2
+        o += 1
+    }
+    need
+}
+
+pub fn is_lower_hex(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+        i += 1
+    }
+    true
+}
+
+// ---- Relative blob path validation (<hh>/<sha256>) ----
+
+pub fn rel_blob_path(hash_hex: str) -> str fails { TvError } {
+    let b: [u8] = hash_hex
+    if b.len() != 64 || !is_lower_hex(b) {
+        fail TvError.Runtime("invalid blob sha256 hex")
+    }
+    "${hash_hex[0..2]}/${hash_hex}"
+}
+
+pub fn validate_rel_blob_path(hash_hex: str, rel: str) -> bool {
+    let hb: [u8] = hash_hex
+    let rb: [u8] = rel
+    if hb.len() != 64 || rb.len() != 67 { return false }
+    if !is_lower_hex(hb) { return false }
+    if rb[2] != 47 { return false }
+    if rb[0] != hb[0] || rb[1] != hb[1] { return false }
+    let i: u64 = 0
+    while i < 64 {
+        if rb[i + 3] != hb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+// ---- Crypto / Hash / UUID helpers ----
+
+pub fn sha256_bytes(data: [u8]) -> Vec<u8> needs { tv.native.TvSys } fails { TvError } {
+    let out = Vec.filled<u8>(32, 0u8)
+    let rc = tv.native.TvSys.sha256_once(data, mut out.items.slice_mut(0, 32))
+    if rc != 0 { fail TvError.Crypto("sha256 failed") }
+    out
+}
+
+pub fn sha256_matches_hex(data: [u8], hex: [u8], mut dig: Vec<u8>) -> bool needs { tv.native.TvSys } {
+    if hex.len() != 64 || dig.len() < 32 { return false }
+    if tv.native.TvSys.sha256_once(data, mut dig.items.slice_mut(0, 32)) != 0 { return false }
+    let digits: [u8] = "0123456789abcdef"
+    let i: u64 = 0
+    while i < 32 {
+        let b = dig[i].to_u64()
+        let o = i * 2
+        if hex[o] != digits[(b >> 4) & 15] || hex[o + 1] != digits[b & 15] { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn sha256_hex(data: [u8]) -> str needs { tv.native.TvSys } fails { TvError } {
+    let dig = sha256_bytes(data)?
+    hex_encode(dig.view_of())
+}
+
+pub fn sha256_file_hex(path: str) -> str needs { tv.native.TvSys } fails { TvError } {
+    let out = Vec.filled<u8>(32, 0u8)
+    let pb: [u8] = path
+    let rc = tv.native.TvSys.sha256_file(pb, mut out.items.slice_mut(0, 32))
+    if rc != 0 { fail TvError.Io("sha256 file failed: ${path}") }
+    hex_encode(out.view_of())
+}
+
+pub fn uuid_v4() -> str needs { tv.native.TvSys } fails { TvError } {
+    let buf = Vec.filled<u8>(16, 0u8)
+    let rc = tv.native.TvSys.crypto_random(mut buf.items.slice_mut(0, 16))
+    if rc != 0 { fail TvError.Crypto("csprng failed") }
+    buf[6] = (buf[6] & 15u8) | 64u8
+    buf[8] = (buf[8] & 63u8) | 128u8
+    let hx = hex_encode(buf.view_of())
+    "${hx[0..8]}-${hx[8..12]}-${hx[12..16]}-${hx[16..20]}-${hx[20..32]}"
+}
+
+pub fn random_sip_key() -> std.crypto.SipKey needs { tv.native.TvSys } fails { TvError } {
+    let buf = Vec.filled<u8>(16, 0u8)
+    if tv.native.TvSys.crypto_random(mut buf.items.slice_mut(0, 16)) != 0 {
+        fail TvError.Crypto("csprng failed for sip key")
+    }
+    let arr: [u8; 16] = [
+        buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
+        buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+    ]
+    std.crypto.SipKey.from_bytes(arr)
+}
+
+pub fn new_secure_map<K, V>() -> std.SecureMap<K, V> needs { tv.native.TvSys } fails { TvError } {
+    std.SecureMap.with_key<K, V>(random_sip_key()?)
+}
+
+// ---- Strict RFC 8259 JSON escaping (escapes ALL 0x00..0x1f control bytes) ----
+
+pub fn json_push_escaped(mut out: std.bytes.Bytes, s: [u8]) {
+    let digits: [u8] = "0123456789abcdef"
+    out.push_byte(34) // '"'
+    let run: u64 = 0
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s[i]
+        if c == 34 || c == 92 || c < 32 {
+            if i > run { out.push_bytes(s[run..i]) }
+            if c == 34 { out.push_str("\\\"") }
+            else if c == 92 { out.push_str("\\\\") }
+            else if c == 8 { out.push_str("\\b") }
+            else if c == 12 { out.push_str("\\f") }
+            else if c == 10 { out.push_str("\\n") }
+            else if c == 13 { out.push_str("\\r") }
+            else if c == 9 { out.push_str("\\t") }
+            else {
+                out.push_str("\\u00")
+                out.push_byte(digits[((c.to_u64()) >> 4) & 15])
+                out.push_byte(digits[(c.to_u64()) & 15])
+            }
+            run = i + 1
+        }
+        i += 1
+    }
+    if n > run { out.push_bytes(s[run..n]) }
+    out.push_byte(34) // '"'
+}
+
+pub fn json_quote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    let sb: [u8] = s
+    json_push_escaped(mut b, sb)
+    try { b.to_str()? } catch { _ => "\"\"" }
+}
+
+pub fn json_quote_opt(o: Option<str>) -> str {
+    match o {
+        .Some(s) => json_quote(s),
+        .None => "null",
+    }
+}
+
+pub fn json_push_str_opt(mut out: std.bytes.Bytes, o: Option<str>) {
+    match o {
+        .Some(s) => { let sb: [u8] = s; json_push_escaped(mut out, sb) },
+        .None => out.push_str("null"),
+    }
+}
+
+// Streaming deterministic ID: {kind}_{sha256(canonical({"kind":kind,"parts":[...]}))[..32]}
+// Zero fixed stack buffer — immune to TV-01 control-char expansion overflow!
+pub fn id_from_parts(kind: str, parts: [str]) -> str needs { tv.native.TvSys } fails { TvError } {
+    let h = tv.native.TvSys.sha_new()
+    if h == 0 { fail TvError.Crypto("sha_new failed") }
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("{\"kind\":")
+    let kb: [u8] = kind
+    json_push_escaped(mut buf, kb)
+    buf.push_str(",\"parts\":[")
+    let rc: i32 = tv.native.TvSys.sha_update(h, buf.view_of())
+    if rc != 0 { tv.native.TvSys.sha_free(h); fail TvError.Crypto("sha_update failed") }
+    let i: u64 = 0
+    while i < parts.len() {
+        buf.clear()
+        if i > 0 { buf.push_byte(44) }
+        let pb: [u8] = parts[i]
+        json_push_escaped(mut buf, pb)
+        if tv.native.TvSys.sha_update(h, buf.view_of()) != 0 {
+            tv.native.TvSys.sha_free(h)
+            fail TvError.Crypto("sha_update failed")
+        }
+        i += 1
+    }
+    let tail: [u8] = "]}"
+    if tv.native.TvSys.sha_update(h, tail) != 0 {
+        tv.native.TvSys.sha_free(h)
+        fail TvError.Crypto("sha_update failed")
+    }
+    let dig = Vec.filled<u8>(32, 0u8)
+    if tv.native.TvSys.sha_final(h, mut dig.items.slice_mut(0, 32)) != 0 {
+        fail TvError.Crypto("sha_final failed")
+    }
+    let hx = hex_encode(dig.view_of())
+    "${kind}_${hx[0..32]}"
+}
+
+// ---- RFC 3339 timestamps (civil calendar algorithm, zero libc tz races) ----
+
+fn push_pad2(mut out: std.bytes.Bytes, v: i64) {
+    let u = if v < 0 { 0i64 } else { v }
+    out.push_byte((48 + (u / 10) % 10).to_u8())
+    out.push_byte((48 + (u % 10)).to_u8())
+}
+
+fn push_pad3(mut out: std.bytes.Bytes, v: i64) {
+    let u = if v < 0 { 0i64 } else { v }
+    out.push_byte((48 + (u / 100) % 10).to_u8())
+    out.push_byte((48 + (u / 10) % 10).to_u8())
+    out.push_byte((48 + (u % 10)).to_u8())
+}
+
+fn push_pad4(mut out: std.bytes.Bytes, v: i64) {
+    let u = if v < 0 { 0i64 } else { v }
+    out.push_byte((48 + (u / 1000) % 10).to_u8())
+    out.push_byte((48 + (u / 100) % 10).to_u8())
+    out.push_byte((48 + (u / 10) % 10).to_u8())
+    out.push_byte((48 + (u % 10)).to_u8())
+}
+
+// Howard Hinnant civil_from_days
+pub fn unix_ms_to_rfc3339(ms: i64) -> str {
+    let secs = if ms >= 0 { ms / 1000 } else { (ms - 999) / 1000 }
+    let rem_ms = ms - secs * 1000
+    let days = if secs >= 0 { secs / 86400 } else { (secs - 86399) / 86400 }
+    let sod = secs - days * 86400
+    let hour = sod / 3600
+    let min = (sod % 3600) / 60
+    let sec = sod % 60
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let mon = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if mon <= 2 { y0 + 1 } else { y0 }
+    let out = std.bytes.Bytes.with_capacity(28)
+    push_pad4(mut out, year)
+    out.push_byte(45)
+    push_pad2(mut out, mon)
+    out.push_byte(45)
+    push_pad2(mut out, day)
+    out.push_byte(84) // 'T'
+    push_pad2(mut out, hour)
+    out.push_byte(58)
+    push_pad2(mut out, min)
+    out.push_byte(58)
+    push_pad2(mut out, sec)
+    out.push_byte(46)
+    push_pad3(mut out, rem_ms)
+    out.push_byte(90) // 'Z'
+    try { out.to_str()? } catch { _ => "1970-01-01T00:00:00.000Z" }
+}
+
+pub fn unix_sec_to_rfc3339(sec: i64) -> str {
+    unix_ms_to_rfc3339(sec * 1000)
+}
+
+pub fn normalize_ts_i64(v: i64) -> Option<str> {
+    if v <= 0 { return .None }
+    if v > 100000000000 { .Some(unix_ms_to_rfc3339(v)) }
+    else { .Some(unix_sec_to_rfc3339(v)) }
+}
+
+pub fn now_rfc3339_ms() -> str needs { tv.native.TvSys } {
+    unix_ms_to_rfc3339(tv.native.TvSys.px_now_unix_ms())
+}
+
+// ---- Recursive JSON text extraction (for search indexing & context-pack) ----
+
+fn extract_text_cursor(mut p: std.json.Pull, mut out: std.bytes.Bytes, depth: u64) fails { std.json.Bad } {
+    if depth > 64 { p.skip_value()?; return }
+    let k = p.peek_kind()?
+    match k {
+        .Str => {
+            let s = p.read_str()?
+            if s.len() > 0 {
+                if out.len() > 0 { out.push_byte(32) }
+                out.push_str(s)
+            }
+        },
+        .Array => {
+            p.enter_array()?
+            while true {
+                match p.next_elem_kind()? {
+                    .Some(_) => extract_text_cursor(mut p, mut out, depth + 1)?,
+                    .None => break,
+                }
+            }
+        },
+        .Object => {
+            p.enter_object()?
+            while true {
+                match p.next_field_key()? {
+                    .Some(raw_k) => {
+                        let key = try { std.text.from_utf8_slice(raw_k)? } catch { _ => "" }
+                        if key == "text" || key == "content" || key == "body" ||
+                           key == "summary" || key == "output" || key == "thinking" ||
+                           key == "input_text" || key == "output_text" || key == "message" ||
+                           key == "data" || key == "payload" || key == "model" {
+                            extract_text_cursor(mut p, mut out, depth + 1)?
+                        } else {
+                            p.skip_value()?
+                        }
+                    },
+                    .None => break,
+                }
+            }
+        },
+        _ => p.skip_value()?,
+    }
+}
+
+pub fn json_extract_text(src: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let p = std.json.Pull.new(src)
+    let _ = try { extract_text_cursor(mut p, mut out, 0)? } catch { _ => () }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+// ---- Recursive UTF-8-byte-order canonical JSON serializer ----
+
+pub fn json_canon_str(src: [u8]) -> str fails { TvError } {
+    let p = std.json.Pull.new(src)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    try { canon_pull(mut p, mut out, 0)? } catch { e => fail TvError.Runtime("bad json: ${e.format()}") }
+    try { out.to_str()? } catch { _ => fail TvError.Runtime("invalid utf8 in canonical json") }
+}
+
+fn canon_pull(mut p: std.json.Pull, mut out: std.bytes.Bytes, depth: u64) fails { std.json.Bad } {
+    if depth > 128 { p.skip_value()?; out.push_str("null"); return }
+    let k = p.peek_kind()?
+    match k {
+        .Null => { p.read_null()?; out.push_str("null") },
+        .Bool => { let b = p.read_bool()?; out.push_str(if b { "true" } else { "false" }) },
+        .Number => { let r = p.read_raw()?; out.push_bytes(r) },
+        .Str => {
+            let s = p.read_str()?
+            let sb: [u8] = s
+            json_push_escaped(mut out, sb)
+        },
+        .Array => {
+            p.enter_array()?
+            out.push_byte(91)
+            let first = true
+            while true {
+                match p.next_elem_kind()? {
+                    .Some(_) => {
+                        if !first { out.push_byte(44) }
+                        first = false
+                        canon_pull(mut p, mut out, depth + 1)?
+                    },
+                    .None => break,
+                }
+            }
+            out.push_byte(93)
+        },
+        .Object => {
+            p.enter_object()?
+            let fields = Vec.new<CanonField>()
+            while true {
+                match p.next_field_key()? {
+                    .Some(raw_k) => {
+                        let key = try { std.text.from_utf8_slice(raw_k)? } catch { _ => "" }
+                        let vb = std.bytes.Bytes.new()
+                        canon_pull(mut p, mut vb, depth + 1)?
+                        let vs = try { vb.to_str()? } catch { _ => "null" }
+                        // Keep last value for duplicate key
+                        let replaced = false
+                        let idx: u64 = 0
+                        while idx < fields.len() {
+                            if fields[idx].key == key {
+                                fields[idx].val = vs.clone()
+                                replaced = true
+                                break
+                            }
+                            idx += 1
+                        }
+                        if !replaced {
+                            fields.push(CanonField { key, val: vs })
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            // Insertion sort by UTF-8 bytes
+            let i: u64 = 1
+            while i < fields.len() {
+                let cur_k = fields[i].key.clone()
+                let cur_v = fields[i].val.clone()
+                let j = i
+                while j > 0 && str_cmp_bytes(fields[j - 1].key, cur_k) > 0 {
+                    fields[j].key = fields[j - 1].key.clone()
+                    fields[j].val = fields[j - 1].val.clone()
+                    j -= 1
+                }
+                fields[j].key = cur_k
+                fields[j].val = cur_v
+                i += 1
+            }
+            out.push_byte(123)
+            let fi: u64 = 0
+            while fi < fields.len() {
+                if fi > 0 { out.push_byte(44) }
+                let kb: [u8] = fields[fi].key
+                json_push_escaped(mut out, kb)
+                out.push_byte(58)
+                out.push_str(fields[fi].val)
+                fi += 1
+            }
+            out.push_byte(125)
+        },
+    }
+}
+
+struct CanonField {
+    key: str,
+    val: str,
+}
+
+pub fn str_cmp_bytes(a: str, b: str) -> i32 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0
+    while i < n {
+        if ab[i] < bb[i] { return -1 }
+        if ab[i] > bb[i] { return 1 }
+        i += 1
+    }
+    if ab.len() < bb.len() { -1 }
+    else if ab.len() > bb.len() { 1 }
+    else { 0 }
+}
+
+// ---- Handoff marker parser ----
+// Format: [trace-vault:handoff v1 pack=<id> origin=<sid> logical=<lsid>]
+
+pub struct HandoffMarker {
+    pub pack_id: str,
+    pub origin: str,
+    pub logical: str,
+}
+
+pub fn is_safe_marker_token(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 200 { return false }
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c <= 32 || c == 93 || c == 127 || c == 91 { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn parse_handoff_marker(text: str) -> Option<HandoffMarker> {
+    let prefix = "[trace-vault:handoff v1 "
+    let start = try { text.find(prefix)? } catch { _ => return .None }
+    let after = text[start + prefix.len()..text.len()]
+    let end = try { after.find("]")? } catch { _ => return .None }
+    let inner = after[0..end].clone()
+    let pack = ""
+    let origin = ""
+    let logical = ""
+    let parts = inner.split(" ")
+    let i: u64 = 0
+    while i < parts.len() {
+        let tok = parts[i]
+        if tok.starts_with("pack=") { pack = tok[5..tok.len()].clone() }
+        else if tok.starts_with("origin=") { origin = tok[7..tok.len()].clone() }
+        else if tok.starts_with("logical=") { logical = tok[8..tok.len()].clone() }
+        i += 1
+    }
+    if !is_safe_marker_token(pack) || !is_safe_marker_token(origin) { return .None }
+    if logical.len() > 0 && !is_safe_marker_token(logical) { return .None }
+    .Some(HandoffMarker { pack_id: pack, origin, logical })
+}
+
+// ---- Path helpers ----
+
+pub fn has_dotdot_segment(path: str) -> bool {
+    let parts = path.split("/")
+    let i: u64 = 0
+    while i < parts.len() {
+        if parts[i] == ".." { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn portable_path(path: str, home: str) -> str {
+    if home.len() > 0 && path.starts_with(home) {
+        let rest = path[home.len()..path.len()]
+        if rest.len() == 0 { return "~" }
+        if rest.starts_with("/") { return "~${rest}" }
+    }
+    path.clone()
+}
+
+pub fn strip_trailing_slash(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == 47 { end -= 1 }
+    if end == p.len() { p.clone() } else { p[0..end].clone() }
+}
+
+pub fn path_under_dir(path: str, root: str) -> bool {
+    if path == root { return true }
+    let rb = if root.ends_with("/") { root.clone() } else { "${root}/" }
+    path.starts_with(rb)
+}

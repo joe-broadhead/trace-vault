@@ -1,0 +1,30 @@
+Package {
+    name: "tv"
+    version: "0.0.0"
+    entry: "tv.main"
+    caps: [.Env, .Stdio, .Process]
+    test_caps: [.Env, .Stdio, .Process]
+    ffi: Ffi {
+        symbols: [
+            "tv_sql_*",
+            "tv_sha*",
+            "tv_crypto_*",
+            "tv_aead_*",
+            "tv_zstd_*",
+            "tv_px_*",
+        ]
+        common: Link {
+            c_sources: ["c/tv_sqlite.c", "c/tv_crypto.c", "c/tv_zstd.c", "c/tv_posix.c"]
+            include_dirs: ["c"]
+            c_flags: ["-Wall", "-Wextra", "-Wformat=2", "-Wshadow", "-Wconversion", "-Wstrict-prototypes", "-Wmissing-prototypes", "-Wundef", "-Werror", "-Oz"]
+        }
+        macos: Link {
+            c_flags: ["-I/opt/homebrew/include"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+            libs: ["sqlite3", "crypto", "zstd"]
+        }
+        linux: Link {
+            libs: ["sqlite3", "crypto", "zstd", "pthread", "dl"]
+        }
+    }
+}

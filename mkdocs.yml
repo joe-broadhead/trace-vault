@@ -1,0 +1,157 @@
+site_name: trace-vault
+site_description: "Private, read-only evidence vault for coding-agent traces, built in Blood 0.0.25."
+site_url: https://joe-broadhead.github.io/trace-vault/
+repo_url: https://github.com/joe-broadhead/trace-vault
+repo_name: joe-broadhead/trace-vault
+edit_uri: edit/master/docs/
+strict: true
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.expand
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+    - toc.follow
+  icon:
+    repo: fontawesome/brands/github
+  font:
+    text: Inter
+    code: JetBrains Mono
+
+plugins:
+  - search
+  - minify:
+      minify_html: true
+
+markdown_extensions:
+  - abbr
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.betterem
+  - pymdownx.caret
+  - pymdownx.details
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.keys
+  - pymdownx.mark
+  - pymdownx.smartsymbols
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+  - pymdownx.tilde
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/joe-broadhead/trace-vault
+  generator: false
+
+extra_css:
+  - stylesheets/extra.css
+
+nav:
+  - Home: index.md
+  - Getting started:
+      - Quickstart: user/QUICKSTART.md
+      - Context Packs: user/CONTEXT_PACK.md
+      - CLI manual: man/trace-vault.1.md
+  - Concepts:
+      - Overview: concepts/OVERVIEW.md
+      - Glossary: GLOSSARY.md
+      - Vision: VISION.md
+  - Providers:
+      - Support matrix: providers/SUPPORT_MATRIX.md
+      - Harness parity: providers/HARNESS_PARITY.md
+      - Pi: providers/pi.md
+      - Claude Code: providers/claude-code.md
+      - Grok: providers/grok.md
+      - OpenCode: providers/opencode.md
+      - Codex: providers/codex.md
+      - Hermes: providers/hermes.md
+      - OpenClaw: providers/openclaw.md
+      - Goose: providers/goose.md
+      - Prime: providers/prime.md
+      - Pi Durable: providers/pi-durable.md
+      - dsh: providers/dsh.md
+      - Adapter authoring: providers/ADAPTER_AUTHORING.md
+  - Architecture:
+      - Layers: architecture/LAYERS.md
+      - Data model: architecture/DATA_MODEL.md
+      - Compatibility: architecture/COMPATIBILITY.md
+      - Scale budgets: architecture/SCALE_BUDGETS.md
+      - Testing: architecture/TESTING.md
+      - Claim matrix: architecture/CLAIM_MATRIX.md
+  - Operations:
+      - Operations: runbooks/OPERATIONS.md
+      - Incident response: runbooks/INCIDENT.md
+      - Privacy: runbooks/PRIVACY.md
+      - Scheduler examples: runbooks/SCHEDULER_EXAMPLES.md
+      - Disaster recovery: runbooks/DISASTER_RECOVERY.md
+      - Security: security/SECURITY.md
+      - Threat model: security/THREAT_MODEL.md
+  - Release:
+      - Status: release/STATUS.md
+      - RC gate: release/RC_GATE.md
+      - Platform matrix: release/PLATFORM_MATRIX.md
+      - Soak: release/SOAK.md
+      - Sole-archive policy: release/V1_SOLE_ARCHIVE_DECISION.md
+      - Branch protection: release/BRANCH_PROTECTION.md
+  - Development:
+      - Contributing: development/contributing.md
+      - Agents (AGENTS.md): development/agents.md
+      - CI: development/ci.md
+      - Release process: development/release.md
+      - Changelog: development/changelog.md
+      - Support: development/support.md
+      - Code of Conduct: development/code-of-conduct.md
+      - Governance: development/governance.md
+      - ADR 0001 SQLite canonical store: adr/0001-sqlite-canonical-store.md
+      - ADR 0002 Deterministic IDs: adr/0002-deterministic-ids.md
+      - ADR 0003 Read-only collection: adr/0003-read-only-collection.md
+      - ADR 0004 Adapter isolation: adr/0004-adapter-isolation.md
+      - ADR 0005 Schema migration: adr/0005-schema-migration.md
+      - ADR 0006 Redaction & encryption: adr/0006-redaction-encryption.md
+      - ADR 0007 CLI stability: adr/0007-cli-stability.md
+      - ADR 0008 No daemon: adr/0008-no-daemon.md
+      - ADR 0009 Raw blob policy: adr/0009-raw-blob-policy.md
+      - ADR 0010 Context Pack contract: adr/0010-context-pack-contract.md
+      - ADR 0011 Optional external supervisor: adr/0011-optional-external-supervisor.md

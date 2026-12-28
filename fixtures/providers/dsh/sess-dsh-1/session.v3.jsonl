@@ -1,0 +1,4 @@
+{"type": "user/message", "seq": 1, "time": 1710000000000, "data": {"message": {"role": "user", "content": "hello"}}}
+{"type": "tool/call", "seq": 2, "time": 1710000001000, "data": {"turn": 1, "step": 1, "callId": "call-1", "name": "read", "arguments": "{}"}}
+{"type": "tool/result", "seq": 3, "time": 1710000002000, "data": {"turn": 1, "step": 1, "message": {"role": "tool", "toolCallId": "call-1", "content": "ok"}}}
+{"type": "assistant/message", "seq": 4, "time": 1710000003000, "data": {"turn": 1, "step": 1, "message": {"role": "assistant", "content": "done"}}}

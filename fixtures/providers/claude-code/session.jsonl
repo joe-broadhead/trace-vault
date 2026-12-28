@@ -1,0 +1,5 @@
+{"type":"mode","mode":"normal","sessionId":"claude-sess-1"}
+{"parentUuid":null,"isSidechain":false,"type":"user","uuid":"u1","sessionId":"claude-sess-1","timestamp":"2026-07-01T12:00:00.000Z","message":{"role":"user","content":"hello fixture"}}
+{"parentUuid":"u1","isSidechain":false,"type":"assistant","uuid":"a1","sessionId":"claude-sess-1","timestamp":"2026-07-01T12:00:01.000Z","message":{"role":"assistant","content":[{"type":"text","text":"hi"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"echo ok"}}]}}
+{"parentUuid":"a1","type":"user","uuid":"u2","sessionId":"claude-sess-1","timestamp":"2026-07-01T12:00:02.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}}
+{"type":"queue-operation","operation":"enqueue","sessionId":"claude-sess-1","timestamp":"2026-07-01T12:00:03.000Z"}

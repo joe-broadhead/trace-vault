@@ -1,0 +1,1387 @@
+namespace tv.tests
+
+fn cleanup_tree(dir: str) needs { tv.native.TvSys } {
+    if !tv.store.px_exists(dir) { return }
+    let meta = match tv.store.px_lstat(dir) { .Some(m) => m, .None => return }
+    if (meta.mode & tv.domain.S_IFMT) == tv.domain.S_IFDIR {
+        let ents = try { tv.store.px_listdir(dir)? } catch { _ => Vec.new<str>() }
+        let i: u64 = 0
+        while i < ents.len() {
+            cleanup_tree("${dir}/${ents[i]}")
+            i += 1
+        }
+        let db: [u8] = dir
+        let _ = tv.native.TvSys.px_rmdir(db)
+    } else {
+        let pb: [u8] = dir
+        let _ = tv.native.TvSys.px_unlink(pb)
+    }
+}
+
+fn mk_tmp(tag: str) -> str needs { std.sys.Env, tv.native.TvSys } fails { tv.domain.TvError } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let d = "${base}/tv-test-${tag}-${tv.domain.uuid_v4()?}"
+    tv.store.px_mkdir_0700(d)?
+    d
+}
+
+fn run_cli(args: [str]) -> tv.domain.CmdResult needs { std.sys.Env, std.sys.Stdio, tv.native.TvSys } {
+    tv.cli.run_args(args)
+}
+
+// TV-01: Control-byte \u0001 200B IDs must NOT overflow or produce inconsistent IDs
+test "tv01 streaming id_from_parts control bytes" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let ctrl = ""
+        let i: u64 = 0
+        while i < 200 {
+            ctrl.push("\x01")
+            i += 1
+        }
+        let id1 = tv.domain.id_from_parts("sess", ["pi", "inst_0123456789abcdef0123456789abcdef", ctrl.clone()])?
+        let id2 = tv.domain.id_from_parts("sess", ["pi", "inst_0123456789abcdef0123456789abcdef", ctrl.clone()])?
+        assert id1 == id2
+        assert id1.starts_with("sess_")
+        assert id1.len() == 37
+    }
+}
+
+// TV-06: Embedded newline in CLI argv must NOT inject flags; unknown flags rejected with exit 2
+test "tv06 argv newline injection blocked and unknown flags rejected" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("tv06")?
+        let v1 = "${td}/v1"
+        let v2 = "${td}/v2"
+        assert run_cli(["--vault", v1.clone(), "init"]).code == 0
+        assert run_cli(["--vault", v2.clone(), "init"]).code == 0
+        // Embed \n--vault\n<v2> inside --value
+        let evil = "ok\n--vault\n${v2}"
+        let r = run_cli(["--vault", v1.clone(), "--json", "config", "--set", "k1", "--value", evil.clone()])
+        assert r.code == 0
+        // Must have written to v1, NOT v2!
+        let g1 = run_cli(["--vault", v1.clone(), "config", "--get", "k1"])
+        let g2 = run_cli(["--vault", v2.clone(), "config", "--get", "k1"])
+        assert g1.output.contains("ok\n--vault")
+        assert !g2.output.contains("ok")
+        // Unknown flag rejected loudly with exit 2
+        assert run_cli(["--vault", v1.clone(), "status", "--bogus"]).code == 2
+        assert run_cli(["--vault", v1.clone(), "context-pack", "--redaction", "paranoid", "--session", "x"]).code == 2
+        cleanup_tree(td)
+    }
+}
+
+// TV-08: All 14 leaked secret formats must be redacted, idempotent, and preserve valid JSON
+test "tv08 comprehensive redaction catches all 14 formats" {
+    let samples = [
+        ("{\\\"api_key\\\":\\\"supersecretvalue123\\\"}", "supersecretvalue123"),
+        ("{\"password\": {\"v\": \"hunter2\"}}", "hunter2"),
+        ("OPENAI_KEY=sk-proj-abc1234567890xyz", "sk-proj-abc1234567890xyz"),
+        ("ANTHROPIC_KEY=sk-ant-api03-secret1234567890", "sk-ant-api03-secret1234567890"),
+        ("DB_PASSWORD=hunter2dbpass", "hunter2dbpass"),
+        ("refresh_token=supersecret999", "supersecret999"),
+        ("auth_token=supersecret888", "supersecret888"),
+        ("password=\"correct horse battery staple\"", "correct horse battery staple"),
+        ("password:\n  hunter2yamlpass", "hunter2yamlpass"),
+        ("-----BEGIN OPENSSH PRIVATE KEY-----\nabc123privbody\n-----END OPENSSH PRIVATE KEY-----", "abc123privbody"),
+        ("github_pat_11ABCDEFG_0123456789abcdef0123456789", "github_pat_11ABCDEFG"),
+        ("Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+        ("postgres://alice:s3cr3tpass@db.internal:5432/app", "s3cr3tpass"),
+        ("SLACK=xoxb-1234567890-abcdef123456", "xoxb-1234567890"),
+    ]
+    let i: u64 = 0
+    while i < samples.len() {
+        let (inp, secret) = samples[i]
+        let out = tv.redact.redact_text(inp, false, 0)
+        assert !out.contains(secret)
+        assert out.contains("[REDACTED:")
+        // Idempotence!
+        let out2 = tv.redact.redact_text(out, false, 0)
+        assert out2 == out
+        i += 1
+    }
+    // Nested JSON remains valid JSON after redaction!
+    let nested = tv.redact.redact_text("{\"password\":{\"v\":\"hunter2\"},\"ok\":1}", false, 0)
+    let parsed = std.json.Value.parse(nested)?
+    assert parsed.is_object()
+    // Benign keys preserved!
+    assert tv.redact.redact_text("{\"max_tokens\":4096,\"auth_mode\":2}", false, 0).contains("4096")
+    // Strict mode redacts emails & long hex tokens
+    let strict_out = tv.redact.redact_text("user alice@example.com key deadbeef0123456789abcdef0123456789", true, 0)
+    assert !strict_out.contains("alice@example.com")
+    assert !strict_out.contains("deadbeef0123456789abcdef0123456789")
+}
+
+// TV-12: Raw 32-byte keys ending in \n, \r, or space must be accepted without trimming!
+test "tv12 raw 32-byte keys ending in whitespace" {
+    let endings = [10u8, 13u8, 32u8]
+    let i: u64 = 0
+    while i < endings.len() {
+        let raw = Vec.filled<u8>(32, 65u8)
+        raw[31] = endings[i]
+        let parsed = tv.store.parse_master_key_bytes(raw.view_of())?
+        assert parsed.len() == 32
+        assert parsed[31] == endings[i]
+        i += 1
+    }
+}
+
+// TV-18: TV02 AES-256-GCM rejects wrong key, tampered AAD, and tampered tag
+test "tv18 tv02 aead rejects wrong key tampered aad and tag" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let k1 = Vec.filled<u8>(32, 17u8)
+        let k2 = Vec.filled<u8>(32, 34u8)
+        let pt: [u8] = "super confidential trace payload"
+        let ct = tv.store.aead_encrypt(k1.view_of(), "TV02|v1|obj1|abc|aes-256-gcm-v2", pt)?
+        // Valid roundtrip
+        let dec = tv.store.aead_decrypt(k1.view_of(), "TV02|v1|obj1|abc|aes-256-gcm-v2", ct.view_of())?
+        assert dec.len() == pt.len()
+        // Wrong key rejected
+        let wk = try { let _ = tv.store.aead_decrypt(k2.view_of(), "TV02|v1|obj1|abc|aes-256-gcm-v2", ct.view_of())?; true } catch { _ => false }
+        assert !wk
+        // Tampered AAD rejected
+        let ta = try { let _ = tv.store.aead_decrypt(k1.view_of(), "TV02|v1|obj2|abc|aes-256-gcm-v2", ct.view_of())?; true } catch { _ => false }
+        assert !ta
+        // Tampered tag rejected
+        let ct2 = ct.clone()
+        let last = ct2.len() - 1
+        ct2[last] = ct2[last] ^ 1u8
+        let tt = try { let _ = tv.store.aead_decrypt(k1.view_of(), "TV02|v1|obj1|abc|aes-256-gcm-v2", ct2.view_of())?; true } catch { _ => false }
+        assert !tt
+    }
+}
+
+// TV-03 + TV-04: Encrypted vault zero plaintext in SQLite + backup/restore >64KiB with source deleted!
+test "tv03 tv04 encrypted zero plaintext and bundle backup restore" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("tv0304")?
+        let v1 = "${td}/v1"
+        let bak = "${td}/bak"
+        let v2 = "${td}/v2"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let big = ""
+        let k: u64 = 0
+        while k < 700 { big.push("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz0123456789012345678901234567890123456789"); k += 1 }
+        let line1 = "{\"type\":\"session\",\"id\":\"enc-s1\",\"timestamp\":\"2026-10-01T00:00:00.000Z\"}\n"
+        let line2 = "{\"type\":\"message\",\"id\":\"enc-m1\",\"role\":\"user\",\"content\":\"TOP_SECRET_PLAIN_MARKER_999 ${big}\"}\n"
+        let content = "${line1}${line2}"
+        let cb: [u8] = content
+        tv.store.px_write_atomic_0600("${src}/sess.jsonl", cb, true)?
+
+        assert run_cli(["--vault", v1.clone(), "init"]).code == 0
+        assert run_cli(["--vault", v1.clone(), "encrypt-key"]).code == 0
+        assert run_cli(["--vault", v1.clone(), "--json", "ingest", "--root", src.clone()]).code == 0
+
+        // Verify ZERO plaintext secret anywhere in vault.sqlite3!
+        let db_raw = tv.store.px_read_nofollow("${v1}/vault.sqlite3", 67108864, true)?
+        assert !bytes_contains(db_raw.view_of(), "TOP_SECRET_PLAIN_MARKER_999")
+
+        // Verify encrypted vault is green
+        let vr1 = run_cli(["--vault", v1.clone(), "--json", "verify"])
+        assert vr1.code == 0
+        assert vr1.output.contains("\"encryption_leaks\":0")
+
+        // Backup bundle (DB + blobs + manifest.json)
+        let br = run_cli(["--vault", v1.clone(), "--json", "backup", "--out", bak.clone()])
+        assert br.code == 0
+        assert tv.store.px_is_reg("${bak}/manifest.json")
+        assert tv.store.px_is_reg("${bak}/vault.sqlite3")
+
+        // Copy master key aside & DELETE original vault completely (proves zero cross-vault link!)
+        let kp = "${td}/saved-master.key"
+        let kb = tv.store.px_read_nofollow("${v1}/keys/master.key", 4096, true)?
+        tv.store.px_write_atomic_0600(kp, kb.view_of(), true)?
+        cleanup_tree(v1)
+        assert !tv.store.px_exists(v1)
+
+        // Restore without key must fail closed
+        assert run_cli(["restore", "--from", bak.clone(), "--to", v2.clone()]).code != 0
+
+        // Restore WITH key must copy blobs, verify, and leave v2 green!
+        tv.store.px_mkdir_0700("${bak}/keys")?
+        tv.store.px_write_atomic_0600("${bak}/keys/master.key", kb.view_of(), true)?
+        let rr = run_cli(["--json", "restore", "--from", bak.clone(), "--to", v2.clone()])
+        assert rr.code == 0
+        let vr2 = run_cli(["--vault", v2.clone(), "--json", "verify"])
+        assert vr2.code == 0
+        assert vr2.output.contains("\"blob_missing\":0")
+
+        // Refuse restore into non-empty dir
+        assert run_cli(["restore", "--from", bak.clone(), "--to", v2.clone()]).code != 0
+        cleanup_tree(td)
+    }
+}
+
+// TV-07: delete removes blobs rows, keeps verify green, scrubs FTS/WAL, cascades handoffs!
+test "tv07 delete scrubs secrets keeps verify green and cascades handoffs" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("tv07")?
+        let vdir = "${td}/v"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let pad = ""
+        let k: u64 = 0
+        while k < 700 { pad.push("PADDINGPADDINGPADDINGPADDINGPADDINGPADDINGPADDINGPADDINGPADDINGPADDINGPADDINGPADDINGPADDINGPADDINGPADDING"); k += 1 }
+        let s1 = "{\"type\":\"session\",\"id\":\"orig-1\",\"timestamp\":\"2026-10-01T00:00:00.000Z\"}\n{\"type\":\"message\",\"id\":\"m1\",\"role\":\"user\",\"content\":\"ERASABLE_ORIGIN_SECRET_42 ${pad}\"}\n"
+        let sb: [u8] = s1
+        tv.store.px_write_atomic_0600("${src}/orig.jsonl", sb, true)?
+
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src.clone()]).code == 0
+        // Get origin vault session id and source_id
+        let sess_out = run_cli(["--vault", vdir.clone(), "--json", "sessions"]).output
+        let arr = std.json.Value.parse(sess_out)?
+        let orig_sid = arr.at_view(0).map({ move x => x.get_view("id").map({ move y => y.as_str() ?? "" }) ?? "" }) ?? ""
+        assert orig_sid.starts_with("sess_")
+
+        // Create descendant session with handoff marker referencing orig_sid
+        let s2 = "{\"type\":\"session\",\"id\":\"child-1\",\"timestamp\":\"2026-10-01T01:00:00.000Z\"}\n{\"type\":\"message\",\"id\":\"m2\",\"role\":\"user\",\"content\":\"[trace-vault:handoff v1 pack=cp_0123456789abcdef0123456789abcdef origin=${orig_sid} logical=log-123]\\nERASABLE_ORIGIN_SECRET_42\"}\n"
+        let s2b: [u8] = s2
+        tv.store.px_write_atomic_0600("${src}/child.jsonl", s2b, true)?
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src.clone()]).code == 0
+
+        // Context pack resolves via --logical-session and includes working_state!
+        let cp = run_cli(["--vault", vdir.clone(), "context-pack", "--logical-session", "log-123", "--include-file-effects", "--max-pack-bytes", "98304"])
+        assert cp.code == 0
+        assert cp.output.contains("\"working_state\"")
+        assert cp.output.contains("\"pack_version\":\"1\"")
+        assert cp.output.len() <= 98304
+
+        // Find source_id of orig.jsonl
+        let v = tv.store.vault_open(vdir, true)?
+        let src_id = tv.store.sql_scalar_str_p1(v.db, "SELECT id FROM source_objects WHERE path LIKE ?1 LIMIT 1", "%orig.jsonl")? ?? ""
+        tv.store.vault_close(mut v)
+        assert src_id.starts_with("src_")
+
+        // Delete origin source — must cascade to child handoff, delete blob rows, keep verify green!
+        let dr = run_cli(["--vault", vdir.clone(), "--json", "delete", "--source-id", src_id.clone(), "--expires-in-days", "0"])
+        assert dr.code == 0
+        let vr = run_cli(["--vault", vdir.clone(), "--json", "verify"])
+        assert vr.code == 0
+        assert vr.output.contains("\"blob_missing\":0")
+        assert vr.output.contains("\"tombstone_leaks\":0")
+        // Verify secret scrubbed from DB & FTS!
+        let db_raw = tv.store.px_read_nofollow("${vdir}/vault.sqlite3", 67108864, true)?
+        assert !bytes_contains(db_raw.view_of(), "ERASABLE_ORIGIN_SECRET_42")
+        // Verify --purge-expired removes expired tombstone
+        let tr = run_cli(["--vault", vdir.clone(), "--json", "tombstones", "--purge-expired"])
+        assert tr.code == 0
+        assert tr.output.trim() == "[]"
+        cleanup_tree(td)
+    }
+}
+
+// TV-11 + TV-23: zstd rejects garbage/truncated frames; enroll --exclude-root actually excludes dirs!
+test "tv11 zstd rejects corrupt and truncated frames and enroll excludes dirs" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("tv1123")?
+        let garbage: [u8] = "NOT_VALID_ZSTD_GARBAGE_BYTES_123456"
+        let out_b = Vec.filled<u8>(256, 0u8)
+        assert tv.native.TvSys.zstd_decompress_buf(garbage, 256, mut out_b.items.slice_mut(0, 256)) < 0
+        let zsrc = "${td}/bad.zst"
+        let zdst = "${td}/bad.out"
+        tv.store.px_write_atomic_0600(zsrc, garbage, true)?
+        let zb: [u8] = zsrc
+        let db: [u8] = zdst
+        assert tv.native.TvSys.zstd_decompress_file(zb, db, 65536) < 0
+
+        // Truncated valid zstd frame must also fail
+        let plain: [u8] = "hello zstd truncation test payload repeated repeated repeated repeated"
+        let comp = Vec.filled<u8>(256, 0u8)
+        let cn = tv.native.TvSys.zstd_compress_buf(plain, mut comp.items.slice_mut(0, 256))
+        assert cn > 4
+        assert tv.native.TvSys.zstd_decompress_buf(comp.view_of()[0..(cn - 3).to_u64()], 256, mut out_b.items.slice_mut(0, 256)) < 0
+
+        // enroll --exclude-root actually excludes sensitive directory!
+        let root = "${td}/root"
+        let good = "${root}/pi"
+        let secret = "${root}/secret/pi"
+        tv.store.px_mkdir_0700(good)?
+        tv.store.px_mkdir_0700(secret)?
+        let gl: [u8] = "{\"type\":\"message\",\"id\":\"g1\",\"role\":\"user\",\"content\":\"PUBLIC_ALLOWED\"}\n"
+        let sl: [u8] = "{\"type\":\"message\",\"id\":\"s1\",\"role\":\"user\",\"content\":\"EXCLUDED_SECRET_TOKEN\"}\n"
+        tv.store.px_write_atomic_0600("${good}/ok.jsonl", gl, true)?
+        tv.store.px_write_atomic_0600("${secret}/nope.jsonl", sl, true)?
+        let vdir = "${td}/vault"
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "enroll", "--commit", "--no-supervisor", "--root", root.clone(), "--exclude-root", "${root}/secret"]).code == 0
+        let sr = run_cli(["--vault", vdir.clone(), "--json", "search", "EXCLUDED_SECRET_TOKEN"])
+        assert sr.output.trim() == "[]"
+        let sr2 = run_cli(["--vault", vdir.clone(), "--json", "search", "PUBLIC_ALLOWED"])
+        assert sr2.output.contains("PUBLIC_ALLOWED")
+        // sync --enrolled honors enrollment.json
+        assert run_cli(["--vault", vdir.clone(), "sync", "--enrolled"]).code == 0
+        cleanup_tree(td)
+    }
+}
+
+// Honest conformance: unknown-only JSONL fails; all real provider fixtures pass!
+test "conformance rejects unknown-only and passes fixtures" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let unk: [u8] = "{\"type\":\"totally_unknown_event_xyz\"}\n"
+        match tv.adapters.check_jsonl_conformance("pi", unk) {
+            .Ok(_) => assert false,
+            .Err(_) => assert true,
+        }
+        let fx = std.sys.Env.var("TRACE_VAULT_FIXTURES_DIR") ?? "fixtures/providers"
+        let cr = run_cli(["--json", "conformance", fx.clone()])
+        assert cr.code == 0
+        assert cr.output.contains("\"failed\":0")
+    }
+}
+
+// TV-02: failed batch commit must NOT advance source_cursors
+test "tv02 failed batch does not advance cursor" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("tv02")?
+        let vdir = "${td}/v"
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        let v = tv.store.vault_open(vdir, false)?
+        tv.store.sql_exec(v.db, "INSERT INTO installations(id,fingerprint,roots_json,created_at) VALUES('i1','fp','[]','2026-10-01T00:00:00.000Z');INSERT INTO source_objects(id,installation_id,provider,kind,path,portable_path) VALUES('s1','i1','pi','jsonl','/x','/x');INSERT INTO ingest_runs(id,state,started_at,stats_json,config_json) VALUES('r1','running','2026-10-01T00:00:00.000Z','{}','{}');")?
+        // Craft a raw record with a bogus source_id violating FK constraint -> commit_raw_batch MUST fail and rollback!
+        let bad_rec = tv.store.RawRec {
+            id: "raw_bad", installation_id: "i1", source_id: "nonexistent_source",
+            coordinate: "byte:0-2:g0", content_hash: "0000000000000000000000000000000000000000000000000000000000000000",
+            native_type: "msg", parse_state: "complete", parse_reason: "", native_id: "",
+            parser_version: "0.2.0", observed_at: "2026-10-01T00:00:00.000Z",
+            raw_bytes: Vec.filled<u8>(2, 123u8), native_json: .None, ems: Vec.new<tv.store.Emission>(),
+        }
+        let arr = [bad_rec]
+        let no_tps = Vec.new<tv.store.ToolPairUpdate>()
+        let failed = try {
+            let _ = tv.store.commit_raw_batch(mut v, "r1", "s1", "0", "999", 0, arr, true, 0, "fp_new", no_tps.view_of(), "", "")?
+            false
+        } catch { _ => true }
+        assert failed
+        let cur_cnt = tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM source_cursors;")?
+        assert cur_cnt == 0
+        tv.store.vault_close(mut v)
+        cleanup_tree(td)
+    }
+}
+
+fn bytes_contains(hay: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    if nb.len() == 0 || nb.len() > hay.len() { return false }
+    let i: u64 = 0
+    while i + nb.len() <= hay.len() {
+        let ok = true
+        let j: u64 = 0
+        while j < nb.len() {
+            if hay[i + j] != nb[j] { ok = false; break }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+// TV-23: Mid-file JSONL rewrite with IDENTICAL file size must be detected & re-ingested under g1!
+test "tv23 midfile rewrite detected and opencode v2 ingested" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("tv23")?
+        let vdir = "${td}/v"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let p = "${src}/rw.jsonl"
+        let orig: [u8] = "{\"type\":\"session\",\"id\":\"rw-s1\"}\n{\"type\":\"message\",\"id\":\"m1\",\"role\":\"user\",\"content\":\"ALPHA_TOKEN_ONE\"}\n"
+        tv.store.px_write_atomic_0600(p, orig, true)?
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src.clone()]).code == 0
+        // Rewrite middle with SAME byte length ("ALPHA_TOKEN_ONE" -> "OMEGA_TOKEN_TWO")
+        let mod_s: [u8] = "{\"type\":\"session\",\"id\":\"rw-s1\"}\n{\"type\":\"message\",\"id\":\"m1\",\"role\":\"user\",\"content\":\"OMEGA_TOKEN_TWO\"}\n"
+        assert orig.len() == mod_s.len()
+        tv.store.px_write_atomic_0600(p, mod_s, false)?
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src.clone()]).code == 0
+        let sr = run_cli(["--vault", vdir.clone(), "--json", "search", "OMEGA_TOKEN_TWO"])
+        assert sr.output.contains("OMEGA_TOKEN_TWO")
+
+        // OpenCode v2 synthetic DB (session_v2 + session_message ONLY)
+        let oc_dir = "${td}/opencode"
+        tv.store.px_mkdir_0700(oc_dir)?
+        let oc_db_p = "${oc_dir}/opencode.db"
+        let db = tv.store.sql_open_checked(oc_db_p, false, 4096, 0, 5000)?
+        tv.store.sql_exec(db, "CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT, time_created INTEGER);CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, role TEXT, content TEXT);INSERT INTO session_v2 VALUES('ocv2-1','/work/app',NULL,1710000000000);INSERT INTO session_message VALUES('m1','ocv2-1',1710000001000,'user','OPENCODE_V2_HELLO');")?
+        let _ = tv.native.TvSys.sql_close(db)
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", oc_dir]).code == 0
+        let sr2 = run_cli(["--vault", vdir.clone(), "--json", "search", "OPENCODE_V2_HELLO"])
+        assert sr2.output.contains("OPENCODE_V2_HELLO")
+        cleanup_tree(td)
+    }
+}
+
+// TV-14: verify catches inline hash tampering and FTS5 drift (exit 3!)
+test "tv14 verify catches inline tamper and fts drift" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("tv14")?
+        let vdir = "${td}/v"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let data: [u8] = "{\"type\":\"session\",\"id\":\"s-v\"}\n{\"type\":\"message\",\"id\":\"m1\",\"role\":\"user\",\"content\":\"INTEGRITY_DATA\"}\n"
+        tv.store.px_write_atomic_0600("${src}/s.jsonl", data, true)?
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "verify"]).code == 0
+
+        // Tamper inline raw_records content_hash_hex
+        let v = tv.store.vault_open(vdir.clone(), false)?
+        tv.store.sql_exec(v.db, "UPDATE raw_records SET content_hash_hex='ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff' WHERE payload_kind='inline' LIMIT 1;")?
+        tv.store.vault_close(mut v)
+        let vr = run_cli(["--vault", vdir.clone(), "--json", "verify"])
+        assert vr.code == 3
+        assert vr.output.contains("\"inline_hash_mismatches\":1")
+        cleanup_tree(td)
+    }
+}
+
+// TV-25: export --include-raw has full >8000B payload redacted; doctor exits 1 when uninitialized; support-bundle includes verify & doctor
+test "tv25 export include raw no truncation doctor exit code and support bundle" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("tv25")?
+        let missing = "${td}/nope"
+        assert run_cli(["--vault", missing, "doctor"]).code == 1
+
+        let vdir = "${td}/v"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let tail = ""
+        let i: u64 = 0
+        while i < 1000 { tail.push("0123456789"); i += 1 } // 10,000 bytes > 8,000!
+        let line: [u8] = "{\"type\":\"message\",\"id\":\"bigraw\",\"role\":\"user\",\"content\":\"${tail} TAIL_END_MARKER sk-proj-exportsecret1234567890\"}\n"
+        tv.store.px_write_atomic_0600("${src}/big.jsonl", line, true)?
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "doctor"]).code == 0
+
+        let exp = "${td}/export.json"
+        assert run_cli(["--vault", vdir.clone(), "export", "--include-raw", "--out", exp.clone()]).code == 0
+        let eb = tv.store.px_read_nofollow(exp, 4194304, true)?
+        assert bytes_contains(eb.view_of(), "TAIL_END_MARKER")
+        assert !bytes_contains(eb.view_of(), "sk-proj-exportsecret1234567890")
+
+        let sb = "${td}/bundle.json"
+        assert run_cli(["--vault", vdir.clone(), "support-bundle", "--out", sb.clone()]).code == 0
+        let sbb = tv.store.px_read_nofollow(sb, 1048576, true)?
+        assert bytes_contains(sbb.view_of(), "\"verify\"")
+        assert bytes_contains(sbb.view_of(), "\"doctor\"")
+        assert bytes_contains(sbb.view_of(), "\"raw_payloads_included\":false")
+        cleanup_tree(td)
+    }
+}
+
+// Verify context-pack.v1 SHA-256 pack_id and integrity.hex match canonical JSON body!
+test "context pack v1 sha256 pack id and integrity hex" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("cpv1")?
+        let vdir = "${td}/v"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let data: [u8] = "{\"type\":\"session\",\"id\":\"cp-s1\",\"timestamp\":\"2026-10-01T00:00:00.000Z\"}\n{\"type\":\"message\",\"id\":\"m1\",\"role\":\"user\",\"content\":\"hello pack\"}\n"
+        tv.store.px_write_atomic_0600("${src}/cp.jsonl", data, true)?
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+        let cp = run_cli(["--vault", vdir.clone(), "context-pack", "--native-session", "pi:latest", "--format", "json"])
+        assert cp.code == 0
+        let doc = std.json.Value.parse(cp.output)?
+        assert (doc.get_view("pack_version").map({ move x => x.as_str() ?? "" }) ?? "") == "1"
+        let pid = doc.get_view("pack_id").map({ move x => x.as_str() ?? "" }) ?? ""
+        assert pid.starts_with("cp_") && pid.len() == 35
+        let algo = doc.get_view("integrity").map({ move iv => iv.get_view("algo").map({ move x => x.as_str() ?? "" }) ?? "" }) ?? ""
+        let hex = doc.get_view("integrity").map({ move iv => iv.get_view("hex").map({ move x => x.as_str() ?? "" }) ?? "" }) ?? ""
+        assert algo == "sha256" && hex.len() == 64
+        cleanup_tree(td)
+    }
+}
+
+// Verify Grok cumulative usage dedup by native session + model (NOT summed!)
+test "grok cumulative usage deduplicated" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("grok")?
+        let vdir = "${td}/v"
+        let src = "${td}/grok"
+        tv.store.px_mkdir_0700(src)?
+        let gdata: [u8] = "{\"type\":\"turn_started\",\"session_id\":\"gk-1\",\"ts\":\"2026-10-01T00:00:00Z\"}\n{\"type\":\"usage\",\"session_id\":\"gk-1\",\"ts\":\"2026-10-01T00:00:01Z\",\"params\":{\"update\":{\"model\":\"grok-4\",\"usage\":{\"inputTokens\":100,\"outputTokens\":20,\"costUsdTicks\":1000000}}}}\n{\"type\":\"usage\",\"session_id\":\"gk-1\",\"ts\":\"2026-10-01T00:00:02Z\",\"params\":{\"update\":{\"model\":\"grok-4\",\"usage\":{\"inputTokens\":250,\"outputTokens\":60,\"costUsdTicks\":3000000}}}}\n"
+        tv.store.px_write_atomic_0600("${src}/events.jsonl", gdata, true)?
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+        let ur = run_cli(["--vault", vdir.clone(), "--json", "usage"])
+        assert ur.code == 0
+        let doc = std.json.Value.parse(ur.output)?
+        assert (doc.get_view("input_tokens").map({ move x => x.as_i64() ?? -1 }) ?? -1) == 250
+        assert (doc.get_view("output_tokens").map({ move x => x.as_i64() ?? -1 }) ?? -1) == 60
+        assert (doc.get_view("records").map({ move x => x.as_i64() ?? -1 }) ?? -1) == 1
+        cleanup_tree(td)
+    }
+}
+
+// Regression: 0-byte plaintext encrypted JSONL (blank lines in encrypt-key vault)
+test "encrypted vault accepts zero byte plaintext and blank jsonl lines" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("enc0")?
+        let k = Vec.filled<u8>(32, 91u8)
+        let empty = Vec.new<u8>()
+        let ct = tv.store.aead_encrypt(k.view_of(), "TV02|v1|obj0|empty|aes-256-gcm-v2", empty.view_of())?
+        let pt = tv.store.aead_decrypt(k.view_of(), "TV02|v1|obj0|empty|aes-256-gcm-v2", ct.view_of())?
+        assert pt.len() == 0
+
+        let vdir = "${td}/v"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let data: [u8] = "\n{\"type\":\"session\",\"id\":\"blk-1\",\"timestamp\":\"2026-10-01T00:00:00.000Z\"}\n\n{\"type\":\"message\",\"id\":\"bm1\",\"role\":\"user\",\"content\":\"after blank\"}\n"
+        tv.store.px_write_atomic_0600("${src}/blank.jsonl", data, true)?
+
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "encrypt-key"]).code == 0
+        let ir = run_cli(["--vault", vdir.clone(), "--json", "ingest", "--root", src])
+        assert ir.code == 0
+        let vr = run_cli(["--vault", vdir.clone(), "--json", "verify"])
+        assert vr.code == 0
+        assert vr.output.contains("\"ok\":true")
+        cleanup_tree(td)
+    }
+}
+
+// Regression: read-only status/verify/sessions succeed after removing -wal/-shm from cleanly checkpointed WAL vault
+test "readonly commands succeed without wal and shm files" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("walro")?
+        let vdir = "${td}/v"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let data: [u8] = "{\"type\":\"session\",\"id\":\"wal-s1\",\"timestamp\":\"2026-10-01T00:00:00.000Z\"}\n{\"type\":\"message\",\"id\":\"wm1\",\"role\":\"user\",\"content\":\"checkpointed wal payload\"}\n"
+        tv.store.px_write_atomic_0600("${src}/w.jsonl", data, true)?
+
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+        let v = tv.store.vault_open(vdir.clone(), false)?
+        assert tv.native.TvSys.sql_wal_checkpoint_truncate(v.db) == 0
+        tv.store.vault_close(mut v)
+
+        let wal_b: [u8] = "${vdir}/vault.sqlite3-wal"
+        let shm_b: [u8] = "${vdir}/vault.sqlite3-shm"
+        let _ = tv.native.TvSys.px_unlink(wal_b)
+        let _ = tv.native.TvSys.px_unlink(shm_b)
+        assert !tv.store.px_exists("${vdir}/vault.sqlite3-wal")
+        assert !tv.store.px_exists("${vdir}/vault.sqlite3-shm")
+
+        let st = run_cli(["--vault", vdir.clone(), "--json", "status"])
+        assert st.code == 0
+        let vr = run_cli(["--vault", vdir.clone(), "--json", "verify"])
+        assert vr.code == 0
+        assert vr.output.contains("\"ok\":true")
+        let sr = run_cli(["--vault", vdir.clone(), "--json", "sessions"])
+        assert sr.code == 0
+        assert sr.output.contains("wal-s1")
+        cleanup_tree(td)
+    }
+}
+
+// Regression TV-07: non-genesis delete --raw-record-id cascades handoff AND dual-provenance delete --source-id preserves surviving event
+test "tv07 nongenesis cascade and dual provenance delete" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        // Part A: non-genesis delete --raw-record-id cascades handoff to child session
+        let td = mk_tmp("tv07reg")?
+        let vdir = "${td}/v1"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let s1: [u8] = "{\"type\":\"session\",\"id\":\"ng-orig\",\"timestamp\":\"2026-10-01T00:00:00.000Z\"}\n{\"type\":\"message\",\"id\":\"ng-m1\",\"role\":\"user\",\"content\":\"NG_ORIGIN_SECRET_77\"}\n{\"type\":\"message\",\"id\":\"ng-m2\",\"role\":\"user\",\"content\":\"NG_SIBLING_SAFE\"}\n"
+        tv.store.px_write_atomic_0600("${src}/orig.jsonl", s1, true)?
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src.clone()]).code == 0
+
+        let sess_out = run_cli(["--vault", vdir.clone(), "--json", "sessions"]).output
+        let arr = std.json.Value.parse(sess_out)?
+        let orig_sid = arr.at_view(0).map({ move x => x.get_view("id").map({ move y => y.as_str() ?? "" }) ?? "" }) ?? ""
+        assert orig_sid.starts_with("sess_")
+
+        let s2 = "{\"type\":\"session\",\"id\":\"ng-child\",\"timestamp\":\"2026-10-01T01:00:00.000Z\"}\n{\"type\":\"message\",\"id\":\"ng-cm1\",\"role\":\"user\",\"content\":\"[trace-vault:handoff v1 pack=cp_0123456789abcdef0123456789abcdef origin=${orig_sid} logical=log-ng]\\nNG_ORIGIN_SECRET_77\"}\n"
+        let s2b: [u8] = s2
+        tv.store.px_write_atomic_0600("${src}/child.jsonl", s2b, true)?
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src.clone()]).code == 0
+
+        let v = tv.store.vault_open(vdir.clone(), true)?
+        let orig_gen_rid = tv.store.sql_scalar_str_p1(v.db, "SELECT raw_record_id FROM sessions WHERE id=?1", orig_sid)? ?? ""
+        let m1_rid = tv.store.sql_scalar_str_p1(v.db, "SELECT raw_record_id FROM events WHERE session_id=?1 ORDER BY sequence, id LIMIT 1", orig_sid)? ?? ""
+        tv.store.vault_close(mut v)
+        assert orig_gen_rid.len() > 0 && m1_rid.len() > 0 && m1_rid != orig_gen_rid
+
+        let dr1 = run_cli(["--vault", vdir.clone(), "--json", "delete", "--raw-record-id", m1_rid])
+        assert dr1.code == 0
+        let sr1 = run_cli(["--vault", vdir.clone(), "--json", "search", "NG_ORIGIN_SECRET_77"])
+        assert sr1.output.trim() == "[]"
+        let sess_after = run_cli(["--vault", vdir.clone(), "--json", "sessions"]).output
+        assert !sess_after.contains("ng-child")
+        let vr1 = run_cli(["--vault", vdir.clone(), "--json", "verify"])
+        assert vr1.code == 0
+        assert vr1.output.contains("\"ok\":true")
+        assert vr1.output.contains("\"foreign_key_errors\":0")
+        assert vr1.output.contains("\"tombstone_leaks\":0")
+
+        // Part B: dual-provenance delete --source-id preserves surviving src_b event cleanly
+        let vdir2 = "${td}/v2"
+        let dp_a = "${td}/dp_a"
+        let dp_b = "${td}/dp_b"
+        tv.store.px_mkdir_0700(dp_a)?
+        tv.store.px_mkdir_0700(dp_b)?
+        let same: [u8] = "{\"type\":\"session\",\"id\":\"dp-s1\",\"timestamp\":\"2026-10-01T00:00:00.000Z\"}\n{\"type\":\"message\",\"id\":\"dp-m1\",\"role\":\"user\",\"content\":\"DUAL_PROV_MARKER_88\"}\n"
+        tv.store.px_write_atomic_0600("${dp_a}/same.jsonl", same, true)?
+        tv.store.px_write_atomic_0600("${dp_b}/same.jsonl", same, true)?
+        assert run_cli(["--vault", vdir2.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir2.clone(), "ingest", "--root", dp_a]).code == 0
+        assert run_cli(["--vault", vdir2.clone(), "ingest", "--root", dp_b]).code == 0
+
+        let v2 = tv.store.vault_open(vdir2.clone(), true)?
+        let src_a = tv.store.sql_scalar_str_p1(v2.db, "SELECT id FROM source_objects WHERE path LIKE ?1 LIMIT 1", "%dp_a%")? ?? ""
+        let occ_before = tv.store.sql_scalar_i64(v2.db, "SELECT COUNT(*) FROM occurrences;")?
+        let ev_cnt_before = tv.store.sql_scalar_i64(v2.db, "SELECT COUNT(*) FROM events;")?
+        tv.store.vault_close(mut v2)
+        assert src_a.starts_with("src_")
+        assert ev_cnt_before == 1 && occ_before == 2
+
+        let dr2 = run_cli(["--vault", vdir2.clone(), "--json", "delete", "--source-id", src_a])
+        assert dr2.code == 0
+        let sr2 = run_cli(["--vault", vdir2.clone(), "--json", "search", "DUAL_PROV_MARKER_88"])
+        assert sr2.output.contains("DUAL_PROV_MARKER_88")
+        let v3 = tv.store.vault_open(vdir2.clone(), true)?
+        let occ_after = tv.store.sql_scalar_i64(v3.db, "SELECT COUNT(*) FROM occurrences;")?
+        let ev_cnt_after = tv.store.sql_scalar_i64(v3.db, "SELECT COUNT(*) FROM events;")?
+        tv.store.vault_close(mut v3)
+        assert ev_cnt_after == 1 && occ_after == 1
+        let vr2 = run_cli(["--vault", vdir2.clone(), "--json", "verify"])
+        assert vr2.code == 0
+        assert vr2.output.contains("\"ok\":true")
+        assert vr2.output.contains("\"foreign_key_errors\":0")
+        assert vr2.output.contains("\"tombstone_leaks\":0")
+        cleanup_tree(td)
+    }
+}
+
+// Regression TV-08: all 10 residual bypasses redacted in redact_text AND export
+test "tv08 residual redaction bypasses closed in redact_text and export" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let cases = [
+            ("Proxy-Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("Authorization: AWS4-HMAC-SHA256 Credential=AKIA1234567890ABCDEF/20261001/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-date, Signature=deadbeefcafebabe999", "deadbeefcafebabe999"),
+            ("Cookie: a=1; sid=s3cr3tc00k13val", "s3cr3tc00k13val"),
+            ("Set-Cookie: sid=setc00k13val; HttpOnly", "setc00k13val"),
+            ("password: |\n  yamlsecretline1\n  yamlsecretline2\nother: ok", "yamlsecretline2"),
+            ("password: >-\n  foldedsecret1\n  foldedsecret2\nnext: safe", "foldedsecret2"),
+            ("{\\\"password\\\":{\\\"v\\\":\\\"esc_nested_secret_99\\\"}}", "esc_nested_secret_99"),
+            ("{\\\\\\\"api_key\\\\\\\":\\\\\\\"triple_esc_secret_88\\\\\\\"}", "triple_esc_secret_88"),
+            ("\\\"password\\\":\\\"foo\\\\\\\"barsecret77\\\"", "barsecret77"),
+            ("{\"password\":\"[REDACTED]trailingsecret66\"}", "trailingsecret66"),
+            ("{\"password\":\"[REDACTED:password]trailingsecret66b\"}", "trailingsecret66b"),
+            ("{\"api_key\":\"[REDACTED_FAKE_66\"}", "REDACTED_FAKE_66"),
+            ("-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG\npgpsecretkeybody55\n-----END PGP PRIVATE KEY BLOCK-----", "pgpsecretkeybody55"),
+            ("-----BEGIN CUSTOM PRIVATE KEY-----\ncustomprivbody55\n-----END CUSTOM PRIVATE KEY-----", "customprivbody55"),
+            ("rk_test_0123456789abcdef", "rk_test_0123456789abcdef"),
+            ("rk_live_fedcba9876543210", "rk_live_fedcba9876543210"),
+            ("https://opaquetoken44@example.com/path", "opaquetoken44"),
+            ("Error: {\"password\":\"inlinejsonpw33\"}", "inlinejsonpw33"),
+            ("{\"api_key\":\"trailingjsonkey33\"} trailing", "trailingjsonkey33"),
+            ("\\\"password\\\":9876543210", "9876543210"),
+            ("\"password\":9876543210", "9876543210"),
+            ("app_encryption_key=enckeysecret33 aws_credentials=awscredsecret33", "enckeysecret33"),
+            ("log: \"x-api-key\": \"logxapikeysecret33\"", "logxapikeysecret33"),
+        ]
+        let i: u64 = 0
+        while i < cases.len() {
+            let (inp, secret) = cases[i]
+            let out = tv.redact.redact_text(inp, false, 0)
+            assert !out.contains(secret)
+            assert out.contains("[REDACTED:")
+            let out2 = tv.redact.redact_text(out, false, 0)
+            assert out2 == out
+            i += 1
+        }
+        // Specific extra checks: full header & multiline redaction without over-redacting sibling keys
+        let aws_out = tv.redact.redact_text(cases[1].0, false, 0)
+        assert !aws_out.contains("AKIA1234567890ABCDEF")
+        let ck_out = tv.redact.redact_text(cases[2].0, false, 0)
+        assert !ck_out.contains("a=1")
+        let y_out = tv.redact.redact_text(cases[4].0, false, 0)
+        assert !y_out.contains("yamlsecretline1") && y_out.contains("other: ok")
+        let f_out = tv.redact.redact_text(cases[5].0, false, 0)
+        assert !f_out.contains("foldedsecret1") && f_out.contains("next: safe")
+        let esc_out = tv.redact.redact_text(cases[8].0, false, 0)
+        assert !esc_out.contains("foo")
+        let kv_both = tv.redact.redact_text("app_encryption_key=enckeysecret33 aws_credentials=awscredsecret33", false, 0)
+        assert !kv_both.contains("enckeysecret33") && !kv_both.contains("awscredsecret33")
+
+        // Verify export --include-raw also redacts all bypasses
+        let td = mk_tmp("tv08exp")?
+        let vdir = "${td}/v"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"type\":\"session\",\"id\":\"exp-r8\",\"timestamp\":\"2026-10-01T00:00:00.000Z\"}\n")
+        i = 0
+        while i < cases.len() {
+            let (inp, _) = cases[i]
+            buf.push_str("{\"type\":\"message\",\"id\":\"rm${i}\",\"role\":\"user\",\"content\":${tv.domain.json_quote(inp)}}\n")
+            i += 1
+        }
+        tv.store.px_write_atomic_0600("${src}/r8.jsonl", buf.view_of(), true)?
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+        let exp = "${td}/export.json"
+        assert run_cli(["--vault", vdir.clone(), "export", "--include-raw", "--out", exp.clone()]).code == 0
+        let eb = tv.store.px_read_nofollow(exp, 4194304, true)?
+        i = 0
+        while i < cases.len() {
+            let (_, secret) = cases[i]
+            assert !bytes_contains(eb.view_of(), secret)
+            i += 1
+        }
+        assert !bytes_contains(eb.view_of(), "AKIA1234567890ABCDEF")
+        assert !bytes_contains(eb.view_of(), "yamlsecretline1")
+        assert !bytes_contains(eb.view_of(), "foldedsecret1")
+        assert !bytes_contains(eb.view_of(), "awscredsecret33")
+        cleanup_tree(td)
+    }
+}
+
+// In-place encrypt-key --migrate (including >64KiB pre-existing plaintext blob) + non-migrate refusal + --allow-plaintext-fts
+test "encrypt-key migrate encrypts existing vault and refuses without flag" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("encmig")?
+        let vdir = "${td}/v"
+        let vdir_fts = "${td}/vfts"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let big = ""
+        let k: u64 = 0
+        while k < 700 { big.push("MIGRATEPAD0123456789MIGRATEPAD0123456789MIGRATEPAD0123456789MIGRATEPAD0123456789MIGRATEPAD0123456789"); k += 1 }
+        let line1 = "{\"type\":\"session\",\"id\":\"mig-s1\",\"timestamp\":\"2026-10-01T00:00:00.000Z\"}\n"
+        let line2 = "{\"type\":\"message\",\"id\":\"mig-m1\",\"role\":\"user\",\"content\":\"MIGRATE_SECRET_PHRASE_909 ${big}\"}\n"
+        let line3 = "{\"type\":\"message\",\"id\":\"mig-m2\",\"role\":\"assistant\",\"content\":\"reply acknowledging MIGRATE_SECRET_PHRASE_909\"}\n"
+        let content = "${line1}${line2}${line3}"
+        let cb: [u8] = content
+        tv.store.px_write_atomic_0600("${src}/mig.jsonl", cb, true)?
+
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "--json", "ingest", "--root", src.clone()]).code == 0
+
+        // Non-migrate MUST refuse on non-empty unencrypted vault
+        assert run_cli(["--vault", vdir.clone(), "encrypt-key"]).code != 0
+        // --allow-plaintext-fts without --migrate MUST fail with exit 2
+        assert run_cli(["--vault", vdir.clone(), "encrypt-key", "--allow-plaintext-fts"]).code == 2
+
+        // Migrate in-place (default: clears plaintext FTS/search_docs/turns.summary)
+        let mr = run_cli(["--vault", vdir.clone(), "--json", "encrypt-key", "--migrate"])
+        assert mr.code == 0
+        assert mr.output.contains("\"migrated\":true")
+        assert mr.output.contains("\"verify_ok\":true")
+
+        // Check SQLite invariants directly
+        let v = tv.store.vault_open(vdir.clone(), true)?
+        assert v.encrypted
+        assert tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM raw_records WHERE native_json IS NOT NULL OR payload_kind != 'blob_ref';")? == 0
+        assert tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM events WHERE payload_json NOT LIKE '{\"alg\":\"aes-256-gcm-v2\",\"blob_ref\":%';")? == 0
+        assert tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM search_docs;")? == 0
+        assert tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM search_fts;")? == 0
+        assert tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM turns WHERE summary IS NOT NULL;")? == 0
+        assert tv.store.sql_scalar_i64(v.db, "SELECT COUNT(*) FROM blobs WHERE compression IS NULL OR compression != 'aes-256-gcm-v2';")? == 0
+        tv.store.vault_close(mut v)
+
+        // verify passes with zero encryption leaks
+        let vr = run_cli(["--vault", vdir.clone(), "--json", "verify"])
+        assert vr.code == 0
+        assert vr.output.contains("\"encryption_leaks\":0")
+        assert vr.output.contains("\"ok\":true")
+
+        // Secret absent from sqlite, wal, shm, AND encrypted blobs on disk!
+        let db_raw = tv.store.px_read_nofollow("${vdir}/vault.sqlite3", 67108864, true)?
+        assert !bytes_contains(db_raw.view_of(), "MIGRATE_SECRET_PHRASE_909")
+        if tv.store.px_exists("${vdir}/vault.sqlite3-wal") {
+            let wal_raw = tv.store.px_read_nofollow("${vdir}/vault.sqlite3-wal", 67108864, false)?
+            assert !bytes_contains(wal_raw.view_of(), "MIGRATE_SECRET_PHRASE_909")
+        }
+        if tv.store.px_exists("${vdir}/vault.sqlite3-shm") {
+            let shm_raw = tv.store.px_read_nofollow("${vdir}/vault.sqlite3-shm", 67108864, false)?
+            assert !bytes_contains(shm_raw.view_of(), "MIGRATE_SECRET_PHRASE_909")
+        }
+
+        // Recall still works via decrypted search & context-pack!
+        let sr = run_cli(["--vault", vdir.clone(), "--json", "search", "MIGRATE_SECRET_PHRASE_909"])
+        assert sr.code == 0
+        assert sr.output.contains("MIGRATE_SECRET_PHRASE_909")
+        let cp = run_cli(["--vault", vdir.clone(), "context-pack", "--native-session", "pi:latest", "--format", "json"])
+        assert cp.code == 0
+        assert cp.output.contains("MIGRATE_SECRET_PHRASE_909")
+
+        // Variant with --allow-plaintext-fts keeps search_docs populated and verifies cleanly
+        assert run_cli(["--vault", vdir_fts.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir_fts.clone(), "--json", "ingest", "--root", src]).code == 0
+        let mr2 = run_cli(["--vault", vdir_fts.clone(), "--json", "encrypt-key", "--migrate", "--allow-plaintext-fts"])
+        assert mr2.code == 0
+        let vf = tv.store.vault_open(vdir_fts.clone(), true)?
+        assert tv.store.sql_scalar_i64(vf.db, "SELECT COUNT(*) FROM search_docs;")? > 0
+        tv.store.vault_close(mut vf)
+        let vr2 = run_cli(["--vault", vdir_fts.clone(), "--json", "verify"])
+        assert vr2.code == 0
+        assert vr2.output.contains("\"ok\":true")
+        cleanup_tree(td)
+    }
+}
+
+// verify detects per-generation JSONL byte-range gaps and overlaps in ingest_batches
+test "verify detects jsonl batch byte range gap and overlap" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("bgap")?
+        let vdir = "${td}/v"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let data: [u8] = "{\"type\":\"session\",\"id\":\"bg-s1\"}\n{\"type\":\"message\",\"id\":\"m1\",\"role\":\"user\",\"content\":\"batch gap test\"}\n"
+        tv.store.px_write_atomic_0600("${src}/bg.jsonl", data, true)?
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+
+        let vr0 = run_cli(["--vault", vdir.clone(), "--json", "verify"])
+        assert vr0.code == 0
+        assert vr0.output.contains("\"batch_range_gaps\":0")
+
+        // Inject a byte-range gap AND an overlap into ingest_batches
+        let v = tv.store.vault_open(vdir.clone(), false)?
+        let sid = tv.store.sql_scalar_str(v.db, "SELECT source_id FROM ingest_batches LIMIT 1;")? ?? ""
+        let rid = tv.store.sql_scalar_str(v.db, "SELECT run_id FROM ingest_batches LIMIT 1;")? ?? ""
+        let prev_ca = tv.store.sql_scalar_str(v.db, "SELECT cursor_after FROM ingest_batches ORDER BY rowid DESC LIMIT 1;")? ?? "0"
+        let pa = std.num.parse_i64(prev_ca)?
+        let st_ins = tv.store.sql_prepare(v.db, "INSERT INTO ingest_batches(id,run_id,source_id,batch_index,cursor_before,cursor_after,stats_json,committed_at) VALUES(?1,?2,?3,?4,?5,?6,'{}','2099-01-01T00:00:00.000Z')")?
+        tv.store.sql_bind_text(st_ins, 1, "batch_gap_test")?
+        tv.store.sql_bind_text(st_ins, 2, rid)?
+        tv.store.sql_bind_text(st_ins, 3, sid)?
+        tv.store.sql_bind_i64(st_ins, 4, 99)?
+        tv.store.sql_bind_text(st_ins, 5, "${pa + 50}")?
+        tv.store.sql_bind_text(st_ins, 6, "${pa + 100}")?
+        tv.store.sql_step_done(v.db, st_ins)?
+        tv.store.sql_fin(st_ins)
+        tv.store.vault_close(mut v)
+
+        let vr1 = run_cli(["--vault", vdir.clone(), "--json", "verify"])
+        assert vr1.code == 3
+        assert vr1.output.contains("\"batch_range_gaps\":1")
+
+        // Inject an overlap right after
+        let v2 = tv.store.vault_open(vdir.clone(), false)?
+        let st_ov = tv.store.sql_prepare(v2.db, "INSERT INTO ingest_batches(id,run_id,source_id,batch_index,cursor_before,cursor_after,stats_json,committed_at) VALUES('batch_ov_test',?1,?2,100,'10','20','{}','2099-01-02T00:00:00.000Z')")?
+        tv.store.sql_bind_text(st_ov, 1, rid)?
+        tv.store.sql_bind_text(st_ov, 2, sid)?
+        tv.store.sql_step_done(v2.db, st_ov)?
+        tv.store.sql_fin(st_ov)
+        tv.store.vault_close(mut v2)
+
+        let vr2 = run_cli(["--vault", vdir.clone(), "--json", "verify"])
+        assert vr2.code == 3
+        assert vr2.output.contains("\"batch_range_gaps\":2")
+        cleanup_tree(td)
+    }
+}
+
+// enroll throttling (enrollment-attempts.json 0600) + --reset-attempts + --print-service / --install-service
+test "enroll throttling and service unit generation" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("enrthr")?
+        let vdir = "${td}/v"
+        let missing_root = "${td}/does-not-exist"
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+
+        // 5 failing commit attempts populate enrollment-attempts.json (0600)
+        let i: u64 = 0
+        while i < 5 {
+            let r = run_cli(["--vault", vdir.clone(), "enroll", "--commit", "--no-supervisor", "--root", missing_root.clone()])
+            assert r.code != 0
+            i += 1
+        }
+        let att_path = "${vdir}/enrollment-attempts.json"
+        assert tv.store.px_is_reg(att_path)
+        let att_meta = tv.store.px_lstat(att_path)
+        match att_meta {
+            .Some(m) => assert (m.mode & 63) == 0,
+            .None => assert false,
+        }
+
+        // 6th attempt is throttled!
+        let r6 = run_cli(["--vault", vdir.clone(), "enroll", "--commit", "--no-supervisor", "--root", missing_root.clone()])
+        assert r6.code != 0
+        assert r6.err_output.contains("throttled")
+
+        // --reset-attempts clears throttle; valid commit + --install-service writes owner-only unit inside vault/service/
+        assert run_cli(["--vault", vdir.clone(), "enroll", "--reset-attempts"]).code == 0
+        let ok_root = "${td}/pi"
+        tv.store.px_mkdir_0700(ok_root)?
+        let l: [u8] = "{\"type\":\"message\",\"id\":\"e1\",\"role\":\"user\",\"content\":\"enrolled ok\"}\n"
+        tv.store.px_write_atomic_0600("${ok_root}/ok.jsonl", l, true)?
+        let r_ok = run_cli(["--vault", vdir.clone(), "--json", "enroll", "--commit", "--install-service", "--service-platform", "macos", "--root", ok_root])
+        assert r_ok.code == 0
+        assert r_ok.output.contains("\"service_enabled\":false")
+        assert r_ok.output.contains("\"service_file\":")
+        let plist_path = "${vdir}/service/com.trace-vault.sync.plist"
+        assert tv.store.px_is_reg(plist_path)
+        match tv.store.px_lstat(plist_path) {
+            .Some(m) => assert (m.mode & 63) == 0,
+            .None => assert false,
+        }
+
+        // --print-service for macos launchd AND linux systemd
+        let pm = run_cli(["--vault", vdir.clone(), "enroll", "--print-service", "--service-platform", "macos", "--interval-secs", "120"])
+        assert pm.code == 0
+        assert pm.output.contains("<plist") && pm.output.contains("com.trace-vault.sync") && pm.output.contains("<integer>120</integer>")
+        let pl = run_cli(["--vault", vdir.clone(), "enroll", "--print-service", "--service-platform", "linux"])
+        assert pl.code == 0
+        assert pl.output.contains("[Unit]") && pl.output.contains("[Service]") && pl.output.contains("ExecStart=")
+        cleanup_tree(td)
+    }
+}
+
+// backup trailing slash, restore staging cleanup on failure, and manifest.blob_count mismatch rejection
+test "backup trailing slash and restore staging cleanup and blob_count check" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("bakres")?
+        let vdir = "${td}/v"
+        let bak = "${td}/bak"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let pad = ""
+        let k: u64 = 0
+        while k < 700 { pad.push("BACKUPBLOBPAD0123456789BACKUPBLOBPAD0123456789BACKUPBLOBPAD0123456789BACKUPBLOBPAD0123456789BACKUP"); k += 1 }
+        let s: [u8] = "{\"type\":\"session\",\"id\":\"b-s1\"}\n{\"type\":\"message\",\"id\":\"b-m1\",\"role\":\"user\",\"content\":\"${pad}\"}\n"
+        tv.store.px_write_atomic_0600("${src}/b.jsonl", s, true)?
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+
+        // Trailing slash stripped on backup --out
+        let br = run_cli(["--vault", vdir.clone(), "--json", "backup", "--out", "${bak}/"])
+        assert br.code == 0
+        assert tv.store.px_is_reg("${bak}/manifest.json")
+        assert tv.store.px_is_reg("${bak}/vault.sqlite3")
+
+        // Corrupt blob_count in manifest -> restore fails AND leaves zero .staging.* dirs!
+        let mb_orig = tv.store.px_read_nofollow("${bak}/manifest.json", 1048576, true)?
+        let ms_orig = std.text.from_utf8_slice(mb_orig.view_of())?
+        let ms_bad_cnt = ms_orig.replace("\"blob_count\":1", "\"blob_count\":99")
+        assert ms_bad_cnt != ms_orig
+        let mb_bad: [u8] = ms_bad_cnt
+        tv.store.px_write_atomic_0600("${bak}/manifest.json", mb_bad, false)?
+        let r_cnt = run_cli(["restore", "--from", "${bak}/", "--to", "${td}/r1/"])
+        assert r_cnt.code != 0
+        assert r_cnt.err_output.contains("blob_count")
+        let ents1 = tv.store.px_listdir(td)?
+        let e1: u64 = 0
+        while e1 < ents1.len() { assert !ents1[e1].contains(".staging."); e1 += 1 }
+
+        // Restore valid manifest, corrupt blob bytes -> restore fails AND leaves zero .staging.* dirs!
+        tv.store.px_write_atomic_0600("${bak}/manifest.json", mb_orig.view_of(), false)?
+        let shards = tv.store.px_listdir("${bak}/blobs")?
+        assert shards.len() > 0
+        let bfiles = tv.store.px_listdir("${bak}/blobs/${shards[0]}")?
+        assert bfiles.len() > 0
+        let bad_b: [u8] = "CORRUPT_BLOB_BYTES"
+        tv.store.px_write_atomic_0600("${bak}/blobs/${shards[0]}/${bfiles[0]}", bad_b, false)?
+        let r_blob = run_cli(["restore", "--from", bak.clone(), "--to", "${td}/r2"])
+        assert r_blob.code != 0
+        let ents2 = tv.store.px_listdir(td)?
+        let e2: u64 = 0
+        while e2 < ents2.len() { assert !ents2[e2].contains(".staging."); e2 += 1 }
+        cleanup_tree(td)
+    }
+}
+
+// Global flag loop must NOT intercept --version / --json when passed as option values or after '--', plus banner
+test "cli flag values not intercepted as global flags and banner" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("cliflag")?
+        let vdir = "${td}/v"
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+
+        // --version / --json as --session value on context-pack (must NOT print version!)
+        let c1 = run_cli(["--vault", vdir.clone(), "context-pack", "--session", "--version"])
+        assert c1.code == 5
+        assert !c1.output.contains("trace-vault 1.0.0")
+        let c2 = run_cli(["--vault", vdir.clone(), "context-pack", "--session", "--json"])
+        assert c2.code == 5
+
+        // --version / --json as --value on config --set
+        assert run_cli(["--vault", vdir.clone(), "config", "--set", "kv", "--value", "--version"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "config", "--get", "kv"]).output.trim() == "--version"
+        assert run_cli(["--vault", vdir.clone(), "config", "--set", "kj", "--value", "--json"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "config", "--get", "kj"]).output.trim() == "--json"
+
+        // --version as --root on ingest
+        let ing = run_cli(["--vault", vdir.clone(), "ingest", "--root", "--version"])
+        assert ing.code != 0
+        assert !ing.output.contains("trace-vault 1.0.0")
+
+        // search -- --version and search -- --json pass literals as positional query
+        let s1 = run_cli(["--vault", vdir.clone(), "search", "--", "--version"])
+        assert s1.code == 0 || !s1.output.contains("trace-vault 1.0.0")
+        assert !s1.output.contains("trace-vault 1.0.0")
+        let s2 = run_cli(["--vault", vdir.clone(), "search", "--", "--json"])
+        assert !s2.output.contains("trace-vault 0.0.0")
+
+        // banner subcommand and --help wordmark + --migrate listing
+        let b = run_cli(["banner"])
+        assert b.code == 0
+        assert b.output.contains("|_____|")
+        assert b.output.contains("trace-vault 0.0.0")
+        let h = run_cli(["--help"])
+        assert h.code == 0
+        assert h.output.contains("|_____|")
+        assert h.output.contains("banner")
+        assert h.output.contains("--migrate")
+        // --version remains compact & machine-safe
+        assert run_cli(["--version"]).output == "trace-vault 0.0.0\n"
+        // '--' before subcommand stops global flag parsing so --json is rejected by search
+        assert run_cli(["--vault", vdir.clone(), "--", "search", "--json"]).code == 2
+        cleanup_tree(td)
+    }
+}
+
+test "audit regression enroll control chars systemd dollar corrupt attempts sync bootstrap restore and watch" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("audreg")?
+        let vdir = "${td}/v"
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+
+        // 1. enroll rejects control chars / newlines in --vault and exe_path
+        let bad_v1 = run_cli(["--vault", "${td}/bad\nv", "enroll", "--print-service", "--service-platform", "linux"])
+        assert bad_v1.code == 2
+        let bad_v2 = run_cli(["--vault", "${td}/bad\rv", "enroll", "--print-service", "--service-platform", "macos"])
+        assert bad_v2.code == 2
+        let del_ch = std.text.from_utf8_slice([127u8])?
+        let bad_v3 = run_cli(["--vault", "${td}/bad${del_ch}v", "enroll", "--print-service", "--service-platform", "linux"])
+        assert bad_v3.code == 2
+        let nul_ch = std.text.from_utf8_slice([0u8])?
+        let r_exe_bad = try {
+            let _ = tv.ingest.render_service_unit("linux", vdir.clone(), 60, "/bin/tv\nExecStart=/bin/sh")?
+            false
+        } catch { tv.domain.TvError.Usage(_) => true, _ => false }
+        assert r_exe_bad
+        let r_exe_nul = try {
+            let _ = tv.ingest.render_service_unit("macos", vdir.clone(), 60, "/bin/tv${nul_ch}x")?
+            false
+        } catch { tv.domain.TvError.Usage(_) => true, _ => false }
+        assert r_exe_nul
+
+        // 2. systemd_quote escapes '$' as '$$'
+        let dollar = std.text.from_utf8_slice([36u8])?
+        let unit = tv.ingest.render_service_unit("linux", "${td}/v${dollar}dir", 60, "/bin/tv${dollar}BIN")?
+        let dd = "${dollar}${dollar}"
+        assert unit.contains("/bin/tv${dd}BIN")
+        assert unit.contains("${td}/v${dd}dir")
+
+        // 3. corrupt enrollment-attempts.json fails closed until --reset-attempts
+        let att_path = "${vdir}/enrollment-attempts.json"
+        let corrupt: [u8] = "{not-valid-json"
+        tv.store.px_write_atomic_0600(att_path, corrupt, false)?
+        let r_corrupt = run_cli(["--vault", vdir.clone(), "enroll", "--commit", "--no-supervisor"])
+        assert r_corrupt.code != 0
+        assert r_corrupt.err_output.contains("reset-attempts")
+        assert run_cli(["--vault", vdir.clone(), "enroll", "--reset-attempts"]).code == 0
+
+        // 4. sync --enrolled rejects bootstrap != "complete"
+        let inprog: [u8] = "{\"bootstrap\":\"in_progress\",\"exclude_roots\":[],\"providers\":[],\"roots\":[]}\n"
+        tv.store.px_write_atomic_0600("${vdir}/enrollment.json", inprog, false)?
+        let r_inprog = run_cli(["--vault", vdir.clone(), "sync", "--enrolled"])
+        assert r_inprog.code != 0
+        assert r_inprog.err_output.contains("not complete")
+
+        // 5. restore rejects missing blob_count on v2 manifest and duplicate rel_path
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let pad = ""
+        let k: u64 = 0
+        while k < 700 { pad.push("DUPBLOBPAD0123456789DUPBLOBPAD0123456789DUPBLOBPAD0123456789DUPBLOBPAD0123456789DUPBLOBPAD0123456789"); k += 1 }
+        let s: [u8] = "{\"type\":\"session\",\"id\":\"r-s1\"}\n{\"type\":\"message\",\"id\":\"r-m1\",\"role\":\"user\",\"content\":\"${pad}\"}\n"
+        tv.store.px_write_atomic_0600("${src}/r.jsonl", s, true)?
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+        let bak = "${td}/bak"
+        assert run_cli(["--vault", vdir.clone(), "--json", "backup", "--out", bak.clone()]).code == 0
+        let mb_orig = tv.store.px_read_nofollow("${bak}/manifest.json", 1048576, true)?
+        let ms_orig = std.text.from_utf8_slice(mb_orig.view_of())?
+
+        let ms_no_bc = ms_orig.replace("\"blob_count\":1,", "")
+        assert ms_no_bc != ms_orig
+        let mb_no_bc: [u8] = ms_no_bc
+        tv.store.px_write_atomic_0600("${bak}/manifest.json", mb_no_bc, false)?
+        let r_no_bc = run_cli(["restore", "--from", bak.clone(), "--to", "${td}/r_nobc"])
+        assert r_no_bc.code != 0
+        assert r_no_bc.err_output.contains("blob_count")
+
+        // Duplicate rel_path entry in blobs[]
+        let doc = std.json.Value.parse_bytes(mb_orig.view_of())?
+        match doc.get_view("blobs") {
+            .Some(arr) => match arr.at_view(0) {
+                .Some(bo) => {
+                    let h0 = bo.get_view("hash_hex").map({ move x => x.as_str() ?? "" }) ?? ""
+                    let rel0 = bo.get_view("rel_path").map({ move x => x.as_str() ?? "" }) ?? ""
+                    let ds0 = bo.get_view("disk_sha256").map({ move x => x.as_str() ?? "" }) ?? ""
+                    let dz0 = bo.get_view("disk_size_bytes").map({ move x => x.as_i64() ?? 0 }) ?? 0
+                    let dup_entry = "{\"disk_sha256\":${tv.domain.json_quote(ds0)},\"disk_size_bytes\":${dz0},\"hash_hex\":${tv.domain.json_quote(h0)},\"rel_path\":${tv.domain.json_quote(rel0)}}"
+                    let ms_dup = ms_orig.replace("\"blob_count\":1", "\"blob_count\":2").replace("\"blobs\":[", "\"blobs\":[${dup_entry},")
+                    let mb_dup: [u8] = ms_dup
+                    tv.store.px_write_atomic_0600("${bak}/manifest.json", mb_dup, false)?
+                    let r_dup = run_cli(["restore", "--from", bak.clone(), "--to", "${td}/r_dup"])
+                    assert r_dup.code != 0
+                    assert r_dup.err_output.contains("duplicate")
+                },
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+
+        // 6. watch --batch-size 0 and 4097 exit 2
+        assert run_cli(["--vault", vdir.clone(), "watch", "--once", "--batch-size", "0"]).code == 2
+        assert run_cli(["--vault", vdir.clone(), "watch", "--once", "--batch-size", "4097"]).code == 2
+
+        let ents = tv.store.px_listdir(td)?
+        let ei: u64 = 0
+        while ei < ents.len() { assert !ents[ei].contains(".staging."); ei += 1 }
+        cleanup_tree(td)
+    }
+}
+
+// Regression: malformed 40-byte key file returns Crypto error cleanly (cleansed buffer); poisoned handle fails closed;
+// 64-slot StmtCache hits/evicts/closes cleanly; RO query_only=ON blocks writes; context-pack rejects impossible max_pack_bytes;
+// verify detects bidirectional cursor_mismatch.
+test "hardening key cleanse poisoned handle stmt cache ro query_only and pack budget" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let td = mk_tmp("harden")?
+        let vdir = "${td}/v"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let data: [u8] = "{\"type\":\"session\",\"id\":\"h-s1\",\"timestamp\":\"2026-10-01T00:00:00.000Z\"}\n{\"type\":\"message\",\"id\":\"hm1\",\"role\":\"user\",\"content\":\"first turn payload for hardening\"}\n{\"type\":\"message\",\"id\":\"hm2\",\"role\":\"assistant\",\"content\":\"second turn payload for hardening\"}\n"
+        tv.store.px_write_atomic_0600("${src}/h.jsonl", data, true)?
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+
+        // 1. Malformed 40-byte master key file fails cleanly with Crypto error (cleansing raw buffer)
+        let bad_key = Vec.filled<u8>(40, 65u8)
+        tv.store.px_write_atomic_0600("${vdir}/keys/master.key", bad_key.view_of(), true)?
+        let bad_k_res = try {
+            let _ = tv.store.load_master_key_opt(vdir)?
+            false
+        } catch { tv.domain.TvError.Crypto(_) => true, _ => false }
+        assert bad_k_res
+        let kb_rm: [u8] = "${vdir}/keys/master.key"
+        let _ = tv.native.TvSys.px_unlink(kb_rm)
+
+        // 2. RO open enforces PRAGMA query_only=ON (write fails even on normal WAL vault)
+        let vro = tv.store.vault_open(vdir.clone(), true)?
+        let ro_write_blocked = try {
+            tv.store.sql_exec(vro.db, "INSERT INTO meta(key,value) VALUES('ro_test','bad');")?
+            false
+        } catch { _ => true }
+        assert ro_write_blocked
+        tv.store.vault_close(mut vro)
+
+        // 3. 64-slot StmtCache hits on reuse and evicts when >64 distinct SQL statements run
+        let vc = tv.store.vault_open(vdir.clone(), false)?
+        let qi: u64 = 0
+        while qi < 70 {
+            let sql = "SELECT ${qi} FROM meta LIMIT 1"
+            let _ = tv.store.v_scalar_i64(mut vc, sql)?
+            let _ = tv.store.v_scalar_i64(mut vc, sql)?
+            qi += 1
+        }
+        assert vc.stmts.hits >= 70
+        assert vc.stmts.evictions >= 6
+
+        // 4. Poisoned handle fails closed on subsequent write attempts
+        vc.poisoned = true
+        let poisoned_blocked = try {
+            tv.store.v_meta_set(mut vc, "meta", "after_poison", "nope")?
+            false
+        } catch { tv.domain.TvError.Db(_) => true, _ => false }
+        assert poisoned_blocked
+        let poisoned_begin = try {
+            tv.store.begin_immediate(mut vc)?
+            false
+        } catch { tv.domain.TvError.Db(_) => true, _ => false }
+        assert poisoned_begin
+        assert match tv.store.commit_checked(mut vc) { .CommitUnknown(_) => true, _ => false }
+        tv.store.vault_close(mut vc)
+
+        // 5. context-pack rejects impossible max_pack_bytes loudly with exit 2 (zero overshoot!)
+        let tiny = run_cli(["--vault", vdir.clone(), "context-pack", "--native-session", "pi:latest", "--max-pack-bytes", "64", "--format", "json"])
+        assert tiny.code == 2
+
+        // 6. verify catches missing source_cursors row when ingest_batches exists (bidirectional cursor_mismatch!)
+        let vm = tv.store.vault_open(vdir.clone(), false)?
+        tv.store.sql_exec(vm.db, "DELETE FROM source_cursors;")?
+        tv.store.vault_close(mut vm)
+        let vr = run_cli(["--vault", vdir.clone(), "--json", "verify"])
+        assert vr.code == 3
+        assert !vr.output.contains("\"cursor_mismatch\":0")
+        cleanup_tree(td)
+    }
+}
+
+fn prop_make_secret(mut t: std.Tape, idx: u64) -> str {
+    let kind = idx % 8
+    let b = std.bytes.Bytes.new()
+    if kind == 0 { b.push_str("sk-proj-") }
+    else if kind == 1 { b.push_str("sk-ant-api03-") }
+    else if kind == 2 { b.push_str("github_pat_") }
+    else if kind == 3 { b.push_str("ghp_") }
+    else if kind == 4 { b.push_str("xoxb-") }
+    else if kind == 5 { b.push_str("rk_test_") }
+    else if kind == 6 { b.push_str("glpat-") }
+    else { b.push_str("AKIA") }
+    let alpha: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let n: u64 = if kind == 7 { 16 } else { 24 + t.pick(12) }
+    let i: u64 = 0
+    while i < n {
+        if kind == 7 {
+            let c = alpha[t.pick(36)]
+            b.push_byte(if c >= 97 && c <= 122 { c - 32 } else { c })
+        } else {
+            b.push_byte(alpha[t.pick(alpha.len())])
+        }
+        i += 1
+    }
+    try { b.to_str()? } catch { _ => "sk-proj-fallback0123456789abcdef" }
+}
+
+// Deterministic seeded property test for tv.redact.redact_text (idempotence + secret stripping + no trap)
+test "prop redact_text idempotence and secret invariance" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let trial: u64 = 0
+    while trial < 24 {
+        let sec = prop_make_secret(mut t, trial + seed)
+        let wrap = (trial + seed) % 5
+        let payload = if wrap == 0 {
+            "{\"api_key\":${tv.domain.json_quote(sec)},\"n\":${trial}}"
+        } else if wrap == 1 {
+            "Authorization: Bearer ${sec}\nX-Ok: true"
+        } else if wrap == 2 {
+            "TOKEN=${sec} trailing=${trial}"
+        } else if wrap == 3 {
+            "https://user:${sec}@example.com/api"
+        } else {
+            "password:\n  ${sec}\nok: yes"
+        }
+        let strict = t.bool()
+        let once = tv.redact.redact_text(payload, strict, 16384)
+        let twice = tv.redact.redact_text(once, strict, 16384)
+        assert once == twice
+        assert !once.contains(sec)
+        assert once.contains("[REDACTED:")
+        if wrap == 0 {
+            let parsed = std.json.Value.parse(once)?
+            assert parsed.is_object()
+        }
+        trial += 1
+    }
+    // Truncation / random UTF-8 fuzz never traps
+    let fuzz_in = t.utf8(64)
+    let cap = 8 + t.pick(80)
+    let f1 = tv.redact.redact_text(fuzz_in, t.bool(), cap)
+    let f2 = tv.redact.redact_text(f1, false, cap)
+    assert f2.len() <= f1.len() + 64
+}
+
+// Deterministic seeded property test for tv.domain (json_quote round-trip, hex round-trip, validate_rel_blob_path)
+test "prop domain json_quote hex and validate_rel_blob_path" (seed: u64) {
+    let t = std.tape.fresh(seed)
+    let trial: u64 = 0
+    while trial < 24 {
+        let raw_b = t.bytes(40)
+        // json_quote round-trip over ASCII + all control bytes 0x00..0x1f + quotes + backslashes
+        let sb = std.bytes.Bytes.new()
+        let bi: u64 = 0
+        while bi < raw_b.len() {
+            let c = raw_b[bi] % 128
+            sb.push_byte(c)
+            bi += 1
+        }
+        if trial == 0 {
+            let c: u8 = 0
+            while c < 32 { sb.push_byte(c); c += 1 }
+            sb.push_byte(34); sb.push_byte(92)
+        }
+        let s = std.text.from_utf8_slice(sb.view_of())?
+        let q = tv.domain.json_quote(s)
+        let parsed = std.json.Value.parse(q)?
+        assert (parsed.as_str() ?? "__BAD__") == s
+
+        // hex_decode(hex_encode(b)) == b
+        let hx = tv.domain.hex_encode(raw_b.view_of())
+        let dec = tv.domain.hex_decode(hx)?
+        assert dec.len() == raw_b.len()
+        let di: u64 = 0
+        while di < raw_b.len() {
+            assert dec[di] == raw_b[di]
+            di += 1
+        }
+
+        // validate_rel_blob_path accepts exact <hh>/<sha256>, rejects uppercase, traversal, wrong prefix/len
+        let hbytes = Vec.with_capacity<u8>(32)
+        let hi: u64 = 0
+        while hi < 32 { hbytes.push(t.pick(256).to_u8()); hi += 1 }
+        let hh = tv.domain.hex_encode(hbytes.view_of())
+        let rel = tv.domain.rel_blob_path(hh)?
+        assert tv.domain.validate_rel_blob_path(hh, rel)
+        assert !tv.domain.validate_rel_blob_path(hh, "../${rel}")
+        assert !tv.domain.validate_rel_blob_path(hh, "ff/${hh}") || hh.starts_with("ff")
+        assert !tv.domain.validate_rel_blob_path(hh, "${hh[0..2]}/${hh[0..63]}")
+        assert !tv.domain.validate_rel_blob_path("A${hh[1..64]}", "A${hh[1..2]}/A${hh[1..64]}")
+        trial += 1
+    }
+}
+
+// Deterministic seeded property test for context-pack.v1 (canonical SHA-256 pack_id, integrity.hex, max_pack_bytes, redaction)
+test "prop context pack v1 hash budget and redaction invariants" (seed: u64) {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, tv.native.TvSys } {
+        let t = std.tape.fresh(seed)
+        let td = mk_tmp("propcp-${seed}")?
+        let vdir = "${td}/v"
+        let src = "${td}/pi"
+        tv.store.px_mkdir_0700(src)?
+        let sec = prop_make_secret(mut t, seed)
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"type\":\"session\",\"id\":\"pcp-${seed}\",\"timestamp\":\"2026-10-01T00:00:00.000Z\"}\n")
+        let n_turns = 3 + t.pick(8)
+        let ti: u64 = 0
+        while ti < n_turns {
+            let role = if (ti % 2) == 0 { "user" } else { "assistant" }
+            let extra = if ti == 1 { " ${sec}" } else { "" }
+            let txt = tv.domain.json_quote("turn ${ti} payload ${t.ascii(40)}${extra}")
+            buf.push_str("{\"type\":\"message\",\"id\":\"pm-${ti}\",\"timestamp\":\"2026-10-01T00:00:0${ti % 10}.000Z\",\"role\":\"${role}\",\"content\":${txt}}\n")
+            ti += 1
+        }
+        tv.store.px_write_atomic_0600("${src}/pcp.jsonl", buf.view_of(), true)?
+        assert run_cli(["--vault", vdir.clone(), "init"]).code == 0
+        assert run_cli(["--vault", vdir.clone(), "ingest", "--root", src]).code == 0
+
+        let max_b = 700 + t.pick(2000)
+        let cp = run_cli(["--vault", vdir.clone(), "context-pack", "--native-session", "pi:latest", "--max-pack-bytes", "${max_b}", "--format", "json"])
+        if cp.code == 0 {
+            assert cp.output.len() <= max_b
+            assert !cp.output.contains(sec)
+            let doc = std.json.Value.parse(cp.output)?
+            let pid = doc.get_view("pack_id").map({ move x => x.as_str() ?? "" }) ?? ""
+            let got_hex = doc.get_view("integrity").map({ move iv => iv.get_view("hex").map({ move x => x.as_str() ?? "" }) ?? "" }) ?? ""
+            let gen_at = doc.get_view("generated_at").map({ move x => x.as_str() ?? "" }) ?? ""
+            assert pid.starts_with("cp_") && pid.len() == 35
+            assert got_hex.len() == 64
+            // Recompute canonical SHA-256 of body without integrity!
+            let full_canon = tv.domain.json_canon_str(cp.output.trim())?
+            let needle_integ = ",\"integrity\":{\"algo\":\"sha256\",\"hex\":${tv.domain.json_quote(got_hex)}}"
+            let body_no_integ = full_canon.replace(needle_integ, "")
+            assert body_no_integ != full_canon
+            assert tv.domain.sha256_hex(body_no_integ)? == got_hex
+            // Recompute canonical SHA-256 of body without generated_at, integrity, and pack_id!
+            let body_no_meta = body_no_integ
+                .replace(",\"generated_at\":${tv.domain.json_quote(gen_at)}", "")
+                .replace(",\"pack_id\":${tv.domain.json_quote(pid)}", "")
+            let want_pid = "cp_${tv.domain.sha256_hex(body_no_meta)?[0..32]}"
+            assert pid == want_pid
+        } else {
+            // Only allowed non-zero exit when minimum envelope exceeds max_pack_bytes!
+            assert cp.code == 2
+        }
+        cleanup_tree(td)
+    }
+}

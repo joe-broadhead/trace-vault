@@ -1,0 +1,1207 @@
+namespace tv.redact
+
+// Linear-time multi-stage secret redactor:
+//   1. JSON structural walker (handles nested objects/arrays & up to 2 layers of escaped JSON)
+//   2. PEM private key blocks (incl. truncated blocks missing END)
+//   3. Prefix token scanner (AI/LLM, Cloud, VCS, SaaS, JWT, Telegram)
+//   4. URL userinfo & secret query params
+//   5. Authorization headers, Cookie/Set-Cookie, KV/dotenv/YAML/multiline/quoted/CLI flags
+//   6. Strict mode: emails & standalone >=32 hex tokens
+// All replacements use typed [REDACTED:<rule>] markers and are idempotent.
+
+fn is_ascii_alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+fn is_ascii_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+fn is_ascii_alnum(b: u8) -> bool { is_ascii_alpha(b) || is_ascii_digit(b) }
+fn to_lower(b: u8) -> u8 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+fn is_hex(b: u8) -> bool { is_ascii_digit(b) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70) }
+fn is_tok_char(b: u8) -> bool { is_ascii_alnum(b) || b == 95 || b == 45 || b == 46 } // _ - .
+fn is_ws(b: u8) -> bool { b == 32 || b == 9 }
+fn is_key_char(b: u8) -> bool { is_ascii_alnum(b) || b == 95 || b == 45 || b == 46 }
+
+fn eq_ascii_ci(data: [u8], pos: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if pos + lb.len() > data.len() { return false }
+    let i: u64 = 0
+    while i < lb.len() {
+        if to_lower(data[pos + i]) != to_lower(lb[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+fn eq_exact(data: [u8], pos: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if pos + lb.len() > data.len() { return false }
+    let i: u64 = 0
+    while i < lb.len() {
+        if data[pos + i] != lb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn is_rule_char(b: u8) -> bool {
+    (b >= 97 && b <= 122) || is_ascii_digit(b) || b == 45 || b == 95
+}
+
+// Strictly matches `[REDACTED]` or `[REDACTED:<rule>]` starting at pos.
+// Returns end index immediately after closing `]`, or None for partial/fake prefixes.
+fn match_redacted_marker_end(data: [u8], pos: u64) -> Option<u64> {
+    if !eq_exact(data, pos, "[REDACTED") { return .None }
+    let j = pos + 9
+    if j >= data.len() { return .None }
+    if data[j] == 93 { return .Some(j + 1) } // [REDACTED]
+    if data[j] != 58 { return .None } // must be ':'
+    j += 1
+    let rs = j
+    while j < data.len() && j - rs < 32 && is_rule_char(data[j]) { j += 1 }
+    if j > rs && j < data.len() && data[j] == 93 {
+        .Some(j + 1)
+    } else {
+        .None
+    }
+}
+
+fn is_exact_redacted_marker(data: [u8]) -> bool {
+    match match_redacted_marker_end(data, 0) {
+        .Some(e) => e == data.len(),
+        .None => false,
+    }
+}
+
+fn key_suffix_possible(kb: [u8]) -> bool {
+    let kn = kb.len()
+    if kn < 3 { return false }
+    let last = to_lower(kb[kn - 1])
+    last == 100 || last == 101 || last == 108 || last == 110 || last == 115 || last == 116 || last == 121
+}
+
+fn norm_key_byte(b: u8) -> u8 {
+    let c = to_lower(b)
+    if c == 45 || c == 46 { 95u8 } else { c }
+}
+
+fn norm_eq(kb: [u8], lit: str) -> bool {
+    let lb: [u8] = lit
+    if kb.len() != lb.len() { return false }
+    let i: u64 = 0
+    while i < kb.len() {
+        if norm_key_byte(kb[i]) != lb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn norm_ends_with(kb: [u8], sfx: str) -> bool {
+    let sb: [u8] = sfx
+    if kb.len() < sb.len() { return false }
+    let off = kb.len() - sb.len()
+    let i: u64 = 0
+    while i < sb.len() {
+        if norm_key_byte(kb[off + i]) != sb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+// Match credential-like key name with ZERO allocations (handles DB_PASSWORD, OPENAI_API_KEY,
+// spring.datasource.password, x-api-key, auth_token, refresh_token, session_token, etc.)
+fn secret_key_rule_bytes(kb: [u8]) -> Option<str> {
+    if !key_suffix_possible(kb) { return .None }
+    let last = to_lower(kb[kb.len() - 1])
+    // Quick dispatch on last byte: d(100), e(101), l(108), n(110), s(115), t(116), y(121)
+    if last == 121 { // 'y' -> *_key / apikey
+        if norm_eq(kb, "key_fingerprint") || norm_eq(kb, "key_id") || norm_eq(kb, "primary_key") ||
+           norm_eq(kb, "foreign_key") || norm_eq(kb, "sort_key") || norm_eq(kb, "cache_key") ||
+           norm_eq(kb, "thread_key") {
+            return .None
+        }
+        if norm_eq(kb, "api_key") || norm_eq(kb, "apikey") || norm_eq(kb, "x_api_key") ||
+           norm_eq(kb, "secret_key") || norm_eq(kb, "private_key") || norm_eq(kb, "access_key") ||
+           norm_eq(kb, "master_key") || norm_eq(kb, "signing_key") || norm_eq(kb, "encryption_key") ||
+           norm_ends_with(kb, "_api_key") || norm_ends_with(kb, "_apikey") ||
+           norm_ends_with(kb, "_secret_key") || norm_ends_with(kb, "_private_key") ||
+           norm_ends_with(kb, "_access_key") || norm_ends_with(kb, "_signing_key") ||
+           norm_ends_with(kb, "_encryption_key") || norm_ends_with(kb, "_master_key") {
+            return .Some("secret")
+        }
+        return .None
+    }
+    if last == 110 { // 'n' -> authorization / token
+        if norm_eq(kb, "authorization") || norm_ends_with(kb, "_authorization") { return .Some("auth-header") }
+        if norm_eq(kb, "token") || norm_eq(kb, "auth_token") || norm_eq(kb, "refresh_token") ||
+           norm_eq(kb, "session_token") || norm_eq(kb, "access_token") || norm_eq(kb, "id_token") ||
+           norm_eq(kb, "bearer_token") || norm_eq(kb, "bot_token") || norm_eq(kb, "csrf_token") ||
+           norm_ends_with(kb, "_token") {
+            return .Some("token")
+        }
+        return .None
+    }
+    if last == 100 { // 'd' -> password / passwd / pwd
+        if norm_eq(kb, "password") || norm_eq(kb, "passwd") || norm_eq(kb, "pwd") ||
+           norm_ends_with(kb, "_password") || norm_ends_with(kb, "_passwd") || norm_ends_with(kb, "_pwd") {
+            return .Some("password")
+        }
+        return .None
+    }
+    if last == 101 { // 'e' -> cookie / passphrase
+        if norm_eq(kb, "cookie") || norm_eq(kb, "set_cookie") || norm_ends_with(kb, "_cookie") { return .Some("cookie") }
+        if norm_eq(kb, "passphrase") || norm_ends_with(kb, "_passphrase") { return .Some("password") }
+        return .None
+    }
+    if last == 116 { // 't' -> secret / client_secret
+        if norm_eq(kb, "secret") || norm_eq(kb, "client_secret") ||
+           norm_ends_with(kb, "_secret") || norm_ends_with(kb, "_client_secret") {
+            return .Some("secret")
+        }
+        return .None
+    }
+    if last == 108 { // 'l' -> credential
+        if norm_eq(kb, "credential") || norm_ends_with(kb, "_credential") { return .Some("secret") }
+        return .None
+    }
+    if last == 115 { // 's' -> credentials
+        if norm_eq(kb, "credentials") || norm_ends_with(kb, "_credentials") { return .Some("secret") }
+        return .None
+    }
+    .None
+}
+
+pub fn secret_key_rule(key: str) -> Option<str> {
+    let kb: [u8] = key
+    secret_key_rule_bytes(kb)
+}
+
+// Returns (end_pos, rule_id) if a known token prefix starts at pos.
+fn match_token_prefix(d: [u8], pos: u64) -> Option<TokenHit> {
+    let n = d.len()
+    let prev_ok = pos == 0 || !is_ascii_alnum(d[pos - 1])
+    if !prev_ok { return .None }
+    let c = d[pos]
+
+    // OpenAI / Anthropic / Stripe sk-* / sbp_
+    if c == 115 { // 's'
+        if pos + 10 < n && d[pos + 1] == 107 { // "sk"
+            if d[pos + 2] == 45 { // "sk-"
+                let rule = if eq_exact(d, pos, "sk-ant-") { "anthropic-key" }
+                           else if eq_exact(d, pos, "sk-proj-") || eq_exact(d, pos, "sk-svcacct-") { "openai-key" }
+                           else { "api-key-sk" }
+                let j = pos + 3
+                while j < n && is_tok_char(d[j]) { j += 1 }
+                if j - (pos + 3) >= 12 { return .Some(TokenHit { end: j, rule }) }
+            } else if eq_exact(d, pos, "sk_live_") || eq_exact(d, pos, "sk_test_") {
+                let j = pos + 8
+                while j < n && is_tok_char(d[j]) { j += 1 }
+                if j - (pos + 8) >= 10 { return .Some(TokenHit { end: j, rule: "stripe-key" }) }
+            }
+        } else if eq_exact(d, pos, "sbp_") {
+            let j = pos + 4
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 4) >= 16 { return .Some(TokenHit { end: j, rule: "api-token" }) }
+        }
+        return .None
+    }
+    // Stripe rk_live_ / rk_test_ / r8_
+    if c == 114 { // 'r'
+        if eq_exact(d, pos, "rk_live_") || eq_exact(d, pos, "rk_test_") {
+            let j = pos + 8
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 8) >= 10 { return .Some(TokenHit { end: j, rule: "stripe-key" }) }
+        } else if eq_exact(d, pos, "r8_") {
+            let j = pos + 3
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 3) >= 16 { return .Some(TokenHit { end: j, rule: "api-token" }) }
+        }
+        return .None
+    }
+    if c == 119 { // 'w'
+        if eq_exact(d, pos, "whsec_") {
+            let j = pos + 6
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 6) >= 10 { return .Some(TokenHit { end: j, rule: "stripe-webhook" }) }
+        }
+        return .None
+    }
+    // GitHub / GitLab / Groq
+    if c == 103 { // 'g'
+        if eq_exact(d, pos, "github_pat_") {
+            let j = pos + 11
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 11) >= 16 { return .Some(TokenHit { end: j, rule: "github-pat" }) }
+        }
+        if eq_exact(d, pos, "ghp_") || eq_exact(d, pos, "gho_") || eq_exact(d, pos, "ghu_") ||
+           eq_exact(d, pos, "ghs_") || eq_exact(d, pos, "ghr_") {
+            let j = pos + 4
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 4) >= 16 { return .Some(TokenHit { end: j, rule: "github-token" }) }
+        }
+        if eq_exact(d, pos, "glpat-") || eq_exact(d, pos, "glcbt-") {
+            let j = pos + 6
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 6) >= 12 { return .Some(TokenHit { end: j, rule: "gitlab-token" }) }
+        }
+        if eq_exact(d, pos, "gsk_") {
+            let j = pos + 4
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 4) >= 16 { return .Some(TokenHit { end: j, rule: "groq-key" }) }
+        }
+        return .None
+    }
+    // Slack
+    if c == 120 { // 'x'
+        if pos + 8 < n && (eq_exact(d, pos, "xoxb-") || eq_exact(d, pos, "xoxp-") || eq_exact(d, pos, "xoxa-") ||
+           eq_exact(d, pos, "xoxr-") || eq_exact(d, pos, "xoxs-") || eq_exact(d, pos, "xoxe-") ||
+           eq_exact(d, pos, "xapp-")) {
+            let j = pos + 5
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 5) >= 10 { return .Some(TokenHit { end: j, rule: "slack-token" }) }
+        }
+        return .None
+    }
+    // AWS access key ID / GCP API key
+    if c == 65 { // 'A'
+        if pos + 20 <= n && (eq_exact(d, pos, "AKIA") || eq_exact(d, pos, "ASIA") ||
+           eq_exact(d, pos, "ABIA") || eq_exact(d, pos, "ACCA")) {
+            let j = pos + 4
+            let ok = true
+            while j < pos + 20 {
+                let ch = d[j]
+                if !((ch >= 65 && ch <= 90) || (ch >= 50 && ch <= 55)) { ok = false; break }
+                j += 1
+            }
+            if ok && (pos + 20 == n || !is_ascii_alnum(d[pos + 20])) {
+                return .Some(TokenHit { end: pos + 20, rule: "aws-access-key" })
+            }
+        }
+        if eq_exact(d, pos, "AIza") {
+            let j = pos + 4
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 4) >= 20 { return .Some(TokenHit { end: j, rule: "gcp-api-key" }) }
+        }
+        return .None
+    }
+    if c == 104 { // 'h'
+        if eq_exact(d, pos, "hf_") {
+            let j = pos + 3
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 3) >= 16 { return .Some(TokenHit { end: j, rule: "hf-token" }) }
+        }
+        return .None
+    }
+    if c == 110 { // 'n'
+        if eq_exact(d, pos, "npm_") {
+            let j = pos + 4
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 4) >= 16 { return .Some(TokenHit { end: j, rule: "npm-token" }) }
+        }
+        return .None
+    }
+    if c == 112 { // 'p'
+        if eq_exact(d, pos, "pypi-") {
+            let j = pos + 5
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 5) >= 16 { return .Some(TokenHit { end: j, rule: "pypi-token" }) }
+        }
+        return .None
+    }
+    if c == 83 { // 'S'
+        if eq_exact(d, pos, "SG.") {
+            let j = pos + 3
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 3) >= 20 { return .Some(TokenHit { end: j, rule: "sendgrid-key" }) }
+        }
+        return .None
+    }
+    if c == 108 { // 'l'
+        if eq_exact(d, pos, "lin_api_") {
+            let j = pos + 8
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 8) >= 16 { return .Some(TokenHit { end: j, rule: "saas-key" }) }
+        }
+        return .None
+    }
+    if c == 80 { // 'P'
+        if eq_exact(d, pos, "PMAK-") {
+            let j = pos + 5
+            while j < n && is_tok_char(d[j]) { j += 1 }
+            if j - (pos + 5) >= 16 { return .Some(TokenHit { end: j, rule: "saas-key" }) }
+        }
+        return .None
+    }
+    // JWT: eyJ... . eyJ... . sig
+    if c == 101 { // 'e'
+        if eq_exact(d, pos, "eyJ") {
+            let j = pos
+            let dots: u64 = 0
+            while j < n && (is_ascii_alnum(d[j]) || d[j] == 95 || d[j] == 45 || d[j] == 46) {
+                if d[j] == 46 { dots += 1 }
+                j += 1
+            }
+            if dots == 2 && j - pos >= 24 { return .Some(TokenHit { end: j, rule: "jwt" }) }
+        }
+        return .None
+    }
+    // Telegram bot token: 8..10 digits ':' 35 base64url chars
+    if is_ascii_digit(c) {
+        let j = pos
+        while j < n && is_ascii_digit(d[j]) && j - pos <= 11 { j += 1 }
+        let dlen = j - pos
+        if dlen >= 8 && dlen <= 10 && j < n && d[j] == 58 {
+            let k = j + 1
+            while k < n && (is_ascii_alnum(d[k]) || d[k] == 95 || d[k] == 45) { k += 1 }
+            if k - (j + 1) >= 35 { return .Some(TokenHit { end: k, rule: "telegram-token" }) }
+        }
+    }
+    .None
+}
+
+struct TokenHit {
+    end: u64,
+    rule: str,
+}
+
+fn find_pem_end(d: [u8], pos: u64) -> Option<u64> {
+    let i = pos
+    while i + 10 <= d.len() {
+        if eq_exact(d, i, "-----END ") {
+            let j = i + 9
+            while j + 5 <= d.len() && d[j] != 10 {
+                if eq_exact(d, j, "-----") { return .Some(j + 5) }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn is_pem_begin(d: [u8], pos: u64) -> bool {
+    if !eq_exact(d, pos, "-----BEGIN ") { return false }
+    let j = pos + 11
+    let saw_priv = false
+    while j < d.len() && j - pos < 120 && d[j] != 10 && d[j] != 13 {
+        if !saw_priv && eq_ascii_ci(d, j, "private key") {
+            saw_priv = true
+            j += 11
+            continue
+        }
+        if saw_priv && eq_exact(d, j, "-----") { return true }
+        j += 1
+    }
+    saw_priv
+}
+
+fn count_backslashes(d: [u8], pos: u64) -> u64 {
+    let j = pos
+    while j < d.len() && d[j] == 92 { j += 1 }
+    j - pos
+}
+
+// Matches a quote delimiter at JSON escaping layer k = 1, 2, or 3 (1, 3, or 7 backslashes + '"').
+fn match_escaped_qtok(d: [u8], pos: u64) -> Option<u64> {
+    let bs = count_backslashes(d, pos)
+    if (bs == 1 || bs == 3 || bs == 7) && pos + bs < d.len() && d[pos + bs] == 34 {
+        .Some(bs)
+    } else {
+        .None
+    }
+}
+
+fn push_qtok(mut out: std.bytes.Bytes, qbs: u64) {
+    let i: u64 = 0
+    while i < qbs { out.push_byte(92); i += 1 }
+    out.push_byte(34)
+}
+
+// Scans inside a string delimited by qbs backslashes + '"' (qbs in {0, 1, 3, 7}).
+// Correctly skips escaped quotes inside the value (e.g. \\\" inside \"...\").
+fn scan_escaped_str_end(d: [u8], start: u64, qbs: u64) -> u64 {
+    let n = d.len()
+    let ve = start
+    if qbs == 0 {
+        while ve < n {
+            if d[ve] == 34 { return ve }
+            if d[ve] == 92 && ve + 1 < n { ve += 2; continue }
+            ve += 1
+        }
+        return n
+    }
+    let unit = qbs + 1
+    while ve < n {
+        if d[ve] == 92 {
+            let r = count_backslashes(d, ve)
+            if ve + r < n && d[ve + r] == 34 {
+                if r >= qbs && ((r - qbs) % unit) == 0 {
+                    let inner_bs = (r - qbs) / unit
+                    if (inner_bs & 1) == 0 {
+                        return ve + r - qbs
+                    }
+                    ve = ve + r + 1
+                    continue
+                }
+            }
+            ve += r
+            continue
+        }
+        ve += 1
+    }
+    n
+}
+
+// Redacts string and numeric values inside a balanced {...} or [...] at escaping layer qbs.
+fn redact_escaped_json_val(input: [u8], start: u64, qbs: u64, rule: str, mut out: std.bytes.Bytes) -> u64 {
+    let n = input.len()
+    let qlen = qbs + 1
+    let i = start
+    let depth: u64 = 0
+    while i < n {
+        let ch = input[i]
+        if ch == 123 || ch == 91 {
+            depth += 1
+            out.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == 125 || ch == 93 {
+            out.push_byte(ch)
+            i += 1
+            if depth > 0 {
+                depth -= 1
+                if depth == 0 { return i }
+            } else {
+                return i
+            }
+            continue
+        }
+        let is_q = if qbs == 0 { ch == 34 } else {
+            match match_escaped_qtok(input, i) { .Some(b) => b == qbs, .None => false }
+        }
+        if is_q {
+            let vs = i + qlen
+            let ve = scan_escaped_str_end(input, vs, qbs)
+            let after_q = if ve + qlen <= n { ve + qlen } else { ve }
+            let pk = after_q
+            while pk < n && is_ws(input[pk]) { pk += 1 }
+            let is_key = pk < n && input[pk] == 58
+            if is_key || vs == ve || is_exact_redacted_marker(input[vs..ve]) {
+                out.push_bytes(input[i..after_q])
+            } else {
+                out.push_bytes(input[i..vs])
+                out.push_str("[REDACTED:${rule}]")
+                out.push_bytes(input[ve..after_q])
+            }
+            i = after_q
+            continue
+        }
+        if (is_ascii_digit(ch) || (ch == 45 && i + 1 < n && is_ascii_digit(input[i + 1]))) && i > start {
+            let prev = i - 1
+            while prev > start && is_ws(input[prev]) { prev -= 1 }
+            if input[prev] == 58 || input[prev] == 91 || input[prev] == 44 {
+                let ne = i + 1
+                while ne < n && (is_ascii_digit(input[ne]) || input[ne] == 46 || input[ne] == 101 || input[ne] == 69 || input[ne] == 43 || input[ne] == 45) {
+                    ne += 1
+                }
+                push_qtok(mut out, qbs)
+                out.push_str("[REDACTED:${rule}]")
+                push_qtok(mut out, qbs)
+                i = ne
+                continue
+            }
+        }
+        out.push_byte(ch)
+        i += 1
+    }
+    i
+}
+
+// Detects YAML multiline / block scalar headers: `\n`, `|`, `>`, `|-`, `|+`, `>-`, `>+`, `|2`, etc.
+fn is_yaml_block_header_end(d: [u8], vpos: u64) -> Option<u64> {
+    let n = d.len()
+    if vpos >= n { return .None }
+    if d[vpos] == 10 || d[vpos] == 13 { return .Some(vpos) }
+    if d[vpos] == 124 || d[vpos] == 62 {
+        let j = vpos + 1
+        let ind_cnt: u64 = 0
+        while j < n && ind_cnt < 2 && (d[j] == 45 || d[j] == 43 || (d[j] >= 49 && d[j] <= 57)) {
+            j += 1
+            ind_cnt += 1
+        }
+        while j < n && is_ws(d[j]) { j += 1 }
+        if j < n && d[j] == 35 {
+            while j < n && d[j] != 10 && d[j] != 13 { j += 1 }
+        }
+        if j < n && (d[j] == 10 || d[j] == 13) { return .Some(j) }
+    }
+    .None
+}
+
+// Advances past a single line ending (\r\n, \n, or \r).
+fn skip_eol(d: [u8], pos: u64) -> u64 {
+    if pos >= d.len() { return pos }
+    if d[pos] == 13 {
+        if pos + 1 < d.len() && d[pos + 1] == 10 { pos + 2 } else { pos + 1 }
+    } else if d[pos] == 10 {
+        pos + 1
+    } else {
+        pos
+    }
+}
+
+fn might_contain_plain_secret(b: [u8], strict: bool) -> bool {
+    let i: u64 = 0
+    let n = b.len()
+    let hex_run: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == 58 || c == 61 || c == 64 || c == 45 || c == 95 || c == 92 || c == 34 || c == 123 || c == 46 || c == 65 {
+            return true
+        }
+        if strict {
+            if is_hex(c) {
+                hex_run += 1
+                if hex_run >= 32 { return true }
+            } else {
+                hex_run = 0
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// Stage 1: Free-text linear-time scanner (PEM, Authorization, URL userinfo, query secrets,
+// token prefixes, escaped JSON \"key\":\"val\", KV/dotenv/YAML/multiline/quoted/CLI flags)
+fn redact_plain(input: [u8], strict: bool, depth: u64, mut out: std.bytes.Bytes) -> bool {
+    let n = input.len()
+    let i: u64 = 0
+    let run: u64 = 0
+    let changed = false
+    while i < n {
+        let ci = input[i]
+        // Already redacted exact marker? Copy verbatim.
+        if ci == 91 {
+            match match_redacted_marker_end(input, i) {
+                .Some(me) => {
+                    i = me
+                    continue
+                },
+                .None => (),
+            }
+        }
+
+        // PEM private key blocks (incl. PGP & generic PRIVATE KEY & truncated missing END!)
+        if ci == 45 && is_pem_begin(input, i) {
+            if i > run { out.push_bytes(input[run..i]) }
+            out.push_str("[REDACTED:pem-private-key]")
+            changed = true
+            match find_pem_end(input, i + 11) {
+                .Some(e) => { i = e },
+                .None => { i = n },
+            }
+            run = i
+            continue
+        }
+
+        // Escaped JSON key/value pair (qbs in {1, 3, 7}) and unescaped JSON nested object/array in free text (qbs == 0)
+        if depth < 4 && (ci == 92 || ci == 34) {
+            let qbs_opt: Option<u64> = if ci == 34 { .Some(0) } else { match_escaped_qtok(input, i) }
+            match qbs_opt {
+                .Some(qbs) => {
+                    let qlen = qbs + 1
+                    let ks = i + qlen
+                    let ke = ks
+                    while ke < n && ke - ks < 80 && is_key_char(input[ke]) { ke += 1 }
+                    let key_close = ke > ks && if qbs == 0 {
+                        ke < n && input[ke] == 34
+                    } else {
+                        match match_escaped_qtok(input, ke) { .Some(b) => b == qbs, .None => false }
+                    }
+                    if key_close {
+                        let p = ke + qlen
+                        while p < n && is_ws(input[p]) { p += 1 }
+                        if p < n && input[p] == 58 { // ':'
+                            let p2 = p + 1
+                            while p2 < n && is_ws(input[p2]) { p2 += 1 }
+                            if key_suffix_possible(input[ks..ke]) {
+                                let key_s = try { std.text.from_utf8_slice(input[ks..ke])? } catch { _ => "" }
+                                match secret_key_rule(key_s) {
+                                .Some(rule) => {
+                                    // Nested object or array value: {\"password\":{\"v\":\"...\"}} / {"password":{"v":"..."}}
+                                    if p2 < n && (input[p2] == 123 || input[p2] == 91) {
+                                        if i > run { out.push_bytes(input[run..i]) }
+                                        out.push_bytes(input[i..p2])
+                                        i = redact_escaped_json_val(input, p2, qbs, rule, mut out)
+                                        changed = true
+                                        run = i
+                                        continue
+                                    }
+                                    // Unquoted numeric value: \"password\":9876543210 / "password":9876543210
+                                    if p2 < n && (is_ascii_digit(input[p2]) || (input[p2] == 45 && p2 + 1 < n && is_ascii_digit(input[p2 + 1]))) {
+                                        let ne = p2 + 1
+                                        while ne < n && (is_ascii_digit(input[ne]) || input[ne] == 46 || input[ne] == 101 || input[ne] == 69 || input[ne] == 43 || input[ne] == 45) {
+                                            ne += 1
+                                        }
+                                        if i > run { out.push_bytes(input[run..i]) }
+                                        out.push_bytes(input[i..p2])
+                                        push_qtok(mut out, qbs)
+                                        out.push_str("[REDACTED:${rule}]")
+                                        push_qtok(mut out, qbs)
+                                        changed = true
+                                        i = ne
+                                        run = i
+                                        continue
+                                    }
+                                    // String value: \"password\":\"foo\\\"bar\" / "password":"..."
+                                    let val_open = if qbs == 0 {
+                                        p2 < n && input[p2] == 34
+                                    } else {
+                                        match match_escaped_qtok(input, p2) { .Some(b) => b == qbs, .None => false }
+                                    }
+                                    if val_open {
+                                        let vs = p2 + qlen
+                                        let ve = scan_escaped_str_end(input, vs, qbs)
+                                        let after_q = if ve + qlen <= n { ve + qlen } else { ve }
+                                        if ve > vs && !is_exact_redacted_marker(input[vs..ve]) {
+                                            if i > run { out.push_bytes(input[run..i]) }
+                                            out.push_bytes(input[i..vs])
+                                            out.push_str("[REDACTED:${rule}]")
+                                            out.push_bytes(input[ve..after_q])
+                                            changed = true
+                                            i = after_q
+                                            run = i
+                                            continue
+                                        }
+                                        i = after_q
+                                        continue
+                                    }
+                                },
+                                .None => (),
+                                }
+                            }
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+
+        // URL userinfo: scheme://user:pass@host, scheme://:pass@host, or scheme://token@host
+        if ci == 58 && i + 3 < n && input[i + 1] == 47 && input[i + 2] == 47 {
+            let j = i + 3
+            let colon: u64 = 0
+            let at: u64 = 0
+            while j < n && input[j] != 47 && input[j] != 63 && input[j] != 35 && input[j] != 32 && input[j] != 9 && input[j] != 10 && input[j] != 13 && input[j] != 34 && input[j] != 39 {
+                if input[j] == 58 && colon == 0 { colon = j }
+                if input[j] == 64 { at = j; break }
+                j += 1
+            }
+            if at > i + 3 {
+                let uinfo = input[i + 3..at]
+                if is_exact_redacted_marker(uinfo) {
+                    // Already redacted opaque userinfo — leave untouched
+                } else if input[i + 3] == 91 && match_redacted_marker_end(input, i + 3).is_some() {
+                    if i > run { out.push_bytes(input[run..i]) }
+                    out.push_bytes(input[i..i + 3])
+                    out.push_str("[REDACTED:url-password]")
+                    out.push_byte(64)
+                    changed = true
+                    i = at + 1
+                    run = i
+                    continue
+                } else if colon >= i + 3 && at > colon + 1 {
+                    if !is_exact_redacted_marker(input[colon + 1..at]) {
+                        if i > run { out.push_bytes(input[run..i]) }
+                        out.push_bytes(input[i..colon + 1])
+                        out.push_str("[REDACTED:url-password]")
+                        out.push_byte(64)
+                        changed = true
+                        i = at + 1
+                        run = i
+                        continue
+                    }
+                } else if colon == 0 {
+                    if i > run { out.push_bytes(input[run..i]) }
+                    out.push_bytes(input[i..i + 3])
+                    out.push_str("[REDACTED:url-password]")
+                    out.push_byte(64)
+                    changed = true
+                    i = at + 1
+                    run = i
+                    continue
+                }
+            }
+        }
+
+        // Known token prefixes (OpenAI, Anthropic, GitHub, GitLab, AWS, GCP, Slack, Stripe, JWT, Telegram...)
+        match match_token_prefix(input, i) {
+            .Some(hit) => {
+                if i > run { out.push_bytes(input[run..i]) }
+                out.push_str("[REDACTED:${hit.rule}]")
+                changed = true
+                i = hit.end
+                run = i
+                continue
+            },
+            .None => (),
+        }
+
+        // KV / dotenv / YAML / multiline / quoted / CLI flag (--token, --password, --api-key)
+        if is_ascii_alpha(ci) || ci == 95 || (ci == 45 && i + 2 < n && input[i + 1] == 45) {
+            let prev_ok = i == 0 || (!is_key_char(input[i - 1]) && input[i - 1] != 47)
+            if prev_ok {
+                let is_flag = ci == 45 && i + 1 < n && input[i + 1] == 45
+                let ks = if is_flag { i + 2 } else { i }
+                let ke = ks
+                while ke < n && ke - ks < 80 && is_key_char(input[ke]) { ke += 1 }
+                if ke > ks {
+                    // Check separator BEFORE allocating key_s or running secret_key_rule!
+                    let p = ke
+                    while p < n && is_ws(input[p]) { p += 1 }
+                    let has_sep = p < n && (input[p] == 58 || input[p] == 61)
+                    let sep_sp = is_flag && p > ke && p < n && !has_sep
+                    if has_sep || sep_sp {
+                        if key_suffix_possible(input[ks..ke]) {
+                        let key_s = try { std.text.from_utf8_slice(input[ks..ke])? } catch { _ => "" }
+                        match secret_key_rule(key_s) {
+                            .Some(rule) => {
+                                let vpos = if has_sep { p + 1 } else { p }
+                                while vpos < n && is_ws(input[vpos]) { vpos += 1 }
+                                // Multiline YAML scalar: `password:\n  secret`, `password: |\n  l1\n  l2`, `password: >-\n  l1\n  l2`
+                                if has_sep && vpos < n {
+                                    match is_yaml_block_header_end(input, vpos) {
+                                        .Some(nl) => {
+                                            let bol = i
+                                            while bol > 0 && input[bol - 1] != 10 && input[bol - 1] != 13 { bol -= 1 }
+                                            let base_ind: u64 = 0
+                                            let bi = bol
+                                            while bi < i && is_ws(input[bi]) { base_ind += 1; bi += 1 }
+                                            let ls = skip_eol(input, nl)
+                                            let ind = ls
+                                            while ind < n && is_ws(input[ind]) { ind += 1 }
+                                            let first_ind = ind - ls
+                                            if first_ind > base_ind && ind < n && input[ind] != 10 && input[ind] != 13 {
+                                                let le = ind
+                                                while le < n && input[le] != 10 && input[le] != 13 { le += 1 }
+                                                let block_end = le
+                                                let scan = le
+                                                while scan < n && (input[scan] == 10 || input[scan] == 13) {
+                                                    let cur_ls = skip_eol(input, scan)
+                                                    let cur_ind = cur_ls
+                                                    while cur_ind < n && is_ws(input[cur_ind]) { cur_ind += 1 }
+                                                    if cur_ind < n && (input[cur_ind] == 10 || input[cur_ind] == 13) {
+                                                        scan = cur_ind
+                                                        continue
+                                                    }
+                                                    if cur_ind < n && (cur_ind - cur_ls) > base_ind {
+                                                        let cur_le = cur_ind
+                                                        while cur_le < n && input[cur_le] != 10 && input[cur_le] != 13 { cur_le += 1 }
+                                                        block_end = cur_le
+                                                        scan = cur_le
+                                                        continue
+                                                    }
+                                                    break
+                                                }
+                                                let blk = input[ind..block_end]
+                                                if !is_exact_redacted_marker(blk) && !is_benign_kv_val(blk) {
+                                                    if i > run { out.push_bytes(input[run..i]) }
+                                                    out.push_bytes(input[i..ind])
+                                                    out.push_str("[REDACTED:${rule}]")
+                                                    changed = true
+                                                    i = block_end
+                                                    run = i
+                                                    continue
+                                                }
+                                                i = block_end
+                                                continue
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                                // Quoted value (double or single — preserves spaces inside quotes!)
+                                if vpos < n && (input[vpos] == 34 || input[vpos] == 39) {
+                                    let qch = input[vpos]
+                                    let ve = vpos + 1
+                                    while ve < n && input[ve] != qch {
+                                        if input[ve] == 92 && ve + 1 < n { ve += 2; continue }
+                                        ve += 1
+                                    }
+                                    if ve > vpos + 1 {
+                                        let val_b = input[vpos + 1..ve]
+                                        if !is_exact_redacted_marker(val_b) && !is_benign_kv_val(val_b) {
+                                            if i > run { out.push_bytes(input[run..i]) }
+                                            out.push_bytes(input[i..vpos + 1])
+                                            out.push_str("[REDACTED:${rule}]")
+                                            changed = true
+                                            if ve < n && input[ve] == qch { out.push_byte(qch); i = ve + 1 }
+                                            else { i = ve }
+                                            run = i
+                                            continue
+                                        }
+                                        let after_q = if ve < n && input[ve] == qch { ve + 1 } else { ve }
+                                        i = after_q
+                                        continue
+                                    }
+                                } else if has_sep && (rule == "auth-header" || rule == "cookie") && vpos < n && input[vpos] != 123 && input[vpos] != 91 && input[vpos] != 10 && input[vpos] != 13 {
+                                    if vpos + 1 < n && input[vpos] == 92 && input[vpos + 1] == 34 {
+                                        let vs = vpos + 2
+                                        let ve = scan_escaped_str_end(input, vs, 1)
+                                        let after_q = if ve + 2 <= n { ve + 2 } else { ve }
+                                        if ve > vs && !is_exact_redacted_marker(input[vs..ve]) && !is_benign_kv_val(input[vs..ve]) {
+                                            if i > run { out.push_bytes(input[run..i]) }
+                                            out.push_bytes(input[i..vs])
+                                            out.push_str("[REDACTED:${rule}]")
+                                            out.push_bytes(input[ve..after_q])
+                                            changed = true
+                                            i = after_q
+                                            run = i
+                                            continue
+                                        }
+                                        i = after_q
+                                        continue
+                                    }
+                                    let ve = vpos
+                                    while ve < n && input[ve] != 10 && input[ve] != 13 && input[ve] != 34 && input[ve] != 39 {
+                                        if input[ve] == 92 && ve + 1 < n && input[ve + 1] == 34 { break }
+                                        ve += 1
+                                    }
+                                    while ve > vpos && is_ws(input[ve - 1]) { ve -= 1 }
+                                    if ve > vpos {
+                                        let val_b = input[vpos..ve]
+                                        if !is_exact_redacted_marker(val_b) && !is_benign_kv_val(val_b) {
+                                            if i > run { out.push_bytes(input[run..i]) }
+                                            out.push_bytes(input[i..vpos])
+                                            out.push_str("[REDACTED:${rule}]")
+                                            changed = true
+                                            i = ve
+                                            run = i
+                                            continue
+                                        }
+                                        i = ve
+                                        continue
+                                    }
+                                } else if vpos < n && input[vpos] != 123 && input[vpos] != 91 && input[vpos] != 10 && input[vpos] != 13 {
+                                    // Unquoted value
+                                    let ve = vpos
+                                    while ve < n && input[ve] != 32 && input[ve] != 9 && input[ve] != 10 &&
+                                          input[ve] != 13 && input[ve] != 44 && input[ve] != 59 &&
+                                          input[ve] != 38 && input[ve] != 34 && input[ve] != 39 &&
+                                          input[ve] != 125 && input[ve] != 93 && input[ve] != 41 {
+                                        ve += 1
+                                    }
+                                    if ve > vpos && !is_exact_redacted_marker(input[vpos..ve]) && !is_benign_kv_val(input[vpos..ve]) {
+                                        if i > run { out.push_bytes(input[run..i]) }
+                                        out.push_bytes(input[i..vpos])
+                                        out.push_str("[REDACTED:${rule}]")
+                                        changed = true
+                                        i = ve
+                                        run = i
+                                        continue
+                                    }
+                                }
+                            },
+                            .None => (),
+                        }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Strict mode: email addresses & long standalone hex tokens (>=32 chars)
+        if strict {
+            if is_ascii_alnum(ci) || ci == 46 || ci == 95 || ci == 45 {
+                let prev_ok = i == 0 || (!is_ascii_alnum(input[i - 1]) && input[i - 1] != 64 && input[i - 1] != 46)
+                if prev_ok && is_hex(ci) {
+                    let h = i
+                    while h < n && is_hex(input[h]) { h += 1 }
+                    if h - i >= 32 && (h == n || !is_ascii_alnum(input[h])) && (i == 0 || input[i - 1] != 95) {
+                        if i > run { out.push_bytes(input[run..i]) }
+                        out.push_str("[REDACTED:hex-token]")
+                        changed = true
+                        i = h
+                        run = i
+                        continue
+                    }
+                }
+                if prev_ok && is_ascii_alnum(ci) {
+                    let e = i
+                    let at_pos: u64 = 0
+                    while e < n && (is_ascii_alnum(input[e]) || input[e] == 46 || input[e] == 95 || input[e] == 45 || input[e] == 43 || input[e] == 64) {
+                        if input[e] == 64 { if at_pos == 0 { at_pos = e } else { break } }
+                        e += 1
+                    }
+                    if at_pos > i && e > at_pos + 3 {
+                        let has_dot = false
+                        let dp = at_pos + 1
+                        while dp < e { if input[dp] == 46 && dp + 1 < e { has_dot = true; break }; dp += 1 }
+                        if has_dot {
+                            if i > run { out.push_bytes(input[run..i]) }
+                            out.push_str("[REDACTED:email]")
+                            changed = true
+                            i = e
+                            run = i
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+
+        // Skip remaining contiguous ASCII alphanumeric chars since no rule can start mid-word
+        if is_ascii_alnum(ci) {
+            i += 1
+            while i < n && is_ascii_alnum(input[i]) { i += 1 }
+        } else {
+            i += 1
+        }
+    }
+    if changed {
+        if n > run { out.push_bytes(input[run..n]) }
+    }
+    changed
+}
+
+fn is_benign_kv_val(v: [u8]) -> bool {
+    if v.len() == 0 { return true }
+    let s = try { std.text.from_utf8_slice(v)? } catch { _ => return false }
+    if s == "true" || s == "false" || s == "null" || s == "none" || s == "None" || s == "REDACTED" {
+        return true
+    }
+    // Small pure numbers (e.g. AUTH_MODE=2, max_tokens=4096)
+    if v.len() <= 6 {
+        let all_d = true
+        let i: u64 = 0
+        while i < v.len() { if !is_ascii_digit(v[i]) { all_d = false; break }; i += 1 }
+        if all_d { return true }
+    }
+    false
+}
+
+// Stage 2: Structural JSON walker preserving valid JSON syntax even for nested objects under secret keys!
+fn redact_json_pull(mut p: std.json.Pull, strict: bool, force_rule: Option<str>, depth: u64, mut out: std.bytes.Bytes, mut changed: bool) fails { std.json.Bad } {
+    if depth > 16 {
+        p.skip_value()?
+        out.push_str("\"[REDACTED:scan-limit]\"")
+        changed = true
+        return
+    }
+    let k = p.peek_kind()?
+    match k {
+        .Null => { p.read_null()?; out.push_str("null") },
+        .Bool => {
+            let b = p.read_bool()?
+            out.push_str(if b { "true" } else { "false" })
+        },
+        .Number => {
+            let r = p.read_raw()?
+            match force_rule {
+                .Some(rule) => {
+                    out.push_str("\"[REDACTED:${rule}]\"")
+                    changed = true
+                },
+                .None => out.push_bytes(r),
+            }
+        },
+        .Str => {
+            let s = p.read_str()?
+            match force_rule {
+                .Some(rule) => {
+                    let sb: [u8] = s
+                    if is_exact_redacted_marker(sb) {
+                        tv.domain.json_push_escaped(mut out, sb)
+                    } else {
+                        out.push_str("\"[REDACTED:${rule}]\"")
+                        changed = true
+                    }
+                },
+                .None => {
+                    match redact_inner_opt(s, strict, depth + 1) {
+                        .Some(red) => {
+                            changed = true
+                            let rb: [u8] = red
+                            tv.domain.json_push_escaped(mut out, rb)
+                        },
+                        .None => {
+                            let sb: [u8] = s
+                            tv.domain.json_push_escaped(mut out, sb)
+                        },
+                    }
+                },
+            }
+        },
+        .Array => {
+            p.enter_array()?
+            out.push_byte(91)
+            let first = true
+            while true {
+                match p.next_elem_kind()? {
+                    .Some(_) => {
+                        if !first { out.push_byte(44) }
+                        first = false
+                        redact_json_pull(mut p, strict, force_rule, depth + 1, mut out, mut changed)?
+                    },
+                    .None => break,
+                }
+            }
+            out.push_byte(93)
+        },
+        .Object => {
+            p.enter_object()?
+            out.push_byte(123)
+            let first = true
+            while true {
+                match p.next_field_key()? {
+                    .Some(raw_k) => {
+                        if !first { out.push_byte(44) }
+                        first = false
+                        tv.domain.json_push_escaped(mut out, raw_k)
+                        out.push_byte(58)
+                        let child_rule: Option<str> = match force_rule {
+                            .Some(r) => .Some(r.clone()),
+                            .None => secret_key_rule_bytes(raw_k),
+                        }
+                        redact_json_pull(mut p, strict, child_rule, depth + 1, mut out, mut changed)?
+                    },
+                    .None => break,
+                }
+            }
+            out.push_byte(125)
+        },
+    }
+}
+
+fn json_pull_is_clean(mut p: std.json.Pull, strict: bool, depth: u64, mut scratch: std.bytes.Bytes) -> bool fails { std.json.Bad } {
+    if depth > 4 { return false }
+    let k = p.peek_kind()?
+    match k {
+        .Null => { p.read_null()?; true },
+        .Bool => { let _ = p.read_bool()?; true },
+        .Number => { let _ = p.read_raw()?; true },
+        .Str => {
+            scratch.clear()
+            let sb = p.read_str_bytes(mut scratch)?
+            if sb.len() == 0 { return true }
+            let ts: u64 = 0
+            let te = sb.len()
+            while ts < te && (sb[ts] == 32 || sb[ts] == 9 || sb[ts] == 10 || sb[ts] == 13) { ts += 1 }
+            while te > ts && (sb[te - 1] == 32 || sb[te - 1] == 9 || sb[te - 1] == 10 || sb[te - 1] == 13) { te -= 1 }
+            if te > ts && (sb[ts] == 123 || sb[ts] == 91) { return false }
+            if !might_contain_plain_secret(sb, strict) { return true }
+            let tmp = std.bytes.Bytes.new()
+            !redact_plain(sb, strict, depth + 1, mut tmp)
+        },
+        .Array => {
+            p.enter_array()?
+            while true {
+                match p.next_elem_kind()? {
+                    .Some(_) => {
+                        if !json_pull_is_clean(mut p, strict, depth + 1, mut scratch)? { return false }
+                    },
+                    .None => break,
+                }
+            }
+            true
+        },
+        .Object => {
+            p.enter_object()?
+            while true {
+                match p.next_field_key()? {
+                    .Some(raw_k) => {
+                        if secret_key_rule_bytes(raw_k).is_some() { return false }
+                        if !json_pull_is_clean(mut p, strict, depth + 1, mut scratch)? { return false }
+                    },
+                    .None => break,
+                }
+            }
+            true
+        },
+    }
+}
+
+fn redact_inner_opt(text: str, strict: bool, depth: u64) -> Option<str> {
+    let b: [u8] = text
+    if b.len() == 0 { return .None }
+    if depth > 4 { return .Some("[REDACTED:scan-limit]") }
+    let ts: u64 = 0
+    let te = b.len()
+    while ts < te && (b[ts] == 32 || b[ts] == 9 || b[ts] == 10 || b[ts] == 13) { ts += 1 }
+    while te > ts && (b[te - 1] == 32 || b[te - 1] == 9 || b[te - 1] == 10 || b[te - 1] == 13) { te -= 1 }
+    let tb = b[ts..te]
+    if tb.len() > 0 && (tb[0] == 123 || tb[0] == 91) {
+        let p_chk = std.json.Pull.new(tb)
+        let scratch = std.bytes.Bytes.new()
+        let clean = try {
+            json_pull_is_clean(mut p_chk, strict, depth, mut scratch)? && p_chk.at_end()
+        } catch { _ => false }
+        if clean { return .None }
+        let p = std.json.Pull.new(tb)
+        let jout = std.bytes.Bytes.with_capacity(tb.len())
+        let jch = false
+        let ok = try {
+            redact_json_pull(mut p, strict, .None, depth, mut jout, mut jch)?
+            p.at_end()
+        } catch { _ => false }
+        if ok {
+            if !jch { return .None }
+            return .Some(try { jout.to_str()? } catch { _ => "[REDACTED:scan-limit]" })
+        }
+    }
+    if !might_contain_plain_secret(b, strict) {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let pch = redact_plain(b, strict, depth, mut out)
+    if !pch {
+        return .None
+    }
+    .Some(try { out.to_str()? } catch { _ => "[REDACTED:scan-limit]" })
+}
+
+pub fn redact_text_opt(input: str, strict: bool, max_bytes: u64) -> Option<str> {
+    let cap = if max_bytes == 0 { 16777216u64 } else { max_bytes }
+    let ib: [u8] = input
+    if ib.len() <= cap {
+        let first = redact_inner_opt(input, strict, 0)
+        match first {
+            .None => return .None,
+            .Some(mut_cur) => {
+                let cur = mut_cur
+                let pass: u64 = 0
+                while pass < 2 {
+                    match redact_inner_opt(cur, strict, 0) {
+                        .None => break,
+                        .Some(nxt) => {
+                            if nxt == cur { break }
+                            cur = nxt
+                        },
+                    }
+                    pass += 1
+                }
+                return .Some(cur)
+            },
+        }
+    }
+    let safe = input.floor_char_boundary(cap)
+    let slice = input[0..safe].clone()
+    let cur = redact_inner_opt(slice, strict, 0) ?? slice
+    let pass: u64 = 0
+    while pass < 2 {
+        match redact_inner_opt(cur, strict, 0) {
+            .None => break,
+            .Some(nxt) => {
+                if nxt == cur { break }
+                cur = nxt
+            },
+        }
+        pass += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(cur.len() + 24)
+    out.push_str(cur)
+    out.push_str("[REDACTED:scan-limit]")
+    .Some(try { out.to_str()? } catch { _ => "[REDACTED:scan-limit]" })
+}
+
+pub fn redact_text(input: str, strict: bool, max_bytes: u64) -> str {
+    redact_text_opt(input, strict, max_bytes) ?? input.clone()
+}

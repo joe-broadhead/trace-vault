@@ -1,0 +1,23 @@
+/target
+**/*.rs.bk
+.DS_Store
+*.swp
+.vault-test/
+/.trace-vault/
+/tmp/
+
+*.sqlite3-wal
+*.sqlite3-shm
+.signing/
+dist/
+
+/site
+.venv/
+__pycache__/
+release-assets/
+
+# Blood artifacts
+.blood/
+tv/trace-vault
+__pycache__/
+*.pyc

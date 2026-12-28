@@ -1,0 +1,34 @@
+version: 2
+updates:
+  # Every action in this repo is pinned to a commit SHA with a trailing
+  # `# vX.Y.Z` comment; Dependabot understands that form and bumps both the
+  # SHA and the comment together.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions-minor-patch:
+        update-types:
+          - minor
+          - patch
+      actions-major:
+        update-types:
+          - major
+    open-pull-requests-limit: 5
+
+  # `docs/requirements.txt` pins the MkDocs toolchain exactly, so the docs
+  # build is reproducible.
+  - package-ecosystem: pip
+    directory: /docs
+    schedule:
+      interval: monthly
+    groups:
+      pip-minor-patch:
+        update-types:
+          - minor
+          - patch
+      pip-major:
+        update-types:
+          - major
+    open-pull-requests-limit: 3
