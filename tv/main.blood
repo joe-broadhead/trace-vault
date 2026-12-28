@@ -1,0 +1,21 @@
+namespace tv
+
+fn run_main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, tv.native.TvSys } {
+    let _ = std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    let res = tv.cli.run_args(args.view_of())
+    if res.output.len() > 0 {
+        let ob: [u8] = res.output
+        let _ = try { std.sys.Stdio.write_out_or_broken_pipe(ob)? } catch { _ => false }
+    }
+    if res.err_output.len() > 0 {
+        std.sys.Stdio.eprintln(res.err_output.trim())
+    }
+    res.code
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    provide { tv.native.TvSys } {
+        run_main()
+    }
+}

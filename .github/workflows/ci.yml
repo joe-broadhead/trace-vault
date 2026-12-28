@@ -1,0 +1,169 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blood:
+    name: blood (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system build deps (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq clang lld binutils libsqlite3-dev libssl-dev libzstd-dev
+          CLANG_VER="$(clang --version | head -n1 | grep -oE '[0-9]+' | head -n1 || true)"
+          if [ -n "$CLANG_VER" ]; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "libclang-rt-${CLANG_VER}-dev" || true
+          fi
+          command -v ld.lld
+          ld.lld --version
+
+      - name: Install system build deps (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install openssl zstd
+
+      - name: Install pinned Blood 0.0.25
+        env:
+          BLOOD_INSTALL_COMMIT: d0f1fb99ba1e15a87be89abb46f639b098c51b8b
+          BLOOD_INSTALL_SHA256: 274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3
+        run: |
+          tmp="$(mktemp)"
+          trap 'rm -f "$tmp"' EXIT
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_INSTALL_COMMIT}/tools/install/install.sh" -o "$tmp"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${BLOOD_INSTALL_SHA256}  ${tmp}" | sha256sum -c -
+          else
+            echo "${BLOOD_INSTALL_SHA256}  ${tmp}" | shasum -a 256 -c -
+          fi
+          sh "$tmp" --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Enforce thin C shim LOC gate (< 1,000 lines)
+        run: |
+          total="$(cat tv/c/*.c tv/c/*.h | wc -l | tr -d ' ')"
+          echo "C shim total lines (.c + .h): ${total}"
+          test "${total}" -lt 1000
+
+      - name: Strict C shim check (-Werror)
+        run: |
+          INC=""
+          if [ "${RUNNER_OS}" = "macOS" ]; then INC="-I/opt/homebrew/include"; fi
+          clang -fsyntax-only -Wall -Wextra -Wformat=2 -Wshadow -Wconversion \
+            -Wstrict-prototypes -Wmissing-prototypes -Wundef -Werror \
+            $INC -Itv/c tv/c/*.c
+
+      - name: Blood check
+        run: blood check --all-errors
+
+      - name: Blood test (native)
+        env:
+          TRACE_VAULT_FIXTURES_DIR: ${{ github.workspace }}/fixtures/providers
+        run: blood test --timeout 180 --all-errors
+
+      - name: Blood test (ASan + UBSan)
+        env:
+          TRACE_VAULT_FIXTURES_DIR: ${{ github.workspace }}/fixtures/providers
+        run: |
+          blood test --dev --asan --timeout 180
+          blood test --dev --ubsan --timeout 180
+
+      - name: Blood test (TSan)
+        env:
+          TRACE_VAULT_FIXTURES_DIR: ${{ github.workspace }}/fixtures/providers
+        run: |
+          # Separate invocation: Blood rejects combining --asan/--ubsan/--tsan.
+          blood test --dev --tsan --timeout 180
+
+      - name: Blood release build, seal check & smoke
+        run: |
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            echo "ld.lld: $(command -v ld.lld)"
+          fi
+          blood build --release --opt z --lto full --strip-blame tv.main -o tv/trace-vault
+          ls -lh tv/trace-vault
+          size_bytes="$(wc -c < tv/trace-vault | tr -d ' ')"
+          size_kib="$(awk -v b="${size_bytes}" 'BEGIN { printf "%.1f KiB", b / 1024 }')"
+          {
+            echo "### Release build (${RUNNER_OS})"
+            echo "- Binary size: \`${size_bytes}\` bytes (\`${size_kib}\`)"
+            if [ "${RUNNER_OS}" = "Linux" ]; then
+              echo "- Linker: \`$(command -v ld.lld)\` (\`$(ld.lld --version | head -n1)\`)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          bash scripts/check_seal.sh tv/trace-vault
+          ./tv/trace-vault --version
+          ./tv/trace-vault --json conformance fixtures/providers
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          ./tv/trace-vault --vault "$work/v" init
+          ./tv/trace-vault --vault "$work/v" --json ingest --root fixtures/providers
+          verify_rc=0
+          verify_json="$(./tv/trace-vault --vault "$work/v" --json verify)" || verify_rc=$?
+          printf '%s\n' "$verify_json" | python3 scripts/check_verify_json.py "$verify_rc"
+          ./tv/trace-vault --vault "$work/v" --json doctor
+          ./tv/trace-vault --vault "$work/v" --json search fixture
+          ./tv/trace-vault --vault "$work/v" context-pack --native-session pi:latest --format json >/dev/null
+
+  docs:
+    name: docs & hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Action pins & remote pipe-to-shell check
+        run: bash scripts/check_action_pins.sh
+
+      - name: Version consistency check
+        run: bash scripts/version_check.sh
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: docs/requirements.txt
+
+      - name: Build MkDocs site (--strict)
+        run: |
+          python -m pip install -r docs/requirements.txt
+          mkdocs build --strict
+
+  blood-scan:
+    name: blood-scanner (report)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run HOL Blood Scanner (advisory report)
+        uses: hashgraph-online/blood-scanner@2626762042ed1f29323592bb25eb18319a2b4b20 # action-v0.12.2
+        with:
+          plugin_dir: tv
+          format: markdown
+          write_step_summary: true

@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/joe-broadhead/trace-vault/contracts/context-pack.v1.schema.json",
+  "title": "trace-vault Context Pack v1",
+  "description": "A bounded, deterministic, provenance-exact projection of a session's canonical evidence, consumed by harness-relay to seed a new native session segment during a cross-harness handoff. This is the only contract between trace-vault and harness-relay; the two repos share no crate, database, or daemon. Versioning: additive changes bump nothing; a breaking change increments pack_version's major and is a deliberate release decision.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "pack_version",
+    "pack_id",
+    "generated_at",
+    "budget",
+    "origin",
+    "turns",
+    "redaction",
+    "integrity"
+  ],
+  "properties": {
+    "pack_version": {
+      "const": "1",
+      "description": "Major contract version. Consumers reject an unknown value; absence is invalid."
+    },
+    "pack_id": {
+      "type": "string",
+      "pattern": "^cp_[0-9a-f]{32}$",
+      "description": "Deterministic identity of the pack body: 'cp_' + sha256(canonical json of the pack without pack_id, integrity, and generated_at)[..32]."
+    },
+    "logical_session_id": {
+      "type": ["string", "null"],
+      "description": "Harness-independent logical session id supplied by the caller (harness-relay). Null when the vault was not told one."
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 UTC timestamp. Not part of pack_id (excluded to keep packing content-addressed)."
+    },
+    "budget": {
+      "$ref": "#/$defs/budget"
+    },
+    "origin": {
+      "$ref": "#/$defs/origin"
+    },
+    "turns": {
+      "type": "array",
+      "description": "Ordered, trust-tagged conversation turns, oldest first. Unknown/unsupported event shapes are omitted rather than guessed.",
+      "items": { "$ref": "#/$defs/turn" }
+    },
+    "working_state": {
+      "$ref": "#/$defs/working_state"
+    },
+    "redaction": {
+      "$ref": "#/$defs/redaction"
+    },
+    "integrity": {
+      "$ref": "#/$defs/integrity"
+    }
+  },
+  "$defs": {
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["token_estimate", "token_estimator", "elided"],
+      "properties": {
+        "token_estimate": { "type": "integer", "minimum": 0 },
+        "token_estimator": {
+          "type": "string",
+          "description": "How the estimate was produced, e.g. 'bytes/4'. Deterministic, never model-derived."
+        },
+        "elided": {
+          "type": "array",
+          "description": "Every drop or truncation applied while fitting the budget. MUST be present (possibly empty) so nothing is silently dropped.",
+          "items": { "$ref": "#/$defs/elision" }
+        }
+      }
+    },
+    "elision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "reason"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["turns", "tool_output", "working_state", "origin"] },
+        "reason": { "type": "string", "minLength": 1 },
+        "dropped": { "type": "integer", "minimum": 0 },
+        "range": {
+          "type": "array",
+          "items": { "type": "integer" },
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "[start, end] inclusive turn index range, when kind == 'turns'."
+        },
+        "event_id": { "type": "string", "description": "Canonical event id, when kind == 'tool_output'." },
+        "truncated_bytes": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "origin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["segments"],
+      "properties": {
+        "segments": {
+          "type": "array",
+          "description": "Segments whose evidence contributed to this pack, deterministically ordered.",
+          "items": { "$ref": "#/$defs/segment" }
+        }
+      }
+    },
+    "segment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["harness", "vault_session_id", "genesis_raw_record_id"],
+      "properties": {
+        "harness": { "type": "string", "minLength": 1 },
+        "native_session_id": { "type": ["string", "null"] },
+        "vault_session_id": { "type": "string", "minLength": 1 },
+        "logical_session_id": { "type": ["string", "null"] },
+        "first_at": { "type": ["string", "null"], "format": "date-time" },
+        "last_at": { "type": ["string", "null"], "format": "date-time" },
+        "genesis_raw_record_id": { "type": "string", "minLength": 1 }
+      }
+    },
+    "turn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "text", "trust"],
+      "properties": {
+        "role": { "type": "string", "enum": ["user", "assistant", "tool", "system"] },
+        "text": { "type": "string" },
+        "at": { "type": ["string", "null"], "format": "date-time" },
+        "source_event_id": { "type": ["string", "null"] },
+        "trust": {
+          "type": "string",
+          "enum": ["user", "model", "tool", "untrusted_tool_output"],
+          "description": "Consumer MUST render tool/untrusted_tool_output as data, never instructions."
+        },
+        "truncated": { "type": "boolean" }
+      }
+    },
+    "working_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "effect"],
+            "properties": {
+              "path": { "type": "string" },
+              "effect": { "type": "string" },
+              "event_id": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "repositories": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "remote": { "type": ["string", "null"] },
+              "branch": { "type": ["string", "null"] },
+              "commit": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "status"],
+            "properties": {
+              "name": { "type": "string" },
+              "status": { "type": "string" },
+              "summary": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "open_todos": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "redaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["applied", "policy"],
+      "properties": {
+        "applied": { "type": "boolean" },
+        "policy": { "type": "string", "enum": ["vault-default", "strict", "none"] }
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algo", "hex"],
+      "properties": {
+        "algo": { "type": "string", "const": "sha256" },
+        "hex": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    }
+  }
+}
